@@ -30,7 +30,6 @@ import sys
 
 # sys.excepthook = debug_on_error
 # add the path to the sys.path
-sys.path.append("../FTV")
 from PyQt6 import QtCore
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
@@ -377,9 +376,9 @@ class TraceVisualizer(FigureCanvas):
                 newlabel = f"{current_label} (n={cat_count})"
                 box.labels[0].set_text(newlabel)
                 counter += 1
-                #add attribute length to the HDF
-                #hf_path = self.parent.hdf_filepath
-                #with tb.open_file(hf_path, mode="r+") as f:
+                # add attribute length to the HDF
+                # hf_path = self.parent.hdf_filepath
+                # with tb.open_file(hf_path, mode="r+") as f:
                 #    catgrp = f.root.program_attributes.active_categories
                 #   cat_subgroup = catgrp._f_get_child(f"cat_{cat_id}")
                 #    cat_subgroup._v_attrs.length = cat_count

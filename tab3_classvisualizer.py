@@ -10,8 +10,6 @@ import matplotlib.widgets as widgets
 import matplotlib.text as mtext
 import sys
 from math import ceil
-
-sys.path.append("./FTV/")
 import misc  # Assuming this is the custom module you mentioned
 
 

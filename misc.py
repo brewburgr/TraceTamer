@@ -104,7 +104,7 @@ def get_plot_scale_bar(
     trace,
     ax,
     points_per_ms=1000,
-    cut_steps=[0.5, 1, 2, 5],
+    cut_steps=[0.05, 0.1, 0.2, 0.5, 1, 2, 5],
     Y0_float=0.9,
     X0_float=0,
     xlabel_offset=0.01,
@@ -133,8 +133,12 @@ def get_plot_scale_bar(
     minim = min(trace) if ylims is None else min(np.min(trace), *ylims)
 
     # Set vertical size of the scale bar, based on data range.
-    Ywid = np.max([int(abs(minim) * 2), 1]) * 0.1
-    Ylabel = "{:10.1f} nA".format(Ywid)
+    cutindex = 0
+    while np.abs(minim) > cut_steps[cutindex]:
+        cutindex += 1
+    Ywid = cut_steps[cutindex] * 0.1
+    # Ywid = np.max([int(abs(minim) * 2), 0.5]) * 0.1
+    Ylabel = "{:10.2f} nA".format(Ywid)
     Y0 = Y0_float * minim
 
     # Set initial horizontal position of the scale bar.
@@ -154,7 +158,7 @@ def get_plot_scale_bar(
                 Xwid = points_per_ms * c * 0.1
                 Xlabel = str(c * 0.1) + " ms"
                 break
-
+    Xlabel = "{:10.2f} ms".format(Xwid * 0.001)
     # Set plot limits if specified.
     if xlims is not None:
         ax.set_xlim(xlims)
@@ -399,3 +403,145 @@ class ToggleButton:
         self.zoomactive = not self.zoomactive
         self.button.label.set_text(self.label_on if self.zoomactive else self.label_off)
         self.update_color()
+
+
+from PyQt6.QtWidgets import (
+    QDialog,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QComboBox,
+    QCheckBox,
+    QLineEdit,
+    QPushButton,
+    QFileDialog,
+)
+from math import ceil
+
+
+class SaveFigureDialog(QDialog):
+    def __init__(self, parent, available_indices, selected_indices):
+        super().__init__(parent)
+        self.setWindowTitle("Save Figure Options")
+        self.all_indices = available_indices
+        self.selected_indices = selected_indices
+        self.layout = QVBoxLayout()
+        self.parent2 = parent
+
+        # File type dropdown
+        self.filetype_label = QLabel("File Type:")
+        self.filetype_dropdown = QComboBox()
+        self.filetype_dropdown.addItems([".svg", ".png", ".jpeg", ".pdf"])
+        self.layout.addWidget(self.filetype_label)
+        self.layout.addWidget(self.filetype_dropdown)
+
+        # DPI input
+        self.dpi_label = QLabel("DPI:")
+        self.dpi_input = QLineEdit()
+        self.dpi_input.setText("300")
+        self.layout.addWidget(self.dpi_label)
+        self.layout.addWidget(self.dpi_input)
+
+        # Save options dropdown
+        self.save_option_label = QLabel("Save Option:")
+        self.save_option_dropdown = QComboBox()
+        self.save_option_dropdown.addItems(
+            ["All Traces on Current Page", "Selected Trace(s)"]
+        )
+        self.layout.addWidget(self.save_option_label)
+        self.layout.addWidget(self.save_option_dropdown)
+
+        # Same scale checkbox
+        self.same_scale_checkbox_x = QCheckBox("Same Scale x")
+        self.layout.addWidget(self.same_scale_checkbox_x)
+
+        # Same scale checkbox
+        self.same_scale_checkbox_y = QCheckBox("Same Scale y")
+        self.layout.addWidget(self.same_scale_checkbox_y)
+
+        # Scalebar checkbox
+        self.scalebar_checkbox = QCheckBox("Show Scalebar")
+        self.scalebar_checkbox.setChecked(True)
+        self.layout.addWidget(self.scalebar_checkbox)
+
+        # add stretching facotr input
+        self.stretching_factor_label = QLabel(
+            "Stretching Factor (increase if traces look compressed):"
+        )
+        self.stretching_factor_input = QLineEdit()
+        self.stretching_factor_input.setText("1.3")
+        self.layout.addWidget(self.stretching_factor_label)
+        self.layout.addWidget(self.stretching_factor_input)
+
+        # Event ID checkbox
+        self.event_id_checkbox = QCheckBox("Show Event ID")
+        self.event_id_checkbox.setChecked(True)
+        self.layout.addWidget(self.event_id_checkbox)
+
+        # Save to current folder checkbox
+        self.current_folder_checkbox = QCheckBox(
+            "Save to Current Folder (uncheck to change file name)"
+        )
+        self.current_folder_checkbox.setChecked(True)
+        self.layout.addWidget(self.current_folder_checkbox)
+
+        # Buttons
+        self.button_layout = QHBoxLayout()
+        self.save_button = QPushButton("Save")
+        self.save_button.clicked.connect(self.save)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        self.button_layout.addWidget(self.save_button)
+        self.button_layout.addWidget(self.cancel_button)
+        self.layout.addLayout(self.button_layout)
+
+        self.setLayout(self.layout)
+
+    def save(self):
+        filetype = self.filetype_dropdown.currentText()
+        dpi = int(self.dpi_input.text())
+        save_option = self.save_option_dropdown.currentText()
+        same_scale_x = self.same_scale_checkbox_x.isChecked()
+        same_scale_y = self.same_scale_checkbox_y.isChecked()
+        scalebar = self.scalebar_checkbox.isChecked()
+        show_event_id = self.event_id_checkbox.isChecked()
+        save_to_current_folder = self.current_folder_checkbox.isChecked()
+        stretching_factor = float(self.stretching_factor_input.text())
+        # Determine filename
+        # check if selected indices box is checked
+        if save_option == "Selected Trace(s)":
+            saveflag = False
+            indices_to_save = self.selected_indices
+            filename_base = f"Events {'_'.join(map(str, indices_to_save))}"
+            if len(indices_to_save) == 0:
+                saveflag = True
+                print("No traces selected, saving all traces")
+
+        if save_option == "All Traces on Current Page" or saveflag:
+            indices_to_save = self.all_indices
+            filename_base = (
+                f"Events {'_'.join(map(str, [indices_to_save[0],indices_to_save[-1]]))}"
+            )
+        else:
+            pass
+
+        if save_to_current_folder:
+            filenamefolder = self.parent2.parent.shared_dict["file_location"]
+            filename = f"{filenamefolder}{filename_base}{filetype}"
+        else:
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Save File", filename_base, f"Images (*{filetype})"
+            )
+
+        if filename:
+            self.accept()
+            self.parent().save_traces_to_file(
+                filename,
+                dpi,
+                indices_to_save,
+                same_scale_x,
+                same_scale_y,
+                scalebar,
+                show_event_id,
+                stretching_factor,
+            )
