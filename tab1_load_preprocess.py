@@ -1,423 +1,347 @@
+import sys
+
+sys.path.append("../FTV/")
+import misc
+import os
+import re
+import glob
 import pickle
 import numpy as np
+import pandas as pd
 from scipy.optimize import curve_fit
 from nptdms import TdmsFile
-from PyQt6.QtWidgets import QFileDialog
+from collections import deque
+
+import tables as tb
+from PyQt6.QtWidgets import QFileDialog, QMessageBox, QInputDialog
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
 import matplotlib.widgets as widgets
-import misc
-import pandas as pd
-import os
-
-# Global dictionary to store data
-data_dict = {}
+import matplotlib.text as mtext
+import warnings
 
 
-# Function for Gaussian fitting
+###########################
+# Helper: Gaussian function
+###########################
 def gaussian(x, *p):
     A, mu, sigma, offset = p
     return A * np.exp(-((x - mu) ** 2) / (2.0 * sigma**2)) + offset
 
 
-# Class for loading and processing data, and plotting histograms
 class LoadAndHist(FigureCanvas):
-    def __init__(self, dict0, parent=None):
-        self.fig, self.ax = plt.subplots(1, 2)
+    """
+    Merged version of the 'tab1_load_preprocess.py' that retains:
+      - Original button layout (Load Data, threshold text, 'pre-process data' button, etc.).
+      - The ability to click on plots (manual level setting, thresholding).
+      - The new HDF5 logic to store raw & processed data, plus metadata, instead of self.parent.shared_dict.
+
+    Key changes:
+      1) We do not store anything in self.parent.shared_dict, but keep it in memory + write to HDF5.
+      2) The 'Change threshold' text box and any other UI elements are reconnected to new callbacks.
+      3) Manual level / peak detection are restored (click on the second histogram).
+      4) We unify the "filter/cut/normalize" into a single pipeline that creates 4 arrays.
+      5) If the user wants old checkboxes for filter/cut/normalize, you can re-add them similarly.
+    """
+
+    def __init__(self, parent=None):
+        self.fig, self.ax = plt.subplots(1, 2, figsize=(9, 4))
         super().__init__(self.fig)
-        self.data_loaded = False
-        self.dict0 = dict0
-        self.dict0["active_categories_labels"] = []
-        self.standard_categories()
-        self.rawfiles = []
+
+        self.parent = parent  # main App, which has create_hdf, hdf_filepath, etc.
+
+        ###############
+        # In-memory data
+        ###############
+        self.raw_traces_mem = []
         self.rawfilelengths = []
-        self.start_point = (0, 0)
-        self.treshold = 1000
+        self.numfiles = 0
+        self.file_names = []
+        self.data_loaded = False
+        self.cat12_flag = False
+
+        # For threshold & sample rate
+        self.threshold = 1000
+        self.sample_rate_khz = 1000.0
+
+        # For analyzing data
+        self.filtered_mem = None
+        self.cut_mem = None
+        self.norm_mem = None
+        self.stretch_mem = None
+
+        # For manual level, peak detection
+        self.nbins = 100
+        self.xpeak_DNA = None
+        self.xpeak_I0 = 0
+
+        # UI / Plot Setup
         self.setup_ui()
         self.connect_events()
-        self.nbins = 500
-        self.filter = True
-        self.cut = True
-        self.normalize = True
-        self.stretch = True
-        self.dict0["processed"] = False
+        self.init_plots()
+        warnings.filterwarnings("ignore")
 
-    # Function to plot histograms
-    def plothistograms(self):
-        print("Plotting histograms")
-        self.plot_allwids_histogram()
-        self.plot_allp_histogram()
+    ########################
+    # UI Setup & Plot Layout
+    ########################
 
-    # Setup user interface components
     def setup_ui(self):
-        # Create buttons on top of the plot
-        ax_load_data = self.fig.add_axes([0.02, 0.875, 0.1, 0.05])
+        """
+        Create buttons aligned horizontally across the top of the figure.
+        """
+        # All buttons at the top (y ~ 0.92).
+        # We'll increment x for each button or text box.
+
+        # 1) Load Data Button
+        ax_load_data = self.fig.add_axes([0.02, 0.92, 0.1, 0.06])
         self.btn_load_data = widgets.Button(ax_load_data, "Load Data")
-        self.btn_load_data.on_clicked(lambda event: self.load_data())
+        self.btn_load_data.on_clicked(self.on_load_data_clicked)
 
-        # Create checkboxes for filtering, cutting, normalizing and scaling
-        ax_filter = self.fig.add_axes([0.4, 0.9, 0.2, 0.075])
-        ax_cutting = self.fig.add_axes([0.4, 0.825, 0.2, 0.075])
-        ax_normalizing = self.fig.add_axes([0.6, 0.9, 0.2, 0.075])
-        ax_stretching = self.fig.add_axes([0.6, 0.825, 0.2, 0.075])
-        self.filter_box = widgets.CheckButtons(ax_filter, ["Filter(by length)"], [True])
-        self.cut_box = widgets.CheckButtons(ax_cutting, ["Cut"], [True])
-        self.normalize_box = widgets.CheckButtons(ax_normalizing, ["Normalize"], [True])
-        self.stretch_box = widgets.CheckButtons(
-            ax_stretching, ["Stretch to same length \n (treshold below)"], [True]
+        # 2) Threshold button that opens a dialog
+        ax_thresh = self.fig.add_axes([0.24, 0.92, 0.1, 0.06])
+        self.btn_thresh = widgets.Button(
+            ax_thresh, "Threshold: " + str(self.threshold) + "\n (click to change)"
         )
+        self.btn_thresh.on_clicked(self.open_threshold_dialog)
 
-        for box in [
-            self.filter_box,
-            self.cut_box,
-            self.normalize_box,
-            self.stretch_box,
-        ]:
-            misc.increase_checkboxsize(box)
-            box.on_clicked(self.update_checkbox)
+        # 3) Sample Rate button that opens a dialog
+        ax_sr = self.fig.add_axes([0.46, 0.92, 0.1, 0.06])
+        self.btn_sr = widgets.Button(
+            ax_sr, "Rate(kHz): " + str(self.sample_rate_khz) + "\n (click to change)"
+        )
+        self.btn_sr.on_clicked(self.open_samplerate_dialog)
 
-        # Add button to start processing
-        ax_process = self.fig.add_axes([0.85, 0.875, 0.14, 0.05])
+        # 4) Manual DNA level button instead of a checkbox
+        ax_DNA = self.fig.add_axes([0.58, 0.92, 0.1, 0.06])
+        self.btn_manual = widgets.Button(
+            ax_DNA, "DNA Level: " + str(self.xpeak_DNA) + "\n (click to change)"
+        )
+        self.btn_manual.on_clicked(self.open_DNA_dialog)
+
+        # 5) Pre-process data Button
+        ax_process = self.fig.add_axes([0.73, 0.92, 0.1, 0.06])
         self.btn_process = widgets.Button(ax_process, "pre-process data")
-        self.btn_process.on_clicked(
-            lambda event: self.filter_cut_normalize_stretch(event)
+        self.btn_process.on_clicked(self.on_process_data_clicked)
+        self.draw()
+
+    def open_threshold_dialog(self, event):
+        """
+        Opens an input dialog for setting the threshold.
+        """
+        val, ok = QInputDialog.getInt(
+            None, "Set Threshold", "Enter new threshold:", self.threshold
         )
+        if ok:
+            self.threshold = val
+            self.btn_thresh.label.set_text(f"Threshold: {self.threshold}")
+            # update line
+            self.ax[0].lines[-1].set_xdata(self.threshold)
+        self.fig.canvas.draw_idle()
 
-        # Add widget for changing threshold value
-        ax_change_treshold = self.fig.add_axes([0.25, 0.875, 0.05, 0.05])
-        self.treshold_box = widgets.TextBox(
-            ax_change_treshold, r"Change Treshold", initial=str(self.treshold)
+    def open_samplerate_dialog(self, event):
+        """
+        Opens an input dialog for setting the sample rate.
+        """
+        val, ok = QInputDialog.getDouble(
+            None,
+            "Set Sample Rate",
+            "Enter new sample rate (kHz):",
+            self.sample_rate_khz,
         )
-        self.treshold_box.on_submit(lambda event: self.change_treshold(event))
+        if ok:
+            self.sample_rate_khz = val
+            self.btn_sr.label.set_text(f"Rate(kHz): {self.sample_rate_khz}")
 
-        # Make main axes smaller on the right
-        self.fig.subplots_adjust(top=0.77)
+    def open_DNA_dialog(self, event):
+        """
+        Opens an input dialog for setting the DNA level.
+        """
+        val, ok = QInputDialog.getDouble(
+            None, "Set DNA level", "Enter new DNA level", self.xpeak_DNA, decimals=4
+        )
+        if ok:
+            self.xpeak_DNA = val
+            self.btn_sr.label.set_text(
+                f"DNA level: {self.xpeak_DNA:.4f}\n(click to change)"
+            )
+            # remove self.gaussian if exists
+            if hasattr(self, "gaussian"):
+                # remove plotted line
+                self.gaussian[0].remove()
+            # remove vertical lines
+            if hasattr(self, "dnaline"):
+                self.dnaline.remove()
+            self.dnaline = self.ax[1].axvline(
+                self.xpeak_DNA, color="r", linestyle="--", label="DNA peak"
+            )
+        self.fig.canvas.draw_idle()
 
-    # Command line execution function
-    def command_line_function(self, event):
-        exec(event)
+    def init_plots(self):
+        """Initialize the two subplots."""
+        self.ax[0].set_title("Widths Histogram")
+        self.ax[1].set_title("All Points Histogram")
+        self.draw()
 
-    # Change threshold value based on textbox input
-    def change_treshold(self, event):
-        self.treshold = float(event)
-        self.plot_allwids_histogram()
-
-    # Update the state of checkboxes
-    def update_checkbox(self, label):
-        self.filter = self.filter_box.get_status()[0]
-        self.cut = self.cut_box.get_status()[0]
-        self.normalize = self.normalize_box.get_status()[0]
-        self.stretch = self.stretch_box.get_status()[0]
-
-    # Connect mouse and keyboard events
     def connect_events(self):
-        self.fig.canvas.mpl_connect("button_press_event", self.on_press)
-        self.fig.canvas.mpl_connect("button_release_event", self.on_release)
+        """
+        Connects mouse / keyboard events for:
+         - clicking on histogram to set threshold or manual level
+        """
+        self.fig.canvas.mpl_connect("button_press_event", self.on_mouse_click)
         self.fig.canvas.mpl_connect("resize_event", self.resize_font)
 
-    def on_release(self, event):
-        pass
-
-    # Handle mouse press events for peak detection and threshold setting
-    def on_press(self, event):
-        if event.inaxes == self.ax[1] and self.data_loaded:
-            self.start_point = (event.xdata, event.ydata)
-            self.detect_peaks()
-        if event.inaxes == self.ax[0] and self.data_loaded:
-            self.start_point = (event.xdata, event.ydata)
-            self.custom_treshold()
-
-    # Resize font based on figure size
     def resize_font(self, event):
         fig_width, fig_height = self.fig.get_size_inches()
         base_font_size = 4  # Base font size for a standard figure size
         scaling_factor = 6  # Adjust this factor to scale the font size
         new_font_size = base_font_size * (fig_width / scaling_factor)
 
-        # Update font sizes
-        for axx in self.ax:
-            axx.xaxis.label.set_size(new_font_size)
-            axx.yaxis.label.set_size(new_font_size)
-            axx.title.set_size(new_font_size)
-            for label in axx.get_xticklabels() + axx.get_yticklabels():
-                label.set_size(new_font_size)
-            if axx.get_legend() is not None and len(axx.get_legend().get_texts()) > 0:
-                axx.get_legend().get_texts()[0].set_size(new_font_size)
+        for txt in self.fig.findobj(lambda x: isinstance(x, mtext.Text)):
+            txt.set_fontsize(new_font_size)
 
-        # Update font sizes in all buttons and textboxes
-        self.filter_box.labels[0].set_size(new_font_size)
-        self.cut_box.labels[0].set_size(new_font_size)
-        self.normalize_box.labels[0].set_size(new_font_size)
-        self.stretch_box.labels[0].set_size(new_font_size)
-        self.btn_process.label.set_size(new_font_size)
-        self.treshold_box.label.set_size(new_font_size)
-        self.btn_load_data.label.set_size(new_font_size)
+    ################################
+    # UI Callback Methods
+    ################################
+    def on_load_data_clicked(self, event):
+        """
+        Called when 'Load Data' is clicked.
+        Lets user select a folder, loads .tdms -> raw_traces_mem
+        """
+        folder = QFileDialog.getExistingDirectory(None, "Open TDMS Folder")
+        if not folder:
+            return
+        self.savepath = folder
+        tdms_files = glob.glob(os.path.join(folder, "*.tdms"))
+        if not tdms_files:
+            self.warning("No TDMS files found in the selected folder.")
+            return
+
+        self.raw_traces_mem = deque(maxlen=len(tdms_files))
+        self.rawfilelengths.clear()
+        self.file_names = tdms_files
+        self.numfiles = len(tdms_files)
+        # progress bar
+        fig, ax = plt.subplots(figsize=(6, 1))
+        plt.subplots_adjust(left=0.1, right=0.9, top=0.8, bottom=0.2)
+        progress_bar = misc.ProgressBar(ax, self.numfiles)
+        fig.canvas.manager.set_window_title("Loading Progress")
+        fig.show()
+        # create dataframe to store metadata
+        for nf, fp in enumerate(tdms_files):
+            td = TdmsFile.read(fp)
+            for group in td.groups():
+                for channel in group.channels():
+                    arr = channel[:]
+                    self.raw_traces_mem.append(arr)
+                    self.rawfilelengths.append(len(arr))
+                    break
+                break
+            if (nf + 1) % 10 == 0 or (nf + 1) == self.numfiles:
+                progress_bar.update(nf + 1)
+                fig.canvas.flush_events()
+        self.data_loaded = True
+        print(f"Loaded {self.numfiles} raw traces from {folder}.")
+
+        # plot histogram of lengths
+        self.ax[0].clear()
+        self.ax[0].hist(self.rawfilelengths, bins=50, alpha=0.7)
+        self.ax[0].axvline(self.threshold, color="r", linestyle="--", label="threshold")
+        self.ax[0].set_title("Widths Histogram (including  padding)")
+        self.ax[0].set_xlim(0.5 * min(self.rawfilelengths), 5000)
+        self.ax[0].legend()
+
+        # histogram of all points
+        allpoints = np.concatenate(self.raw_traces_mem)
+        self.ax[1].clear()
+        self.ax[1].hist(allpoints, bins=self.nbins, alpha=0.7)
+        self.ax[1].set_yscale("log")
+        self.ax[1].set_title("All Points Histogram")
+        plt.close(fig)
         self.draw()
 
-    # Define standard categories
-    def standard_categories(self):
-        for n in range(12):
-            if str(n) not in self.dict0:
-                self.dict0[str(n)] = []
-            if n == 0:
-                self.dict0["active_categories_labels"].append((n, "0: Unassigned"))
-            if n == 10:
-                self.dict0["active_categories_labels"].append((n, "10: Removed traces"))
-            if n == 11:
-                self.dict0["active_categories_labels"].append(
-                    (n, "11: Filtered traces")
+    def on_threshold_changed(self, txt):
+        """Update self.threshold from the text box."""
+        try:
+            val = int(txt)
+            self.threshold = val
+            print(f"Threshold updated to {self.threshold}")
+        except ValueError:
+            self.warning("Threshold must be an integer.")
+
+    def on_samplerate_changed(self, txt):
+        """Update self.sample_rate_khz from the text box."""
+        try:
+            val = float(txt)
+            self.sample_rate_khz = val
+            print(f"Sample rate updated to {self.sample_rate_khz} kHz.")
+        except ValueError:
+            self.warning("Sample rate must be a float.")
+
+    def on_process_data_clicked(self, event):
+        """
+        Called when user clicks 'pre-process data'.
+        1) If no HDF file -> create one
+        2) Do filter/cut/normalize => produce 4 arrays
+        3) Build metadata
+        4) Write everything to HDF
+        """
+        if not self.data_loaded:
+            self.warning("No data loaded yet.")
+            return
+
+        # ensure we have an HDF file
+        if not self.parent.hdf_filepath:
+            self.parent.create_hdf(folder=self.savepath)
+
+            # For storing event metadata
+        self.metadata_df = pd.DataFrame()
+
+        # pipeline
+        self.filter_cut_normalize_stretch()
+        self.get_event_metadata()  # or load from .dat if you want
+        self.write_data_to_hdf()
+
+    ################################
+    # Mouse Click on Plots
+    ################################
+    def on_mouse_click(self, event):
+        """
+        Called whenever user clicks in the figure.
+        - If click in ax[0], sets threshold with the x-value
+        - If click in ax[1]  sets xpeak_DNA with the x-value
+          and tries a gaussian fit or something
+        """
+        # check which axes
+        if event.inaxes == self.ax[0]:
+            # user clicked on left histogram => set threshold
+            xval = event.xdata
+            if xval is not None:
+                self.threshold = int(xval)
+                print(f"Threshold set from click: {self.threshold}")
+                # update the red line
+                self.ax[0].lines[-1].set_xdata(self.threshold)
+                # update button label
+                self.btn_thresh.label.set_text(
+                    f"Threshold: {self.threshold}\n (click to change)"
+                )
+                self.fig.canvas.draw_idle()
+
+        elif event.inaxes == self.ax[1]:
+            # user clicked on right histogram
+            xval = event.xdata
+            if xval is not None:
+                self.detect_dna_peak(xval)
+                # update button label
+                self.btn_manual.label.set_text(
+                    f"DNA Level: {self.xpeak_DNA:.4f}\n(click to change)"
                 )
 
-    # Load data from TDMS files
-    def load_data(self, numpointsaverage=50):
-        if not isinstance(numpointsaverage, int):
-            print("numpointsaverage should be an integer")
-            print(numpointsaverage)
-        else:
-            print("Start loading data")
-
-        file_dialog = QFileDialog()
-        folder = file_dialog.getExistingDirectory(None, "Open TDMS Folder")
-        if folder:
-            import glob
-
-            files = glob.glob(folder + "/*.tdms")
-
-        if files:
-            l = len(files)
-            if folder + "\Timed events.tdms" in files:
-                files.remove(folder + "\Timed events.tdms")
-                l -= 1
-                print("Timed events file removed")
-            self.rawfiles = [[] for _ in range(l)]
-            self.rawfilelengths = np.zeros(l, dtype=int)
-
-            fig, ax = plt.subplots(figsize=(6, 1))
-            plt.subplots_adjust(left=0.1, right=0.9, top=0.8, bottom=0.2)
-            progress_bar = misc.ProgressBar(ax, l)
-            fig.canvas.manager.set_window_title("Loading Progress")
-            fig.show()
-
-            for nf, file in enumerate(files):
-                tdms_file = TdmsFile.read(file)
-                for group in tdms_file.groups():
-                    for channel in group.channels():
-                        trace = channel[:]
-                        if numpointsaverage == None or numpointsaverage == 0:
-                            averagestart = 0
-                        else:
-                            averagestart = np.mean(trace[:numpointsaverage])
-                        self.rawfiles[nf] = trace - averagestart
-                        self.rawfilelengths[nf] = len(trace)
-
-                if (nf + 1) % 10 == 0 or (nf + 1) == l:
-                    progress_bar.update(nf + 1)
-                    fig.canvas.flush_events()
-
-            self.dict0["traces"] = self.rawfiles
-            self.dict0["lengths"] = np.array(self.rawfilelengths)
-            self.dict0["allpoints"] = np.concatenate(self.rawfiles)
-            self.dict0["numfiles"] = l
-            self.data_loaded = True
-            self.numfiles = l
-
-            if os.path.isfile(folder + "/Event statistics.dat"):
-                self.load_event_statistics(folder + "/Event statistics.dat")
-
-            self.plot_allwids_histogram()
-            self.plot_allp_histogram()
-            self.standard_categories()
-            plt.close(fig)
-
-    # Load event statistics from file
-    def load_event_statistics(self, path):
-        data = pd.read_csv(path, sep="\t", header=0)
-        for header in [
-            "Event duration (s)",
-            "Mean event current (nA)",
-            "Peak current value (nA)",
-            "Event charge deficit (fC)",
-        ]:
-            if header in data.keys():
-                if (
-                    header == "Mean event current (nA)"
-                    or header == "Peak current value (nA)"
-                ):
-                    self.dict0[header] = -data[header].values
-                else:
-                    self.dict0[header] = data[header].values
-
-    # Plot histogram of event widths
-    def plot_allwids_histogram(self):
-        self.ax[0].clear()
-        if "lengths" in self.dict0:
-            X = self.dict0["lengths"]
-            bins = np.logspace(np.log10(min(X)), np.log10(max(X)), 50)
-            histdata = self.ax[0].hist(
-                self.dict0["lengths"], bins=bins, alpha=0.75, label="Widths Histogram"
-            )
-            self.ax[0].set_title("Widths Histogram")
-            self.ax[0].axvline(
-                self.treshold, color="r", linestyle="--", label="treshold"
-            )
-            self.ax[0].set_xlabel("event length [ms]")
-            self.ax[0].set_ylabel("counts")
-            self.ax[0].set_yscale("symlog", linthresh=0.8, linscale=0.3)
-
-            maxval = max(histdata[0])
-            ytickvals = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
-            for y in ytickvals:
-                if maxval < y:
-                    self.ax[0].set_yticks(ytickvals[: ytickvals.index(y) + 1])
-                    self.ax[0].yaxis.set_major_formatter(
-                        plt.FuncFormatter(lambda x, _: int(x))
-                    )
-                    self.ax[0].set_ylim(0, ytickvals[ytickvals.index(y) + 1])
-                    break
-
-            self.ax[0].set_xscale("symlog", linthresh=min(X))
-            xticks = [100, 200, 500, 1000, 2000, 5000, 10000]
-            xticksmin = [x for x in xticks if x < min(X)]
-            xticksmax = [x for x in xticks if x > max(X)]
-            if len(xticksmin) > 0:
-                minv = xticksmin[-1]
-                for x in xticksmin[:-1]:
-                    xticks.remove(x)
-            else:
-                maxv = 0
-            if len(xticksmax) > 0:
-                maxv = xticksmax[0]
-                for x in xticksmax[1:]:
-                    xticks.remove(x)
-            else:
-                maxv = 10000
-            self.ax[0].set_xlim([minv - 10, maxv + 10])
-            self.ax[0].set_xticks(xticks)
-            self.ax[0].xaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: int(x)))
-            self.ax[0].legend(loc="upper right", fontsize="small")
-        else:
-            self.ax[0].text(
-                0.5,
-                0.5,
-                "Load data first",
-                horizontalalignment="center",
-                verticalalignment="center",
-                transform=self.ax[0].transAxes,
-            )
-        self.draw()
-
-    # Set custom threshold based on click event
-    def custom_treshold(self):
-        self.treshold = int(self.start_point[0])
-        for line in self.ax[0].lines:
-            if line.get_linestyle() == "--":
-                line.remove()
-        self.ax[0].axvline(self.treshold, color="r", linestyle="--", label="treshold")
-        self.treshold_box.set_val(str(self.treshold))
-
-    # Plot histogram of all data points
-    def plot_allp_histogram(self):
-        self.ax[1].clear()
-        if "allpoints" in self.dict0:
-            minval = min(self.dict0["allpoints"])
-            maxval = max(self.dict0["allpoints"])
-            self.allpointshistogram = self.ax[1].hist(
-                self.dict0["allpoints"], bins=self.nbins, alpha=0.75
-            )
-            self.ax[1].set_title("All Points Histogram")
-            self.ax[1].set_xlabel("current value [nA]")
-            self.ax[1].set_ylabel("counts")
-
-            maxvalx = max(self.allpointshistogram[1])
-            maxvaly = max(self.allpointshistogram[0])
-            self.ax[1].set_yscale("log")
-            ytickvals = [x * z for x in [1, 2, 5] for z in 10 ** np.arange(0, 8)]
-            for y in ytickvals:
-                if maxvaly < y:
-                    self.ax[1].set_yticks(ytickvals[: ytickvals.index(y) + 1])
-                    break
-            self.ax[1].set_ylim(0.5, ytickvals[ytickvals.index(y) + 1])
-            if minval < -1:
-                self.ax[1].set_xlim([-1, maxvalx + 0.1])
-
-            maxcount = max(self.allpointshistogram[0])
-            max_index = min(
-                np.argwhere(self.allpointshistogram[0] > 0.0001 * maxcount)
-            )[0]
-
-        else:
-            self.ax[1].text(
-                0.5,
-                0.5,
-                "Load data first",
-                horizontalalignment="center",
-                verticalalignment="center",
-                transform=self.ax[1].transAxes,
-            )
-        self.draw()
-
-    # Detect peaks in the data
-    def detect_peaks(self):
-        xval = self.start_point[0]
-        cutoff = xval / 2
-        if "allpoints" in self.dict0:
-            X = self.allpointshistogram
-            max_index = min(np.argwhere(X[1] > cutoff))[0]
-            ydata = X[0][:max_index]
-            xdata = X[1][:max_index] + np.diff(X[1][: max_index + 1]) / 2
-            p0 = [max(ydata), xval, 0.05, 0]
-            popt, _ = curve_fit(gaussian, xdata, ydata, p0=p0)
-            xpeak_I0 = popt[1]
-            xpeak_DNA = 0
-            if len(self.ax[1].lines) > 0:
-                for line in self.ax[1].lines:
-                    if line.get_linestyle() == "--":
-                        line.remove()
-            self.ax[1].axvline(xpeak_DNA, color="r", linestyle="--", label="DNA peak")
-            self.ax[1].axvline(xpeak_I0, color="g", linestyle="--", label="I0 peak")
-            Yplot = gaussian(xdata, *popt)
-            self.ax[1].plot(xdata, Yplot, "k--", label="Gaussian fit")
-            self.ax[1].legend()
-            self.draw()
-            self.xpeak_DNA = xpeak_DNA
-            self.xpeak_I0 = xpeak_I0
-
-    # Filter, cut, normalize, and stretch the data
-    def filter_cut_normalize_stretch(self, event):
-        processedtraces = np.zeros((self.numfiles, self.treshold))
-        maskarray = np.zeros((self.numfiles, self.treshold), dtype=bool)
-        startstopindices = np.zeros((self.numfiles, 2), dtype=int)
-        for i in range(self.numfiles):
-            trace = np.copy(self.rawfiles[i])
-            if self.dict0["lengths"][i] > self.treshold and self.filter == True:
-                self.dict0["11"].append(i)
-                maskarray[i] = np.ones_like(maskarray[i], dtype=bool)
-                x0 = np.linspace(0, len(trace), self.treshold)
-                x1 = np.linspace(0, len(trace), len(trace))
-                processedtraces[i] = np.interp(x0, x1, trace)
-            else:
-                self.dict0["0"].append(i)
-                if self.cut == True:
-                    firstpoint, lastpoint, cutoff = self.find_cutoff_pos(trace)
-                    startstopindices[i][0] = firstpoint
-                    startstopindices[i][1] = lastpoint
-                    trace = trace[firstpoint:lastpoint]
-                if self.normalize == True:
-                    trace /= np.abs(self.xpeak_I0)
-                if self.stretch == True:
-                    x = np.linspace(0, 1, len(trace))
-                    xnew = np.linspace(0, 1, self.treshold)
-                    trace = np.interp(xnew, x, trace)
-                else:
-                    trace = np.pad(trace, (0, self.treshold - len(trace)))
-                processedtraces[i] = trace
-        self.dict0["traces_processed"] = np.ma.masked_array(processedtraces, maskarray)
-        self.dict0["startstopindices"] = startstopindices
-        print("Data processed")
-        self.dict0["processed"] = True
+    ###############################
+    # Filter/Cut/Normalize/Stretch
+    ###############################
 
     # Find cutoff positions in the trace
-    def find_cutoff_pos(self, trace, cutoff_perc=0.4):
+    def find_cutoff_pos(self, trace, cutoff_perc=0.75):
         firstpoint = 0
         lastpoint = len(trace) - 1
         cutoff = self.xpeak_DNA + cutoff_perc * (self.xpeak_I0 - self.xpeak_DNA)
@@ -431,17 +355,484 @@ class LoadAndHist(FigureCanvas):
                 break
         return firstpoint, lastpoint, cutoff
 
-    # Return the data dictionary
-    def return_dict(self):
-        return self.dict0
+    def filter_cut_normalize_stretch(self):
+        """
+        Create 4 arrays:
+          filtered_mem
+          cut_mem
+          norm_mem
+          stretch_mem
+        shape = (numfiles, threshold)
+        Example logic:
+          - filter: copy up to threshold
+          - cut: skip 50 from start/end if possible
+          - norm: zero-mean
+          - stretch: just copy norm for now
+        """
+        N = self.numfiles
+        th = self.threshold
+        self.filtered_mem = np.zeros((N, th), dtype=np.float32)
+        self.cut_mem = np.zeros((N, th), dtype=np.float32)
+        self.norm_mem = np.zeros((N, th), dtype=np.float32)
+        self.stretch_mem = np.zeros((N, th), dtype=np.float32)
 
-    # Save the data dictionary to a file
-    def save_dict(self):
-        file_dialog = QFileDialog()
-        filename, _ = file_dialog.getSaveFileName(
-            None, "Save file", "", "Pickle files (*.pkl)"
+        columns = [
+            "category",
+            "Event duration (us)",
+            "Mean event current (nA)",
+            "Peak current value (nA)",
+            "Event charge deficit (fC)",
+            "fulllength",
+            "start",
+            "stop",
+        ]
+        self.metadata_df = pd.DataFrame(
+            data=np.nan, index=range(self.numfiles), columns=columns
         )
-        if filename:
-            with open(filename, "wb") as f:
-                pickle.dump(self.dict0, f)
-        print("Data saved in ", filename)
+        # filter
+        for i, arr in enumerate(self.raw_traces_mem):
+            if len(arr) < th:
+                copy_len = len(arr)
+                self.filtered_mem[i, :copy_len] = arr[:copy_len]
+                self.metadata_df.loc[i, "category"] = 0
+                firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
+                trace = arr[firstpoint:lastpoint]
+                length = lastpoint - firstpoint
+                if length > 30:
+                    self.metadata_df.loc[i, "start"] = firstpoint
+                    self.metadata_df.loc[i, "stop"] = lastpoint
+                    self.metadata_df.loc[i, "fulllength"] = copy_len
+                    self.metadata_df.loc[i, "Event duration (us)"] = length
+                    trace_pad = np.pad(trace, (0, th - len(trace)))
+                    self.cut_mem[i] = trace_pad
+                    self.norm_mem[i] = trace_pad / self.xpeak_DNA
+                    x = np.linspace(0, 1, len(trace))
+                    xnew = np.linspace(0, 1, th)
+                    trace_stretch = np.interp(xnew, x, trace)
+                    self.stretch_mem[i] = trace_stretch
+                    self.metadata_df.loc[i, "category"] = 0
+                else:
+                    # insert nans
+                    self.filtered_mem[i] = np.NaN
+                    self.cut_mem[i] = np.NaN
+                    self.norm_mem[i] = np.NaN
+                    self.stretch_mem[i] = np.NaN
+                    self.metadata_df.loc[i, "category"] = 12
+                    # check if category 12 exists already in attributes
+                    self.cat12_flag = True
+            else:
+                # insert nans
+                self.filtered_mem[i] = np.NaN
+                self.cut_mem[i] = np.NaN
+                self.norm_mem[i] = np.NaN
+                self.stretch_mem[i] = np.NaN
+                self.metadata_df.loc[i, "category"] = 11
+
+    ###############################
+    # Build Metadata
+    ###############################
+    def get_event_metadata(self):
+        """
+        Compute basic stats for each trace:
+         - fulllength
+         - event_duration_s
+         - mean event current, peak current
+         - event charge deficit
+        Then store in self.metadata_df
+        """
+        if os.path.isfile(self.savepath + "/Event statistics.dat"):
+            self.load_event_statistics(self.savepath + "/Event statistics.dat")
+        else:
+            self.build_event_statistics()
+
+    def load_event_statistics(self, filename):
+        data = pd.read_csv(filename, sep="\t", header=0)
+        # check that the length of the columns is the same as the number of files
+        if "Event duration (s)" in data.keys():
+            if len(data["Event duration (s)"]) == self.numfiles:
+                samedims = True
+            else:
+                self.warning(
+                    f"Data dimensions of Event statistics file dont' match.\n length_data={self.numfiles}, length_stat={self.numfiles}. Please delete and reload to continue"
+                )
+                return
+            """
+            else:
+                # check if bulk of loaded files starts with "Separateevent",
+                # separate files [0] after last /
+                string = self.files[0].split("/")[-1]
+                if string[:14] == "Separateevent":
+                    samedims = False
+                    numbers = self.extract_numbers()
+                    for n in range(len(data["Event duration (s)"])):
+                        if n not in numbers:
+                            self.parent.shared_dict["11"].append(n)
+            """
+        else:
+            self.warning(
+                "Problem with Event statistics file . Please delete and reload to continue"
+            )
+            return
+
+        for header in [
+            "Event duration (s)",
+            "Mean event current (nA)",
+            "Peak current value (nA)",
+            "Event charge deficit (fC)",
+        ]:
+            if header in data.keys():
+                if header == "Event duration (s)":
+                    header1 = "Event duration (us)"
+                    self.metadata_df[header1] = data[header].values * 1e6
+                elif (
+                    header == "Mean event current (nA)"
+                    or header == "Peak current value (nA)"
+                ):
+                    self.metadata_df[header] = -data[header].values
+                else:
+                    self.metadata_df[header] = data[header].values
+
+                '''
+                else:
+                    # getindices from the numbers in self.files
+                    """update "traces", "lengths", "allpoints"
+                    considering the changed indexing of the files"""
+                    for key in ["traces", "lengths", "allpoints"]:
+                        # create masked array with the larger shape now
+                        newarray = np.ma.masked_array(
+                            np.zeros_like(self.parent.shared_dict[key]), mask=False
+                        )
+                        # fill the new array with the old data
+                        for n0, n in enumerate(numbers):
+                            newarray[n] = self.parent.shared_dict[key][n0]
+                            newarray.mask[n] = True
+                        self.parent.shared_dict[key] = newarray
+                '''
+            else:
+                self.warning(
+                    "Problem with Event statistics file (missing column). Please delete and reload to continue"
+                )
+                return
+
+    def extract_numbers(self):
+        numbers = np.zeros(len(self.files), dtype=int)
+        for n, path in enumerate(self.files):
+            match = re.search(r"Separateevent (\d+)", path)
+            if match:
+                numbers.append(int(match.group(1)))
+        return numbers
+
+    def build_event_statistics(self):
+        category_array = self.metadata_df["category"]
+        for i, cat in enumerate(category_array):
+            if cat != 11 and cat != 12:
+                if pd.isna(self.metadata_df.loc[i, "Event duration (us)"]):
+                    self.warning("Event duration not found for trace " + str(i))
+                    continue
+                length = int(self.metadata_df.loc[i, "Event duration (us)"])
+                cut_trace = self.cut_mem[i, :length]
+                if np.isnan(cut_trace).any():
+                    continue
+                mean_ = cut_trace.mean()
+                peak_ = cut_trace.min()
+                ECD = length * mean_
+                self.metadata_df["Mean event current (nA)"][i] = mean_
+                self.metadata_df["Peak current value (nA)"][i] = peak_
+                self.metadata_df["Event charge deficit (fC)"][i] = ECD
+
+        # print("Built metadata_df:\n", self.metadata_df.head())
+
+    ###############################
+    # Peak Detection
+    ###############################
+
+    def detect_dna_peak(self, xval):
+        """
+        Restored version of detect_dna_peak that:
+        1) Takes the x-value from the click.
+        2) Applies a partial region or cutoff logic to find approximate data around xval.
+        3) Does a Gaussian curve fit with curve_fit.
+        4) Sets xpeak_DNA, draws lines on the histogram, etc.
+        """
+        if not self.data_loaded:
+            return
+
+        # 1) Gather histogram data from the right histogram
+        #    (If you stored them in self.ax[1], or re-plot them dynamically)
+        # Here is an example approach:
+        n, bins = np.histogram(np.concatenate(self.raw_traces_mem), bins=self.nbins)
+        # midpoints for each bin
+        xdata = bins[:-1] + np.diff(bins) / 2
+        ydata = n
+
+        # 2) Optionally define a cutoff region near xval, so we only fit around the chosen peak.
+        #    Suppose we fit ±some_width around xval. For demonstration:
+        fit_width = (bins[-1] - bins[0]) * 0.1  # e.g. 10% of the full range
+        left_bound = xval - fit_width
+        right_bound = xval + fit_width
+        # Filter xdata, ydata to that region
+        mask = (xdata >= left_bound) & (xdata <= right_bound)
+        x_fit = xdata[mask]
+        y_fit = ydata[mask]
+        if len(x_fit) < 3:
+            print("Not enough data points in the selected region to fit.")
+            return
+
+        # 3) Provide an initial guess p0 for A, mu, sigma, offset
+        p0 = [max(y_fit), xval, 0.05, min(y_fit)]  # adjust to your typical scale
+        try:
+            popt, _ = curve_fit(gaussian, x_fit, y_fit, p0=p0)
+            # 4) popt holds [A, mu, sigma, offset]
+            self.xpeak_DNA = popt[1]
+            self.xpeak_I0 = 0  # or something else if you had logic for I0
+            print(f"DNA peak fitted at {self.xpeak_DNA}, I0 set to {self.xpeak_I0}")
+
+            # 5) Plot the fit line + vertical lines
+            # Re-plot or overlay the histogram with alpha
+            self.ax[1].clear()
+            self.ax[1].hist(
+                np.concatenate(self.raw_traces_mem), bins=self.nbins, alpha=0.6
+            )
+            # Plot the fitted Gaussian over the entire x_fit region
+            x_fine = np.linspace(x_fit[0], x_fit[-1], 200)
+            y_fine = gaussian(x_fine, *popt)
+            self.gaussian = self.ax[1].plot(x_fine, y_fine, "r--", label="Gaussian fit")
+
+            self.dnaline = self.ax[1].axvline(
+                self.xpeak_DNA, color="r", linestyle="--", label="DNA peak"
+            )
+            self.ax[1].axvline(
+                self.xpeak_I0, color="g", linestyle="--", label="I0 peak"
+            )
+            self.ax[1].legend()
+            self.ax[1].set_yscale("log")
+            self.ax[1].set_title("All Points Histogram (Fitted)")
+            self.draw()
+            # save I0 level, DNA peak, etc. to metadata_df
+
+        except RuntimeError:
+            print(
+                "Gaussian fit failed; try adjusting your click or the initial guesses."
+            )
+
+    ###############################
+    # Write Data to HDF
+    ###############################
+    def write_data_to_hdf(self):
+        """
+        1) Writes each raw trace => /trace_data/raw_traces/trace_i
+        2) Writes 4 arrays => /trace_data/processed_traces/
+        3) Writes metadata_df => /trace_metadata/trace_metadata_table
+        4) Writes program_attributes => threshold, sample_rate, file_location, categories
+        """
+        hf_path = self.parent.hdf_filepath
+        if not hf_path:
+            self.warning("No HDF file path set. Can't save.")
+            return
+
+        # Step 1: raw traces
+        with tb.open_file(hf_path, mode="a") as f:
+            if not hasattr(f.root, "trace_data"):
+                f.create_group("/", "trace_data", "Trace Data")
+            trace_data_grp = f.root.trace_data
+
+            # raw_traces
+            if not hasattr(trace_data_grp, "raw_traces"):
+                raw_grp = f.create_group(trace_data_grp, "raw_traces", "Raw Traces")
+            else:
+                raw_grp = trace_data_grp.raw_traces
+
+            # Write each as trace_i
+            for i, arr in enumerate(self.raw_traces_mem):
+                ds_name = f"trace_{i}"
+                if hasattr(raw_grp, ds_name):
+                    f.remove_node(raw_grp, ds_name)
+                shape_ = arr.shape
+                atom_ = tb.Atom.from_dtype(arr.dtype)
+                ds_ = f.create_carray(raw_grp, ds_name, atom_, shape_)
+                ds_[:] = arr
+
+            # processed_traces
+            if not hasattr(trace_data_grp, "processed_traces"):
+                proc_grp = f.create_group(
+                    trace_data_grp, "processed_traces", "Processed Traces"
+                )
+            else:
+                proc_grp = trace_data_grp.processed_traces
+
+            def write_2d(name, arr):
+                if hasattr(proc_grp, name):
+                    f.remove_node(proc_grp, name)
+                shape_ = arr.shape
+                atom_ = tb.Atom.from_dtype(arr.dtype)
+                filters_ = tb.Filters(complevel=5, complib="zlib")
+                ds_ = f.create_carray(proc_grp, name, atom_, shape_, filters=filters_)
+                ds_[:] = arr
+
+            write_2d("filtered_traces", self.filtered_mem)
+            write_2d("cut_traces", self.cut_mem)
+            write_2d("normalized_traces", self.norm_mem)
+            write_2d("stretched_traces", self.stretch_mem)
+
+        # Step 2: metadata_df => /trace_metadata/trace_metadata_table
+        store = pd.HDFStore(hf_path, mode="a")
+        store.put(
+            "/trace_metadata/trace_metadata_table",
+            self.metadata_df,
+            format="table",
+            data_columns=True,
+        )
+        store.close()
+
+        # Step 3: program_attributes
+        with tb.open_file(hf_path, mode="a") as f:
+            if not hasattr(f.root, "program_attributes"):
+                prog_grp = f.create_group("/", "program_attributes", "Program Metadata")
+            else:
+                prog_grp = f.root.program_attributes
+
+            prog_grp._v_attrs.processed = True
+            prog_grp._v_attrs.numfiles = self.numfiles
+            prog_grp._v_attrs.threshold = self.threshold
+            prog_grp._v_attrs.sample_rate_khz = self.sample_rate_khz
+            prog_grp._v_attrs.xpeak_DNA = self.xpeak_DNA
+            if self.file_names:
+                folder_ = os.path.dirname(self.file_names[0])
+                prog_grp._v_attrs.file_location = folder_
+
+            # store category display names
+            cat_grp_name = "active_categories"
+            if hasattr(prog_grp, cat_grp_name):
+                f.remove_node(prog_grp, cat_grp_name, recursive=True)
+            cat_grp = f.create_group(prog_grp, cat_grp_name, "Active Categories")
+            # Define category names
+            categories = {"0": ["Unassigned", True], "11": ["Filtered", False]}
+            if self.cat12_flag:
+                categories["12"] = ["Pre-processing problems", False]
+
+            # Create a subgroup for each category
+            for cat_id, cat_properties in categories.items():
+                sub_grp = f.create_group(cat_grp, f"cat_{cat_id}", f"Category {cat_id}")
+                sub_grp._v_attrs.display_name = f"{cat_id}: {cat_properties[0]}"
+                sub_grp._v_attrs.active = cat_properties[1]
+
+        print("Data successfully written to HDF.")
+        self.parent.unlock_tabs()
+
+    def import_hdf_data(self):
+        """
+        Imports data from an existing HDF file and recreates the plots/parameters on Tab 1.
+        """
+        # Make sure we have a valid HDF path
+        hf_path = self.parent.hdf_filepath
+        if not hf_path or not os.path.exists(hf_path):
+            self.warning("No valid HDF file to import from.")
+            return
+
+        try:
+            self.unlockflag = False
+            # Open read-only
+            with tb.open_file(hf_path, mode="r") as f:
+                # -----------------------------
+                # 1) Read program_attributes
+                # -----------------------------
+                if hasattr(f.root, "program_attributes"):
+                    pa = f.root.program_attributes._v_attrs
+                    # Restore threshold
+                    if hasattr(pa, "threshold"):
+                        self.threshold = pa.threshold
+                    # Restore sample_rate_khz
+                    if hasattr(pa, "sample_rate_khz"):
+                        self.sample_rate_khz = pa.sample_rate_khz
+                    # If you saved xpeak_DNA or other attributes, restore them similarly
+                    if hasattr(pa, "xpeak_DNA"):
+                        self.xpeak_DNA = pa.xpeak_DNA
+                    if hasattr(pa, "numfiles"):
+                        self.numfiles = pa.numfiles
+                    if hasattr(pa, "processed"):
+                        self.data_loaded = pa.processed
+                        if not self.data_loaded:
+                            self.warning("HDF file not fully processed.")
+                        else:
+                            self.unlockflag = True
+
+                # -----------------------------
+                # 2) Read raw_traces
+                # -----------------------------
+                self.raw_traces_mem.clear()
+                self.rawfilelengths.clear()
+
+                if hasattr(f.root.trace_data, "raw_traces") and self.numfiles > 0:
+                    raw_grp = f.root.trace_data.raw_traces
+                    # raw_traces is a group containing multiple carrays or earrays, e.g. trace_1, trace_2, ...
+                    trace_nodes = raw_grp._f_list_nodes()
+                    for node in trace_nodes:
+                        arr = node[:]  # read the entire array
+                        self.raw_traces_mem.append(arr)
+                        self.rawfilelengths.append(len(arr))
+                else:
+                    # show warning
+                    self.warning(
+                        "Your HDF file does not contain traces. Please start by loading new data"
+                    )
+                    return
+
+            # -----------------------------
+            # 3) read metadata_df
+            # -----------------------------
+            store = pd.HDFStore(hf_path, mode="r")
+            if "/trace_metadata/trace_metadata_table" in store:
+                self.metadata_df = store["/trace_metadata/trace_metadata_table"]
+            else:
+                self.warning("No metadata found in HDF file.")
+            store.close()
+
+            # -----------------------------
+            # 4) Update UI elements
+            # -----------------------------
+            self.btn_thresh.label.set_text(
+                "Threshold: " + str(self.threshold) + " \n (click to change)"
+            )
+            self.btn_sr.label.set_text(
+                "Sample rate (kHz): " + str(self.threshold) + " \n (click to change)"
+            )
+            self.btn_manual.label.set_text(
+                "DNA Level: " + str(self.xpeak_DNA) + "\n (click to change)"
+            )
+
+            # -----------------------------
+            # 5) Re-create the plots
+            # -----------------------------
+            self.ax[0].clear()
+            self.ax[0].hist(self.rawfilelengths, bins=50, alpha=0.7)
+            self.ax[0].axvline(
+                self.threshold, color="r", linestyle="--", label="threshold"
+            )
+            self.ax[0].set_title("Widths Histogram (including  padding)")
+            self.ax[0].legend()
+
+            allpoints = np.concatenate(self.raw_traces_mem)
+            self.ax[1].clear()
+            self.ax[1].hist(allpoints, bins=self.nbins, alpha=0.7)
+            self.ax[1].set_yscale("log")
+            self.ax[1].set_title("All Points Histogram")
+
+            self.draw()
+            self.data_loaded = True
+            print("HDF data imported successfully into Tab1.")
+            if self.unlockflag:
+                self.parent.unlock_tabs()
+            else:
+                self.warning(
+                    "HDF file not fully processed. Start from scratch to avoid complications"
+                )
+
+        except Exception as e:
+            self.warning(f"Failed to import data:\n{e}")
+
+    ###############################
+    # Warning Helper
+    ###############################
+    def warning(self, msg):
+        print("Warning:", msg)
+        QMessageBox.warning(None, "Warning", msg)
