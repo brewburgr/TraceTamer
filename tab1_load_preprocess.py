@@ -1,4 +1,6 @@
 import sys
+
+sys.path.append("../")
 import misc
 import os
 import re
@@ -11,7 +13,7 @@ from nptdms import TdmsFile
 from collections import deque
 
 import tables as tb
-from PyQt6.QtWidgets import QFileDialog, QMessageBox, QInputDialog
+from PyQt6.QtWidgets import QFileDialog, QMessageBox, QInputDialog, QComboBox
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
 import matplotlib.widgets as widgets
@@ -74,6 +76,7 @@ class LoadAndHist(FigureCanvas):
         self.xpeak_I0 = 0
 
         # UI / Plot Setup
+        # self.fig.set_dpi(20)
         self.setup_ui()
         self.connect_events()
         self.init_plots()
@@ -103,7 +106,7 @@ class LoadAndHist(FigureCanvas):
         self.btn_thresh.on_clicked(self.open_threshold_dialog)
 
         # 3) Sample Rate button that opens a dialog
-        ax_sr = self.fig.add_axes([0.46, 0.92, 0.1, 0.06])
+        ax_sr = self.fig.add_axes([0.4, 0.92, 0.1, 0.06])
         self.btn_sr = widgets.Button(
             ax_sr, "Rate(kHz): " + str(self.sample_rate_khz) + "\n (click to change)"
         )
@@ -112,7 +115,7 @@ class LoadAndHist(FigureCanvas):
         # 4) Manual DNA level button instead of a checkbox
         ax_DNA = self.fig.add_axes([0.58, 0.92, 0.1, 0.06])
         self.btn_manual = widgets.Button(
-            ax_DNA, "DNA Level: " + str(self.xpeak_DNA) + "\n (click to change)"
+            ax_DNA, f"DNA Level: " + str(self.xpeak_DNA) + "\n (click to change)"
         )
         self.btn_manual.on_clicked(self.open_DNA_dialog)
 
@@ -154,18 +157,22 @@ class LoadAndHist(FigureCanvas):
         """
         Opens an input dialog for setting the DNA level.
         """
+        if self.xpeak_DNA is None:
+            self.xpeak_DNA = 0.0
         val, ok = QInputDialog.getDouble(
             None, "Set DNA level", "Enter new DNA level", self.xpeak_DNA, decimals=4
         )
         if ok:
             self.xpeak_DNA = val
-            self.btn_sr.label.set_text(
+            self.btn_manual.label.set_text(
                 f"DNA level: {self.xpeak_DNA:.4f}\n(click to change)"
             )
             # remove self.gaussian if exists
             if hasattr(self, "gaussian"):
-                # remove plotted line
-                self.gaussian[0].remove()
+                if len(self.gaussian) > 0:
+                    for line in self.gaussian:
+                        line.remove()
+                self.gaussian.clear()
             # remove vertical lines
             if hasattr(self, "dnaline"):
                 self.dnaline.remove()
@@ -176,7 +183,7 @@ class LoadAndHist(FigureCanvas):
 
     def init_plots(self):
         """Initialize the two subplots."""
-        self.ax[0].set_title("Widths Histogram")
+        self.ax[0].set_title("Event duration Histogram")
         self.ax[1].set_title("All Points Histogram")
         self.draw()
 
@@ -208,7 +215,8 @@ class LoadAndHist(FigureCanvas):
         folder = QFileDialog.getExistingDirectory(None, "Open TDMS Folder")
         if not folder:
             return
-        self.savepath = folder
+        self.datapath = folder
+        self.parent.datapath = folder
         tdms_files = glob.glob(os.path.join(folder, "*.tdms"))
         if not tdms_files:
             self.warning("No TDMS files found in the selected folder.")
@@ -217,7 +225,16 @@ class LoadAndHist(FigureCanvas):
         self.raw_traces_mem = deque(maxlen=len(tdms_files))
         self.rawfilelengths.clear()
         self.file_names = tdms_files
-        self.numfiles = len(tdms_files)
+        # check if file_names contains "Timed events" and remove them
+        if self.datapath + "\\Timed events.tdms" in self.file_names:
+            self.file_names.remove(self.datapath + "\\Timed events.tdms")
+        elif self.datapath + "/Timed events.tdms" in self.file_names:
+            self.file_names.remove(self.datapath + "/Timed events.tdms")
+        if self.datapath + "\\Multicolumn.tdms" in self.file_names:
+            self.file_names.remove(self.datapath + "\\Multicolumn.tdms")
+        elif self.datapath + "/Multicolumn.tdms" in self.file_names:
+            self.file_names.remove(self.datapath + "/Multicolumn.tdms")
+        self.numfiles = len(self.file_names)
         # progress bar
         fig, ax = plt.subplots(figsize=(6, 1))
         plt.subplots_adjust(left=0.1, right=0.9, top=0.8, bottom=0.2)
@@ -242,17 +259,28 @@ class LoadAndHist(FigureCanvas):
 
         # plot histogram of lengths
         self.ax[0].clear()
-        self.ax[0].hist(self.rawfilelengths, bins=50, alpha=0.7)
+        # get logarithmic binning
+        bins = np.logspace(
+            np.log10(0.5 * min(self.rawfilelengths)),
+            np.log10(max(self.rawfilelengths)),
+            50,
+        )
+        self.ax[0].hist(self.rawfilelengths, bins=bins, alpha=0.7)
         self.ax[0].axvline(self.threshold, color="r", linestyle="--", label="threshold")
-        self.ax[0].set_title("Widths Histogram (including  padding)")
+        self.ax[0].set_title("Event duration Histogram (including  padding)")
         self.ax[0].set_xlim(0.5 * min(self.rawfilelengths), 5000)
         self.ax[0].legend()
 
         # histogram of all points
         allpoints = np.concatenate(self.raw_traces_mem)
         self.ax[1].clear()
-        self.ax[1].hist(allpoints, bins=self.nbins, alpha=0.7)
+        bins = np.linspace(-1,0.1,100)
+        hist = self.ax[1].hist(allpoints, bins=bins, alpha=0.7)
         self.ax[1].set_yscale("log")
+        #get max value of bin
+        maxval = np.max(hist[0])
+        self.ax[1].set_ylim(maxval/1e3, maxval)
+        #self.
         self.ax[1].set_title("All Points Histogram")
         plt.close(fig)
         self.draw()
@@ -289,7 +317,7 @@ class LoadAndHist(FigureCanvas):
 
         # ensure we have an HDF file
         if not self.parent.hdf_filepath:
-            self.parent.create_hdf(folder=self.savepath)
+            self.parent.create_hdf(folder=self.datapath)
 
             # For storing event metadata
         self.metadata_df = pd.DataFrame()
@@ -339,10 +367,12 @@ class LoadAndHist(FigureCanvas):
     ###############################
 
     # Find cutoff positions in the trace
-    def find_cutoff_pos(self, trace, cutoff_perc=0.75):
+    def find_cutoff_pos(self, trace, cutoff_perc=0.75, usecounting=True):
         firstpoint = 0
         lastpoint = len(trace) - 1
         cutoff = self.xpeak_DNA + cutoff_perc * (self.xpeak_I0 - self.xpeak_DNA)
+        if usecounting:
+            return firstpoint+250, lastpoint-250, cutoff
         for i in range(len(trace)):
             if trace[i] < cutoff:
                 firstpoint = i
@@ -384,6 +414,11 @@ class LoadAndHist(FigureCanvas):
             "start",
             "stop",
         ]
+        # if os.path.isfile(self.datapath + "/Event statistics.dat"):
+        #    self.load_event_statistics(self.datapath + "/Event statistics.dat")
+        #    eventstats = True
+        # else:
+        eventstats = False
         self.metadata_df = pd.DataFrame(
             data=np.nan, index=range(self.numfiles), columns=columns
         )
@@ -393,7 +428,13 @@ class LoadAndHist(FigureCanvas):
                 copy_len = len(arr)
                 self.filtered_mem[i, :copy_len] = arr[:copy_len]
                 self.metadata_df.loc[i, "category"] = 0
-                firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
+                if eventstats:
+                    firstpoint = 250
+                    lastpoint = (
+                        firstpoint + self.metadata_df.loc[i, "Event duration (us)"]
+                    )
+                else:
+                    firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
                 trace = arr[firstpoint:lastpoint]
                 length = lastpoint - firstpoint
                 if length > 30:
@@ -403,11 +444,11 @@ class LoadAndHist(FigureCanvas):
                     self.metadata_df.loc[i, "Event duration (us)"] = length
                     trace_pad = np.pad(trace, (0, th - len(trace)))
                     self.cut_mem[i] = trace_pad
-                    self.norm_mem[i] = trace_pad / self.xpeak_DNA
                     x = np.linspace(0, 1, len(trace))
                     xnew = np.linspace(0, 1, th)
                     trace_stretch = np.interp(xnew, x, trace)
                     self.stretch_mem[i] = trace_stretch
+                    self.norm_mem[i] = trace_stretch / (-self.xpeak_DNA)
                     self.metadata_df.loc[i, "category"] = 0
                 else:
                     # insert nans
@@ -438,10 +479,16 @@ class LoadAndHist(FigureCanvas):
          - event charge deficit
         Then store in self.metadata_df
         """
-        if os.path.isfile(self.savepath + "/Event statistics.dat"):
-            self.load_event_statistics(self.savepath + "/Event statistics.dat")
+        dataflag = False
+        """
+        if hasattr(self, "datapath"):
+            if os.path.isfile(self.datapath + "/Event statistics.dat"):
+                dataflag = True
+        if dataflag:
+            self.load_event_statistics(self.datapath + "/Event statistics.dat")
         else:
-            self.build_event_statistics()
+        """
+        self.build_event_statistics()
 
     def load_event_statistics(self, filename):
         data = pd.read_csv(filename, sep="\t", header=0)
@@ -450,8 +497,9 @@ class LoadAndHist(FigureCanvas):
             if len(data["Event duration (s)"]) == self.numfiles:
                 samedims = True
             else:
+                l = len(data["Event duration (s)"])
                 self.warning(
-                    f"Data dimensions of Event statistics file dont' match.\n length_data={self.numfiles}, length_stat={self.numfiles}. Please delete and reload to continue"
+                    f"Data dimensions of Event statistics file dont' match.\n length_data={self.numfiles}, length_stat={l}. Please delete and reload to continue"
                 )
                 return
             """
@@ -545,6 +593,23 @@ class LoadAndHist(FigureCanvas):
     ###############################
 
     def detect_dna_peak(self, xval):
+        # smply set xpeak_DNA to the clicked value
+        self.xpeak_DNA = xval
+        # remove all lines from self.ax[1]
+        for line in self.ax[1].lines:
+            line.remove()
+
+        self.dnaline = self.ax[1].axvline(
+            self.xpeak_DNA, color="r", linestyle="--", label="DNA peak"
+        )
+        self.ax[1].axvline(self.xpeak_I0, color="g", linestyle="--", label="I0 peak")
+        # update button label
+        self.btn_manual.label.set_text(
+            f"DNA Level: {self.xpeak_DNA:.4f}\n(click to change)"
+        )
+        self.draw()
+
+    def detect_dna_peak_gaussian(self, xval):
         """
         Restored version of detect_dna_peak that:
         1) Takes the x-value from the click.
@@ -558,7 +623,12 @@ class LoadAndHist(FigureCanvas):
         # 1) Gather histogram data from the right histogram
         #    (If you stored them in self.ax[1], or re-plot them dynamically)
         # Here is an example approach:
-        n, bins = np.histogram(np.concatenate(self.raw_traces_mem), bins=self.nbins)
+        concat = np.concatenate(self.raw_traces_mem)
+        # maxval = np.max(concat)
+        # minval = np.min(concat)
+        # bins = int((maxval - minval) * 150)
+
+        n, bins = np.histogram(concat, bins=self.nbins)
         # midpoints for each bin
         xdata = bins[:-1] + np.diff(bins) / 2
         ydata = n
@@ -595,7 +665,6 @@ class LoadAndHist(FigureCanvas):
             x_fine = np.linspace(x_fit[0], x_fit[-1], 200)
             y_fine = gaussian(x_fine, *popt)
             self.gaussian = self.ax[1].plot(x_fine, y_fine, "r--", label="Gaussian fit")
-
             self.dnaline = self.ax[1].axvline(
                 self.xpeak_DNA, color="r", linestyle="--", label="DNA peak"
             )
@@ -795,7 +864,7 @@ class LoadAndHist(FigureCanvas):
                 "Sample rate (kHz): " + str(self.threshold) + " \n (click to change)"
             )
             self.btn_manual.label.set_text(
-                "DNA Level: " + str(self.xpeak_DNA) + "\n (click to change)"
+                f"DNA Level: {self.xpeak_DNA:.4f} (click to change)"
             )
 
             # -----------------------------
@@ -806,7 +875,7 @@ class LoadAndHist(FigureCanvas):
             self.ax[0].axvline(
                 self.threshold, color="r", linestyle="--", label="threshold"
             )
-            self.ax[0].set_title("Widths Histogram (including  padding)")
+            self.ax[0].set_title("Event duration Histogram (including  padding)")
             self.ax[0].legend()
 
             allpoints = np.concatenate(self.raw_traces_mem)
@@ -827,6 +896,7 @@ class LoadAndHist(FigureCanvas):
 
         except Exception as e:
             self.warning(f"Failed to import data:\n{e}")
+
 
     ###############################
     # Warning Helper

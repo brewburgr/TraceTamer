@@ -19,10 +19,16 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QMessageBox,
 )
+from matplotlib.widgets import LassoSelector, RectangleSelector, Lasso
+from matplotlib.markers import MarkerStyle
+from matplotlib.path import Path
+from shapely.geometry import Polygon as ShapelyPolygon
+from matplotlib.patches import Polygon
 from PyQt6.QtGui import QFont
-
+from shapely.geometry import Polygon as ShapelyPolygon
 import sys
 
+sys.path.append("../")
 # import ipdb
 # def debug_on_error(type, value, traceback):
 #    ipdb.post_mortem(traceback)
@@ -45,14 +51,13 @@ class TraceVisualizer(FigureCanvas):
     with interactive controls."""
 
     def __init__(self, parent=None):
-        self.initiated = False
-        self.selected = []
+        self.initialized = False
+        self.parent = parent
         self.ctrl_is_pressed = False
         self.shift_is_pressed = False
-        self.parent = parent
 
         plt.close("all")
-        self.fig, self.ax = plt.subplots(1, 2)
+        self.fig, self.ax = plt.subplots(1, 2, figsize=(10, 5))
         plt.rcParams["svg.fonttype"] = "none"
         self.fig.canvas.mpl_disconnect(self.fig.canvas.manager.key_press_handler_id)
         super().__init__(self.fig)
@@ -60,7 +65,9 @@ class TraceVisualizer(FigureCanvas):
         # Adjust subplot positions to keep the same layout
         self.ax[0].set_position([0.15, 0.1, 0.45, 0.8])
         self.ax[1].set_position([0.63, 0.1, 0.35, 0.5])
-        self.fig.set_dpi(30)
+        self.setMinimumSize(1200, 800)
+        self.fig.set_dpi(20)
+        self.markersize_factor = 0.3
 
         self.buttons = []
         self.scatterplots = []
@@ -105,7 +112,7 @@ class TraceVisualizer(FigureCanvas):
             self.initial_init()
         else:
             self.warning("Please process data first")
-            self.initiated = False
+            self.initialized = False
 
     ###############################
     # General init and data loading
@@ -146,38 +153,43 @@ class TraceVisualizer(FigureCanvas):
         """
         Previously called 'init2()'.
         Loads the DataFrame, sets up the checkboxes from program_attributes/active_categories,
-        initializes any default axes (like 'Event duration (s)' and 'Mean event current (nA)'),
+        initializes any default axes (like 'Event duration (us)' and 'Mean event current (nA)'),
         calls update_scatterface().
         """
         # 1) Load the DataFrame from HDF
-        self.df = self.parent.load_metadata_df()
+        self.metadata_df = self.parent.load_metadata_df()
         self.traces = self.parent.load_processed_traces()
-        if self.df is None or len(self.df) == 0:
+        if self.metadata_df is None or len(self.metadata_df) == 0:
             self.warning("No valid metadata found; cannot initialize Tab2.")
-            self.initiated = False
+            self.initialized = False
             return
 
         # 2) Prepare checkboxes (based on HDF active_categories)
-        if self.labeldim1 in self.df.columns and self.labeldim2 in self.df.columns:
-            self.dataset_lowdim1 = self.df[self.labeldim1].values
-            self.dataset_lowdim2 = self.df[self.labeldim2].values
+        if (
+            self.labeldim1 in self.metadata_df.columns
+            and self.labeldim2 in self.metadata_df.columns
+        ):
+            self.dataset_lowdim1 = self.metadata_df[self.labeldim1].values
+            self.dataset_lowdim2 = self.metadata_df[self.labeldim2].values
         else:
             self.warning("Default dims not found in DF for initial_init.")
             self.dataset_lowdim1 = np.zeros(len(self.traces))
             self.dataset_lowdim2 = np.zeros(len(self.traces))
-        self.setup_interactive_controls()
+        self.init_gui()
+        self.resize_font(True)
         self.init_checkboxes()
-
         # 4) Setup the scatter plots, etc.
         self.setup_plots()
-        self.update_scatterface()
+        self.fig.canvas.draw()
+
+        self.update_scatterface(setaxes=True)
 
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.setFocus()
-
         self.fig.canvas.draw_idle()
-        self.initiated = True
+        self.initialized = True
         # self.warning("Tab2 initial_init complete.")
+        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def re_init(self):
         """
@@ -188,40 +200,45 @@ class TraceVisualizer(FigureCanvas):
         if not self.parent.hdf_filepath or not os.path.exists(self.parent.hdf_filepath):
             self.warning("No HDF found for re_init.")
             return
-        self.df = self.parent.load_metadata_df()
-        if self.df is None:
+        self.metadata_df = self.parent.load_metadata_df()
+        if self.metadata_df is None:
             self.warning("No DF found in re_init.")
             return
         self.traces = self.parent.load_processed_traces()
+        print(self.labeldim1, self.labeldim2)
         self.init_checkboxes()
-
         self.init_comboboxes()
-
+        print(self.labeldim1, self.labeldim2)
         # re-draw with the current labeldim1/2
-        if self.labeldim1 in self.df.columns and self.labeldim2 in self.df.columns:
-            self.dataset_lowdim1 = self.df[self.labeldim1].values
-            self.dataset_lowdim2 = self.df[self.labeldim2].values
+        if (
+            self.labeldim1 in self.metadata_df.columns
+            and self.labeldim2 in self.metadata_df.columns
+        ):
+            self.dataset_lowdim1 = self.metadata_df[self.labeldim1].values
+            self.dataset_lowdim2 = self.metadata_df[self.labeldim2].values
         else:
             self.warning("Default dims not found in DF for re_init.")
             # fallback or just skip
 
         # update scatter with new DF
-        self.update_scatterface()
+        self.update_scatterface(setaxes=True)
+        self.resize_font(True)
         print("re_init done for Tab2.")
+        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
-    def init_comboboxes(self, setlabels=True, post_tsne=False):
+    def init_comboboxes(self, post_tsne=False):
         """
-        Gathers numeric columns from self.df for low-dimensional plotting axes,
+        Gathers numeric columns from self.metadata_df for low-dimensional plotting axes,
         excluding 'start', 'stop', and 'fulllength' columns. Other numeric
         columns like 'category' remain, so they can be plotted if desired.
         """
-        if not hasattr(self, "df") or self.df is None:
+        if not hasattr(self, "metadata_df") or self.metadata_df is None:
             self.warning("No DataFrame loaded. Cannot initialize lowdims list.")
             return
         # Columns to exclude from the numeric list
-        exclude_cols = {"start", "stop", "fulllength"}  # can adjust if needed
+        exclude_cols = {"start", "stop", "end", "fulllength"}  # can adjust if needed
         # Find numeric columns
-        numeric_cols = self.df.select_dtypes(include=[np.number]).columns
+        numeric_cols = self.metadata_df.select_dtypes(include=[np.number]).columns
         # Clear the old list and repopulate
         lowdims = []
         for col in numeric_cols:
@@ -232,13 +249,20 @@ class TraceVisualizer(FigureCanvas):
         if post_tsne:
             lowdims.append("current t-SNE dim1")
             lowdims.append("current t-SNE dim2")
-
+        # flag to avoid re-triggering the comboboxes
+        self.initialized = False
         self.combodim1.clear()
         self.combodim2.clear()
         self.combodim1.addItems(lowdims)
         self.combodim2.addItems(lowdims)
         self.combodim1.setCurrentIndex(lowdims.index(self.labeldim1))
         self.combodim2.setCurrentIndex(lowdims.index(self.labeldim2))
+
+        self.combodim1.setFont(QFont("Arial", 10))
+        self.combodim1.setStyleSheet("color: black; background-color: white;")
+        self.combodim2.setFont(QFont("Arial", 10))
+        self.combodim2.setStyleSheet("color: black; background-color: white;")
+        self.initialized = True
 
     ###############################
     # Init and Setup UI
@@ -297,7 +321,7 @@ class TraceVisualizer(FigureCanvas):
             # check if the category already exists, raise warning
             if f"cat_{n}" not in catgrp:
                 cat_subgroup = f.create_group(catgrp, f"cat_{n}", f"Category {n}")
-                cat_subgroup._v_attrs.active = True
+                cat_subgroup._v_attrs.active = checked
                 cat_subgroup._v_attrs.display_name = full_label
 
         # Create the CheckButtons in some temporary axes
@@ -327,9 +351,10 @@ class TraceVisualizer(FigureCanvas):
         Also update each checkbox label to show the current count of items in that category,
         e.g. "0: Unassigned (n=123)".
         """
-        from matplotlib.markers import MarkerStyle
-
-        self.markers.clear()
+        if len(self.markers) > 0:
+            for marker in self.markers:
+                marker.remove()
+            self.markers = []
 
         for i, (cat_id, box) in enumerate(self.checkboxes):
             # Decide whether we place them in one column or two
@@ -350,7 +375,7 @@ class TraceVisualizer(FigureCanvas):
                 [0.85 - i2 * 0.05 + 0.022],
                 linestyle="None",
                 marker=marker_style,
-                markersize=20,
+                markersize=self.markersize * self.markersize_factor,
                 color=self.colors[cat_id],
                 transform=self.fig.transFigure,
             )
@@ -358,10 +383,10 @@ class TraceVisualizer(FigureCanvas):
             self.markers.insert(i, marker)
         cat_list = self.parent.get_categories()
         counter = 0
-        if hasattr(self, "df"):
+        if hasattr(self, "metadata_df"):
             for [cat_id, disp_name, is_active] in cat_list:
                 # For the label, we show "(n= <count>)"
-                # We'll do a quick count from self.df for each category
+                # We'll do a quick count from self.metadata_df for each category
                 # e.g. number of rows where df["category"] == cat_id
                 if len(self.checkboxes) < counter - 1:
                     return
@@ -371,7 +396,7 @@ class TraceVisualizer(FigureCanvas):
                     self.warning(f"Category mismatch: {cat_id} vs {cat_id2}")
                     return
                 # count how many events are in that category
-                cat_count = (self.df["category"] == cat_id).sum()
+                cat_count = (self.metadata_df["category"] == cat_id).sum()
                 current_label = box.labels[0].get_text().split(" (n=")[0]
                 newlabel = f"{current_label} (n={cat_count})"
                 box.labels[0].set_text(newlabel)
@@ -420,8 +445,8 @@ class TraceVisualizer(FigureCanvas):
         # Title for the 2D scatter
         # If you want to show the number of traces, do so from your DataFrame or an HDF attribute
         num_traces = 0
-        if hasattr(self, "df") and self.df is not None:
-            num_traces = len(self.df)
+        if hasattr(self, "metadata_df") and self.metadata_df is not None:
+            num_traces = len(self.metadata_df)
         self.ax[0].set_title(
             f"2 dimensional representation of all traces (n={num_traces})"
         )
@@ -429,8 +454,8 @@ class TraceVisualizer(FigureCanvas):
         # Spacing and label
         self.ax[0].yaxis.labelpad = 0.1
         self.ax[0].xaxis.labelpad = 0.2
-        self.ax[0].set_xlabel("t-SNE 1")
-        self.ax[0].set_ylabel("t-SNE 2")
+        # self.ax[0].set_xlabel("t-SNE 1")
+        # self.ax[0].set_ylabel("t-SNE 2")
 
         # Right panel for selected traces
         self.ax[1].set_title("Selected traces")
@@ -441,9 +466,8 @@ class TraceVisualizer(FigureCanvas):
         self.update_trace()
 
         # Lasso selector for the main scatter
-        from matplotlib.widgets import LassoSelector, RectangleSelector
 
-        self.lasso = LassoSelector(self.ax[0], self.onselect)
+        self.lasso = LassoSelector(self.ax[0], self.onselect, useblit=True)
 
         # Rectangle zoom
         self.rectzoom = RectangleSelector(
@@ -458,30 +482,37 @@ class TraceVisualizer(FigureCanvas):
         )
         self.rectzoom.set_active(False)
         # If you do dynamic font resizing, call it once here
-        self.resize_font(None)
+        self.resize_font(True)
 
-    def setup_interactive_controls(self):
+    def update_combobox_geometry(self, box, x_rel, y_rel, width_rel, height_rel):
+        canvas_width = self.width()
+        canvas_height = self.height()
+        combo_width = int(canvas_width * width_rel)
+        combo_height = int(canvas_height * height_rel)
+        combo_x = int(canvas_width * x_rel)
+        combo_y = int(canvas_height * y_rel)
+        print(combo_x, combo_y, combo_width, combo_height)
+        box.setGeometry(combo_x, combo_y, combo_width, combo_height)
+
+    def init_gui(self):
         """
         Creates comboboxes for dimension selection, plus the small
         zoom/pan/t-SNE widgets. We keep the same layout, but remove calls
         to self.buttons.append(...).
         """
-        import matplotlib.widgets as widgets
-        from PyQt6.QtWidgets import QComboBox
 
         # 1) Dimension + preprocessed comboboxes
-        self.combodim1 = QComboBox(self)
+        self.combodim1 = AutoResizingComboBox(self)
         self.combodim1.show()
         self.combodim1.currentIndexChanged.connect(
             lambda x: self.on_combobox1_changed()
         )
 
-        self.combodim2 = QComboBox(self)
+        self.combodim2 = AutoResizingComboBox(self)
         self.combodim2.show()
         self.combodim2.currentIndexChanged.connect(
             lambda x: self.on_combobox2_changed()
         )
-        self.init_comboboxes()
         """
         self.combodim3 = QComboBox(self)
         #get different kinds of processed traces
@@ -489,11 +520,6 @@ class TraceVisualizer(FigureCanvas):
         self.combodim3.show()
         self.combodim3.currentIndexChanged.connect(self.on_combobox2_changed)
         """
-        self.update_combobox_geometry(self.combodim2, 0.18, 0.08, 0.15, 0.03)
-        self.update_combobox_geometry(self.combodim1, 0.5, 1.1, 0.15, 0.03)
-
-        # Possibly set default axis labels
-        self.init_comboboxes(setlabels=True)
 
         # 4) Toggle selection / rectangle zoom
         axselectiontoggle = self.fig.add_axes([0.01, 0.85, 0.08, 0.1])
@@ -558,8 +584,10 @@ class TraceVisualizer(FigureCanvas):
             [0.01, y0 + 0.1, 0.08, 0.07]
         )  # small dummy position
         full_label = "t-SNE (only\nselected\ncategories)"
-        self.selected_only = widgets.CheckButtons(ax_select, [full_label], [False])
-        misc.increase_checkboxsize(self.selected_only)
+        self.parent.selected_only = widgets.CheckButtons(
+            ax_select, [full_label], [False]
+        )
+        misc.increase_checkboxsize(self.parent.selected_only)
 
         # 6) Reset categories
         # axreset = self.fig.add_axes([0.7, 0.93, 0.08, 0.04])
@@ -592,7 +620,7 @@ class TraceVisualizer(FigureCanvas):
         # self.dim1text = self.fig.text(0.42, 0.02, "x-axis", ha="left", va="bottom")
 
         # 8) t-SNE text boxes
-        self.lrbox = widgets.TextBox(axlr, "", initial="0.1")
+        self.lrbox = widgets.TextBox(axlr, "", initial="10")
         self.eebox = widgets.TextBox(axee, "", initial="10")
         self.perbox = widgets.TextBox(axper, "", initial="30")
         self.plotspeedupbox = widgets.TextBox(axplotspeedup, "", initial="10")
@@ -607,7 +635,7 @@ class TraceVisualizer(FigureCanvas):
         self.plotspeedupbox.on_text_change(self.on_textbox_focus)
         self.plotspeedupbox.on_submit(self.on_textbox_unfocus)
 
-        # End of setup_interactive_controls
+        # End of init_gui
         # If you want to do a single draw here, you can:
         # self.fig.canvas.draw_idle()
 
@@ -615,48 +643,25 @@ class TraceVisualizer(FigureCanvas):
     # Comboboxes
     ###############################
 
-    def update_combobox_geometry(self, box, x_rel, y_rel, width_rel, height_rel):
-        """
-        Positions the QComboBox 'box' relative to the figure or canvas size.
-        Typically called in resize_font, or a resize_event,
-        so the combos reposition when the window changes size.
-        """
-        # If using a PyQt widget-based approach, self.width()/self.height()
-        # might be the canvas size, not the entire window. Adjust to your needs.
-        bbox = self.fig.bbox
-        canvas_width, canvas_height = bbox.width, bbox.height
-        factor = 6
-        canvas_width *= factor
-        canvas_height *= factor
-        combo_width = int(canvas_width * width_rel)
-        combo_height = int(canvas_height * height_rel)
-        combo_x = int(canvas_width * x_rel)
-        combo_y = int(canvas_height * y_rel)
-
-        box.setGeometry(combo_x, combo_y, combo_width, combo_height)
-
     def on_combobox1_changed(self):
         """
         Called when user picks a new item in combo1.
         """
-        dim = self.combodim1.currentText()
-        if not self.initiated or dim == "":
+        if not self.initialized:
             return
-        if dim in self.df.columns:
-            self.dataset_lowdim1 = self.df[dim].values
+        dim = self.combodim1.currentText()
+        if dim in self.metadata_df.columns:
+            self.dataset_lowdim1 = self.metadata_df[dim].values
             self.labeldim1 = dim
-            self.update_scatterface()
-            # self.set_axes()
+            self.update_scatterface(setaxes=True)
         elif dim == "current t-SNE dim1":
             self.dataset_lowdim1 = self.tsne_dim1
             self.labeldim1 = "current t-SNE dim1"
-            self.update_scatterface()
-            # self.set_axes()
+            self.update_scatterface(setaxes=True)
         elif dim == "current t-SNE dim2":
             self.dataset_lowdim1 = self.tsne_dim2
             self.labeldim1 = "current t-SNE dim2"
-            self.update_scatterface()
-            # self.set_axes()
+            self.update_scatterface(setaxes=True)
         else:
             self.warning(f"Dimension {dim} not found.")
 
@@ -664,24 +669,21 @@ class TraceVisualizer(FigureCanvas):
         """
         Called when user picks a new item in combo1.
         """
-        dim = self.combodim2.currentText()
-        if not self.initiated or dim == "":
+        if not self.initialized:
             return
-        if dim in self.df.columns:
-            self.dataset_lowdim2 = self.df[dim].values
+        dim = self.combodim2.currentText()
+        if dim in self.metadata_df.columns:
+            self.dataset_lowdim2 = self.metadata_df[dim].values
             self.labeldim2 = dim
-            self.update_scatterface()
-            # self.set_axes()
+            self.update_scatterface(setaxes=True)
         elif dim == "current t-SNE dim1":
             self.dataset_lowdim2 = self.tsne_dim1
             self.labeldim2 = "current t-SNE dim1"
-            self.update_scatterface()
-            # self.set_axes()
+            self.update_scatterface(setaxes=True)
         elif dim == "current t-SNE dim2":
             self.dataset_lowdim2 = self.tsne_dim2
             self.labeldim2 = "current t-SNE dim2"
-            self.update_scatterface()
-            # self.set_axes()
+            self.update_scatterface(setaxes=True)
         else:
             self.warning(f"Dimension {dim} not found.")
 
@@ -704,7 +706,11 @@ class TraceVisualizer(FigureCanvas):
         - 'plot' triggers re-draw if needed.
         """
         # Ensure we have data
-        if not hasattr(self, "df") or self.df is None or len(self.df) == 0:
+        if (
+            not hasattr(self, "metadata_df")
+            or self.metadata_df is None
+            or len(self.metadata_df) == 0
+        ):
             self.warning("No data loaded. Please load data first.")
             return
 
@@ -716,6 +722,7 @@ class TraceVisualizer(FigureCanvas):
         key = event.key
         assign = False
         plot = False
+        scatterplot = False
         n = None
 
         # Zoom / Pan / Toggle stuff
@@ -761,33 +768,38 @@ class TraceVisualizer(FigureCanvas):
             self.shift_is_pressed = True
 
         if key == "p":
-            print("Selected indices:", self.selected)
+            print("Selected indices:", self.parent.selected)
         if key == "l":
-            print("Number of selected:", len(self.selected))
+            print("Number of selected:", len(self.parent.selected))
 
         # Delete -> remove selected by setting category=10
         if key == "delete":
-            if len(self.selected) > 0:
-                self.assign_category_to_selected(10)
-                self.update_positions()
-                plot = True
+            if len(self.parent.selected) > 0:
+                n = 10
+                assign = True
+                scatterplot = True
 
         # If the user pressed 0..9 to assign category
         if key in string.digits:
             n = int(key)
             assign = True
-            plot = True
+            scatterplot = True
 
-        if assign and len(self.selected) > 0:
-            self.assign_category_to_selected(n)
-            # Check if a checkbox for n exists, if not create it
+        if assign and len(self.parent.selected) > 0:
             checkboxes = [x[0] for x in self.checkboxes]
             if n not in checkboxes:
                 self.open_category_dialog(n)
+            # if category creation successful, assign
+            checkboxes = [x[0] for x in self.checkboxes]
+            if n in checkboxes:
+                self.assign_category_to_selected(n)
+            # Check if a checkbox for n exists, if not create it
             self.update_positions()
 
         # If we triggered a re-plot
         if plot:
+            self.fig.canvas.draw_idle()
+        if scatterplot:
             self.update_scatterface()
             self.update_trace()
             self.fig.canvas.draw_idle()
@@ -802,10 +814,8 @@ class TraceVisualizer(FigureCanvas):
         return True
 
     def connect_events(self):
-        """
-        Connects mouse/keyboard events. We do not do real-time re-draw
-        on motion (for performance), so onselect will do it on mouse release.
-        """
+        """Ensures only one event handler per event type is connected."""
+        # Then, re-connect only the necessary handlers
         self.fig.canvas.mpl_connect("button_press_event", self.on_press)
         self.fig.canvas.mpl_connect("button_release_event", self.on_release)
         self.fig.canvas.mpl_connect("motion_notify_event", self.on_motion)
@@ -821,10 +831,10 @@ class TraceVisualizer(FigureCanvas):
         self.zoomactive = not self.zoomactive
         if self.zoomactive:
             self.rectzoom.set_active(True)
-            self.lasso.set_active(False)
+            # self.lasso.set_active(False)
             self.btn_selectiontoggle.label.set_text("Switch to\n lasso selection \n(t)")
         else:
-            self.lasso.set_active(True)
+            # self.lasso.set_active(True)
             self.rectzoom.set_active(False)
             self.btn_selectiontoggle.label.set_text("Switch to\n rectangle zoom \n(t)")
 
@@ -833,15 +843,15 @@ class TraceVisualizer(FigureCanvas):
         Assigns the given category 'cat' to all currently selected indices
         in the DataFrame. Respects nonremovable_categories if needed.
         """
-        # Suppose self.selected are row indices. We'll do df.loc[...] = cat.
+        # Suppose self.parent.selected are row indices. We'll do df.loc[...] = cat.
         # If you store your indices in the DataFrame with the same integer index,
         # be sure they're aligned. If selected is a subset of your row indices, do:
-        for idx in self.selected:
-            if cat not in self.nonremovable_categories:
-                # Just set the category
-                self.df.at[idx, "category"] = cat
-            else:
-                print(f"Category {cat} is non-removable. Skipping index {idx}.")
+        for idx in self.parent.selected:
+            # if cat not in self.nonremovable_categories:
+            # Just set the category
+            self.metadata_df.at[idx, "category"] = cat
+            # else:
+            #    print(f"Category {cat} is non-removable. Skipping index {idx}.")
 
     def on_scroll(self, event):
         """Handle scroll event."""
@@ -869,57 +879,68 @@ class TraceVisualizer(FigureCanvas):
     def onselect(self, verts):
         """
         Handle selection of points using the lasso tool.
-        We store selected row indices in self.selected, referencing self.dataset_lowdim1/2 arrays.
+        We store selected row indices in self.parent.selected, referencing self.dataset_lowdim1/2 arrays.
         We do not re-draw on motion for performance—only on mouse release.
 
         SHIFT-click => toggles the selection for points that are contained
         CTRL-click => adds?
         """
-        from matplotlib.path import Path
-        from shapely.geometry import Polygon as ShapelyPolygon
-        from matplotlib.patches import Polygon
 
         path = Path(verts)
         if self.ctrl_is_pressed and self.shift_is_pressed:
             return  # skip if both are pressed
         # if neither SHIFT nor CTRL is pressed, we clear the selection
         if not self.ctrl_is_pressed and not self.shift_is_pressed:
-            self.selected.clear()
+            self.parent.selected.clear()
             # remove old polygons
             for p in reversed(self.ax[0].patches):
                 p.remove()
-
+        # get indices of active categories
+        cats = self.parent.get_categories(onlygetactive=True)
+        active_cats = [x[0] for x in cats]
+        # get ids where category is in active_cats from df
+        active_mask = self.metadata_df["category"].isin(active_cats)
+        active_ids = self.metadata_df[active_mask].index
         # If we are dragging, we do a more advanced shape-based selection
         if self.is_dragging:
-            for i in range(len(self.dataset_lowdim1)):
+            for i in active_ids:
                 contained = path.contains_point(
                     [self.dataset_lowdim1[i], self.dataset_lowdim2[i]]
                 )
-                if not self.shift_is_pressed and contained and i not in self.selected:
-                    self.selected.append(i)
-                elif self.shift_is_pressed and contained and i in self.selected:
-                    self.selected.remove(i)
+                if (
+                    not self.shift_is_pressed
+                    and contained
+                    and i not in self.parent.selected
+                ):
+                    self.parent.selected.append(i)
+                elif self.shift_is_pressed and contained and i in self.parent.selected:
+                    self.parent.selected.remove(i)
         else:
-            # Single-click approach: pick the nearest point
+            # print("Click")
+            # Compute distances with masked elements ignored
             x, y = self.start_point
-            distances = (self.dataset_lowdim1 - x) ** 2 + (
-                self.dataset_lowdim2 - y
-            ) ** 2
-            i = np.argmin(distances)
-            if not self.shift_is_pressed and i not in self.selected:
-                self.selected.append(i)
-            elif self.shift_is_pressed and i in self.selected:
-                self.selected.remove(i)
+            distances = np.ma.masked_where(
+                ~active_mask,
+                (self.dataset_lowdim1 - x) ** 2 + (self.dataset_lowdim2 - y) ** 2,
+            )
+
+            # Find the closest point, ignoring masked values
+            i = np.ma.argmin(distances)
+
+            # Apply selection logic
+            if not self.shift_is_pressed and i not in self.parent.selected:
+                self.parent.selected.append(i)
+            elif self.shift_is_pressed and i in self.parent.selected:
+                self.parent.selected.remove(i)
 
         # Re-plot the scatter and update the right-hand trace panel
         self.update_scatterface()
         # plot coarse-grained traces if many traces are selected
-        speedup = len(self.selected) > 40
+        speedup = len(self.parent.selected) > 40
         self.update_trace(speedup=speedup)
 
         # If we're dragging, draw the polygon
         if self.is_dragging:
-            from shapely.geometry import Polygon as ShapelyPolygon
 
             # SHIFT-lasso difference logic
             if self.shift_is_pressed:
@@ -992,7 +1013,7 @@ class TraceVisualizer(FigureCanvas):
     ###############################
     # Plot updates
     ###############################
-    def update_scatterface(self):
+    def update_scatterface(self, setaxes=False):
         """
         Update scatter plot based on the DataFrame 'df' and which categories are active.
         Uses an optional speedup factor if you want to downsample large sets of points.
@@ -1011,14 +1032,16 @@ class TraceVisualizer(FigureCanvas):
             self.warning("No low-dimensional data set. Cannot update scatter.")
             return
         # We might have categories up to, say, 12. Or you can find them from the DataFrame:
-        # unique_categories = self.df['category'].unique()
+        # unique_categories = self.metadata_df['category'].unique()
         # But if you want a fixed range, do that:
         cat_list = self.parent.get_categories()
         for [cat_code, disp_name, is_active] in cat_list:
             if not is_active:
                 continue  # skip
             # 2) Subset the DataFrame for category=cat_code
-            subset_idx = self.df.index[self.df["category"] == cat_code]
+            subset_idx = self.metadata_df.index[
+                self.metadata_df["category"] == cat_code
+            ]
             if len(subset_idx) == 0:
                 continue
 
@@ -1030,7 +1053,7 @@ class TraceVisualizer(FigureCanvas):
             scat_obj = self.ax[0].scatter(
                 arr_x,
                 arr_y,
-                s=10**2,
+                s=(0.5 * self.markersize * self.markersize_factor) ** 2,
                 alpha=0.8,
                 c=self.colors[color_index],
                 edgecolors=self.colors[color_index],
@@ -1042,8 +1065,8 @@ class TraceVisualizer(FigureCanvas):
         self.ax[0].set_xlabel(self.labeldim1)
         self.ax[0].set_ylabel(self.labeldim2)
 
-        # optionally adjust axis limits
-        self.set_axes()
+        if setaxes:
+            self.set_axes()
 
         # do one draw
         self.fig.canvas.draw_idle()
@@ -1062,15 +1085,21 @@ class TraceVisualizer(FigureCanvas):
             speedupfactor = 1
 
         # Plot each selected trace
-        for idx in self.selected:
+        for idx in self.parent.selected:
             # Ensure idx is valid
             if idx < 0 or idx >= len(self.traces):
                 continue
             trace_data = self.traces[idx]
             # speed up => slicing
-            self.ax[1].plot(trace_data[::speedupfactor], color="black", alpha=0.5)
+            # thickness scaling with self.markersize
+            self.ax[1].plot(
+                trace_data[::speedupfactor],
+                color="black",
+                alpha=0.5,
+                linewidth=self.markersize * self.markersize_factor / 10,
+            )
 
-        self.ax[1].set_title(f"Selected traces (n={len(self.selected)})")
+        self.ax[1].set_title(f"Selected traces (n={len(self.parent.selected)})")
         # remove x-axis labels
         self.ax[1].set_xticks([])
         # put yticks on right side
@@ -1121,7 +1150,7 @@ class TraceVisualizer(FigureCanvas):
     def compute_tsne(self, embed):
         # get value from selected_only checkbox
         mask = np.ones((len(self.traces), 2), dtype=bool)
-        if self.selected_only.get_status():
+        if self.parent.selected_only.get_status():
             cats = []
             for cat_id, box in self.checkboxes:
                 checked = box.get_status()[0]
@@ -1130,7 +1159,7 @@ class TraceVisualizer(FigureCanvas):
         else:
             cats = [n for n in range(10)]
         for i in range(len(self.traces)):
-            if self.df["category"][i] in cats:
+            if self.metadata_df["category"][i] in cats:
                 mask[i] = np.array([False, False])
         data = self.traces
         # invert mask array to get the indices of the selected traces
@@ -1164,7 +1193,8 @@ class TraceVisualizer(FigureCanvas):
         self.labeldim2 = "current t-SNE dim2"
         self.init_comboboxes(post_tsne=True)
         self.stop_event = True  # Signal to stop the progress bar
-        self.update_scatterface()
+        self.update_scatterface(setaxes=True)
+        # close progressbar if still open
         self.fig.canvas.draw_idle()
 
     def run_tsne(self, event=None):
@@ -1185,38 +1215,43 @@ class TraceVisualizer(FigureCanvas):
         self.figprog.canvas.manager.set_window_title("Running t-SNE...")
         self.figprog.show()
 
-        totaltime = 2 * l / 4000 + 8 * (l / 4000) ** 2
-        self.timer = QtCore.QTimer()
-        self.timer.timeout.connect(
-            lambda: self.update_progress(progress_bar, totaltime)
-        )
         self.progress = 0
         self.stop_event = False
 
-        self.timer.start(int(totaltime / 60 * 100))
+        totaltime = 2 * l / 4000 + 8 * (l / 4000) ** 2
 
+        def update_progress_safely():
+            self.update_progress(progress_bar, totaltime)
+            if not self.stop_event and self.progress < 100:
+                QtCore.QTimer.singleShot(
+                    int(totaltime / 60 * 100), update_progress_safely
+                )
+            if self.stop_event:
+                progress_bar.update(100)
+                plt.close(self.figprog)
+
+        QtCore.QTimer.singleShot(1000, update_progress_safely)
         self.tsne_thread = threading.Thread(target=self.compute_tsne, args=(embed,))
         self.tsne_thread.start()
 
     def update_progress(self, progress_bar, totaltime):
         if self.stop_event:
-            self.timer.stop()
             progress_bar.update(100)
             plt.close(self.figprog)
         elif self.progress >= 100:
             pass
         elif self.progress >= 80:
             progress_bar.update(self.progress)
-            self.progress += 0.02
+            self.progress += 0.01
         else:
             progress_bar.update(self.progress)
-            self.progress += 0.1
+            self.progress += 0.05
 
     def prompt_keep_tsne(self):
         """
         Prompt the user:
         1) "Keep this T-SNE?" yes/no
-        2) If yes -> ask user for a name. Then create new columns in self.df
+        2) If yes -> ask user for a name. Then create new columns in self.metadata_df
             'name dim1', 'name dim2', filling other rows with NaN if only a subset was used.
         """
         reply = QMessageBox.question(
@@ -1237,12 +1272,12 @@ class TraceVisualizer(FigureCanvas):
             self.warning("No name provided. Discarding T-SNE.")
             return
 
-        # Create new columns in self.df
+        # Create new columns in self.metadata_df
         col1 = f"{name} dim1"
         col2 = f"{name} dim2"
         # fill column with t-SNE dim1 and dim2
-        self.df[col1] = self.tsne_dim1
-        self.df[col2] = self.tsne_dim2
+        self.metadata_df[col1] = self.tsne_dim1
+        self.metadata_df[col2] = self.tsne_dim2
 
         # replace labels
         if self.labeldim1 == "current t-SNE dim1":
@@ -1279,19 +1314,7 @@ class TraceVisualizer(FigureCanvas):
         for n, box in self.checkboxes:
             box.disconnect_events()
             box.ax.remove()
-
-        try:
-            store = pd.HDFStore(hf_path, "a")
-            store.put(
-                "/trace_metadata/trace_metadata_table",
-                self.df,
-                format="table",
-                data_columns=True,
-            )
-            store.close()
-            print("Saved DF to HDF in exit_tab.")
-        except Exception as e:
-            self.warning(f"Failed to save updated DF: {e}")
+        self.parent.save_hdf()
 
     ###############################
     # Misc
@@ -1313,60 +1336,66 @@ class TraceVisualizer(FigureCanvas):
         # e.g. open a QInputDialog or a custom CategoryDialog
         # if cat_code is passed, that means we want to set a label for cat_code
         # For demonstration, let's do:
-        dialog = misc.CategoryDialog()  # your custom logic
-        dialog.category_submitted.connect(
-            lambda label: self.create_checkbox(label, cat_code, True)
-        )
-        dialog.exec()
+        if cat_code == 10:
+            self.create_checkbox("Deleted", cat_code, False)
+        else:
+            dialog = misc.CategoryDialog()  # your custom logic
+            dialog.category_submitted.connect(
+                lambda label: self.create_checkbox(label, cat_code, True)
+            )
+            dialog.exec()
 
-    def resize_font(self, event):
-        fig_width, fig_height = self.fig.get_size_inches()
+    def resize_font(self, event=None, initial=False):
+        fig_width_inch, fig_height_inch = self.fig.get_size_inches()
         base_font_size = 4  # Base font size for a standard figure size
         scaling_factor = 6  # Adjust this factor to scale the font size
-        new_font_size = base_font_size * (fig_width / scaling_factor)
+        new_font_size = base_font_size * (fig_width_inch / scaling_factor)
 
         for txt in self.fig.findobj(lambda x: isinstance(x, mtext.Text)):
             txt.set_fontsize(new_font_size)
+        for txt in self.ax[1].findobj(lambda x: isinstance(x, mtext.Text)):
+            txt.set_fontsize(new_font_size)
+            # self.markersize = hei * 0.03 * self.fig.dpi
+        # print(fig_width * 0.02)
         if event:
+            self.markersize = self.parent.size().height() * 0.1
             fig_width, fig_height = self.fig.get_size_inches() * self.fig.dpi
+            print(f"Resized font. New size: {fig_width} x {fig_height}")
             # print(f"Resized font. New size: {fig_width} x {fig_height}")
+            # self.initialized = False
+            # stop combobox from sending
+            self.combodim1.blockSignals(True)
+            self.combodim2.blockSignals(True)
+            for combo in [self.combodim1, self.combodim2]:
+                combo.setFont(QFont("Arial", int(new_font_size * 0.25)))
+                combo.collapsed_width = int(fig_width * 0.01)
+                combo.collapsed_height = int(fig_height * 0.02)
+                combo.expanded_width = int(fig_width * 0.2)
             self.combodim1.setGeometry(
-                int(0.355 * fig_width),
+                int(0.36 * fig_width),
                 int(0.94 * fig_height),
-                int(0.015 * fig_width),
+                int(0.012 * fig_width),
                 int(0.02 * fig_height),
             )
-            self.combodim1.setFont(QFont("Arial", int(new_font_size * 0.4)))
             self.combodim2.setGeometry(
-                int(0.12 * fig_width),
-                int(0.5 * fig_height),
-                int(0.015 * fig_width),
+                int(0.13 * fig_width),
+                int(0.52 * fig_height),
+                int(0.012 * fig_width),
                 int(0.02 * fig_height),
             )
-            self.combodim2.setFont(QFont("Arial", int(new_font_size * 0.4)))
-
-    def update_combobox_positions(self):
-        # Get the current position of the Axes in figure coordinates
-        pos = self.ax[0].get_position()
-        # Calculate new positions relative to the Axes
-        new_x = pos.x0 + 0.05  # Adjust the offset as needed
-        new_y = pos.y1 - 0.1  # Offset from the top of the Axes
-
-        # Update ComboBox positions
-        self.combodim1.setGeometry(
-            int(new_x * self.fig.bbox.width),
-            int(new_y * self.fig.bbox.height),
-            100,
-            30,  # Width and Height
-        )
-        self.combodim2.setGeometry(
-            int((new_x + 0.15) * self.fig.bbox.width),
-            int(new_y * self.fig.bbox.height),
-            100,
-            30,  # Width and Height
-        )
+            self.combodim1.blockSignals(False)
+            self.combodim2.blockSignals(False)
+            # self.initialized = True
 
     """
+    # update markersize
+    for _, scatter_obj in self.scatterplots:
+        num_points = scatter_obj.get_offsets().shape[0]  # Get number of points
+        marker_size = (fig_width * 0.01) ** 2  # Adjust size based on figure width
+        scatter_obj.set_sizes([marker_size] * num_points)
+    for marker in self.markers:
+        marker.set_markersize(fig_width / 0.02)
+
     def resetcats(self, fullreset=False):
         for n in range(12):
             if n == 0:
@@ -1396,3 +1425,38 @@ class TraceVisualizer(FigureCanvas):
         self.markers.clear()
         self.standard_checkboxes()
     """
+
+
+from PyQt6.QtWidgets import QApplication, QComboBox, QMainWindow
+from PyQt6.QtGui import QPainter, QTransform, QPen, QColor
+from PyQt6.QtCore import Qt, QRect
+
+
+from PyQt6.QtWidgets import QComboBox, QApplication, QMainWindow
+from PyQt6.QtCore import Qt
+
+
+class AutoResizingComboBox(QComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # get size of screen to get relative measures
+        self.collapsed_width = 20  # Width when collapsed
+        self.collapsed_height = 30  # Height when collapsed
+        self.expanded_width = 200  # Width when expanded
+        self.expanded_height = 200  # Height when expanded
+
+        # Set initial (collapsed) size
+        self.setFixedSize(self.collapsed_width, self.collapsed_height)
+
+    def showPopup(self):
+        """Expand when showing the dropdown list"""
+        # set height based on number of entries
+        num_entries = self.count()
+        self.expanded_height = 10 * num_entries
+        self.setFixedSize(self.expanded_width, self.expanded_height)
+        super().showPopup()
+
+    def hidePopup(self):
+        """Collapse back to original size after hiding the list"""
+        self.setFixedSize(self.collapsed_width, self.collapsed_height)
+        super().hidePopup()

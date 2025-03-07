@@ -1,8 +1,9 @@
 import sys
 import os
+import numpy as np
 
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window.*=false"
-import datetime
+from datetime import datetime
 import tables as tb
 from PyQt6.QtWidgets import (
     QApplication,
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QPushButton,
     QMessageBox,
+    QInputDialog,
 )
 from PyQt6 import QtCore
 import pandas as pd
@@ -22,6 +24,7 @@ import pandas as pd
 import tab1_load_preprocess
 import tab2_2Dvisualization
 import tab3_classvisualizer
+import tab4_singletrace
 
 
 class App(QMainWindow):
@@ -35,9 +38,12 @@ class App(QMainWindow):
         self.hdf_filepath = None  # Track the currently open/created HDF5 file
 
         # Keep track of which tabs are active
+        self._active_tab = 0
         self.tab2active = False
         self.tab3active = False
+        self.tab4active = False
         self.current_tab = 0
+        self.selected = []
 
         # Initialize the GUI
         main_widget = QWidget(self)
@@ -54,10 +60,12 @@ class App(QMainWindow):
         self.tab1 = QWidget()
         self.tab2 = QWidget()
         self.tab3 = QWidget()
+        self.tab4 = QWidget()
 
         self.tab_widget.addTab(self.tab1, "Load and Histogram")
         self.tab_widget.addTab(self.tab2, "2D Representation")
-        self.tab_widget.addTab(self.tab3, "Class visualization")
+        self.tab_widget.addTab(self.tab3, "Class overview & Peak analysis")
+        self.tab_widget.addTab(self.tab4, "Single event viewer")
 
         # Add tab1 content
         self.tab1_layout = QVBoxLayout(self.tab1)
@@ -67,6 +75,7 @@ class App(QMainWindow):
         # We'll init tab2 and tab3 on demand
         self.tab_widget.setTabEnabled(1, False)
         self.tab_widget.setTabEnabled(2, False)
+        self.tab_widget.setTabEnabled(3, False)
 
         # Connect tab change event
         self.tab_widget.currentChanged.connect(self.on_tab_change)
@@ -76,7 +85,7 @@ class App(QMainWindow):
         self.load_button.clicked.connect(self.load_hdf_file)
         button_layout.addWidget(self.load_button)
 
-        self.save_button = QPushButton("Save HDF")
+        self.save_button = QPushButton("Update HDF")
         self.save_button.clicked.connect(self.save_hdf)
         button_layout.addWidget(self.save_button)
 
@@ -86,23 +95,43 @@ class App(QMainWindow):
 
         self.show()
 
-    def on_tab_change(self, index):
+    def on_tab_change(self, tabindex):
         """Handles tab change events."""
         if self.current_tab == 1:
             self.plot2.on_exit()
         if self.current_tab == 2:
             self.plot3.on_exit()
-        self.current_tab = index
-        if index == 1:
+        if self.current_tab == 3:
+            self.plot4.on_exit()
+        if tabindex == 1:
             if not self.tab2active:
                 self.init_tab2()
             else:
                 self.plot2.re_init()
-        elif index == 2:
+
+        elif tabindex == 2:
             if not self.tab3active:
                 self.init_tab3()
             else:
                 self.plot3.re_init()
+
+        if tabindex == 3:
+            if self.current_tab == 0:
+                comboindex = 0
+            elif self.current_tab == 1:
+                comboindex = 1
+            elif self.current_tab == 2:
+                comboindex = 2
+            if not self.tab4active:
+                self.init_tab4(init_combo=comboindex)
+            else:
+                if len(self.selected) == 1:
+                    self.plot4.re_init(
+                        init_combo=comboindex, trace_idx=self.selected[0]
+                    )
+                else:
+                    self.plot4.re_init(init_combo=comboindex)
+        self.current_tab = tabindex
 
     def init_tab2(self):
         """Initializes the second tab."""
@@ -117,13 +146,23 @@ class App(QMainWindow):
         self.plot3 = tab3_classvisualizer.ClassVisualizer(parent=self)
         self.tab3_layout.addWidget(self.plot3)
         self.tab3active = True
+        self.tab_widget.setTabEnabled(3, True)
+
+    def init_tab4(self, trace_idx=0, init_combo=0):
+        self.tab4_layout = QVBoxLayout(self.tab4)
+        # add dimensionality dropdown
+        self.plot4 = tab4_singletrace.SingleEventViewer(
+            parent=self, trace_idx=trace_idx, init_combo=init_combo
+        )
+        self.tab4_layout.addWidget(self.plot4)
+        self.tab4active = True
 
     # -------------------------------
     # HDF5 Creation using PyTables
     # -------------------------------
     def create_hdf(self, folder=None):
         """Creates a new HDF5 file with PyTables."""
-        date_str = datetime.datetime.now().strftime("%d%b%y")
+        date_str = datetime.now().strftime("%d%b%y")
         base_name = f"Analysis_{date_str}"
         final_name = base_name + ".h5"
 
@@ -139,7 +178,7 @@ class App(QMainWindow):
             f.create_group("/", "peak_data", "Peak Data")
             grp4 = f.create_group("/", "program_attributes", "Program Metadata")
             grp4._v_attrs.savepath = folder
-            grp4._v_attrs.CreationDate = datetime.datetime.now().isoformat()
+            grp4._v_attrs.CreationDate = datetime.now().isoformat()
             grp4._v_attrs.processed = False
 
         self.hdf_filepath = final_name
@@ -179,7 +218,7 @@ class App(QMainWindow):
                 traces[name] = trace.read()  # Load data as a numpy array
         return traces
 
-    def load_processed_traces(self, load_filtered=False):
+    def load_processed_traces(self, load_filtered=False, load_cut=False):
         """
         Loads the stretched_traces dataset from HDF5 and returns it as a NumPy array.
         Returns:
@@ -209,11 +248,69 @@ class App(QMainWindow):
                 arr = (
                     proc_grp.filtered_traces.read()
                 )  # read the entire array into memory
+            elif load_cut:
+                arr = proc_grp.cut_traces.read()
             else:
                 arr = (
                     proc_grp.stretched_traces.read()
                 )  # read the entire array into memory
             return arr
+
+    def save_peak_df(self, object=None, name=None):
+        """
+        Saves the current DataFrame to the HDF5 file under /peak_data with the given name.
+        If a table with the same name already exists, it will be overwritten.
+        """
+        hf_path = self.hdf_filepath
+        if not hf_path or not os.path.exists(hf_path):
+            self.warning("No HDF5 file found. Create or load a file first.")
+            return False
+        # Save the peak DataFrame from tab3 if it exists
+        if not hasattr(self, "plot3"):
+            return
+        else:
+            if not (hasattr(self.plot3, "peak_df") and self.plot3.peak_df is not None):
+                return
+        # Use the DataFrame stored in self.plot3
+        df = self.plot3.peak_df
+
+        # Check if DataFrame is valid
+        if df is None or df.empty:
+            self.warning("No peak DataFrame to save.")
+            self.plot3.peak_df_saved = True
+            return False
+
+        # Prompt for a filename with a default value
+        if object is None:
+            object = self  # Use self as the parent if no object is provided
+        if name == None:
+            default_text = (
+                "peak_df_1"  # Use self as the parent if no object is provided
+            )
+            text, ok = QInputDialog.getText(
+                object, "Save peak DataFrame", "Enter a filename:", text=default_text
+            )
+            if not ok:
+                text = default_text
+        elif name == "old":
+            text = self.plot3.peak_df_name
+        else:
+            text = name
+        text = text.replace(" ", "_")  # Remove spaces for compatibility
+        self.plot3.peak_df_name = text
+        # Define the full path in the HDF5 structure
+        table_path = f"/peak_data/{text}"
+
+        try:
+            with pd.HDFStore(hf_path, mode="a") as store:
+                store.put(table_path, df, format="table", data_columns=True)
+            # Store the name for future reference
+            print(f"DataFrame saved as {table_path} in {hf_path}")
+            return True
+
+        except Exception as e:
+            self.warning(f"Error saving peak DF to HDF: {e}")
+            return False
 
     def load_metadata_df(self):
         """
@@ -235,7 +332,7 @@ class App(QMainWindow):
             self.warning(f"Error loading DF from HDF: {e}")
             return None
 
-    def get_categories(self, getlength=False):
+    def get_categories(self, getlength=False, onlygetactive=False):
         hf_path = self.hdf_filepath
         if not hf_path or not os.path.exists(hf_path):
             self.warning("No HDF to read category checkboxes from.")
@@ -263,7 +360,8 @@ class App(QMainWindow):
                 if getlength:
                     length = getattr(sg._v_attrs, "length", 0)
                     info.append(length)  # add length to tuple
-                cat_list.append(info)
+                if not onlygetactive or (onlygetactive and is_active):
+                    cat_list.append(info)
             # sort by cat_id
         cat_list.sort(key=lambda x: x[0])
         return cat_list
@@ -302,18 +400,27 @@ class App(QMainWindow):
     # -------------------------------
     def save_hdf(self):
         """Saves/updates the current data into the HDF5 file."""
-        if not self.hdf_filepath:
-            self.warning("No HDF5 file exists yet.\nCreate or load a file first.")
-            return
+        # --- 1) Save relevant dataframes using pandas.HDFStore (or PyTables) ---
 
-        try:
-            with tb.open_file(self.hdf_filepath, mode="a") as f:
-                grp4 = f.root.program_attributes
-                grp4._v_attrs.processed = True
-
-            print(f"Data saved to {self.hdf_filepath} successfully.")
-        except Exception as e:
-            self.warning(f"Failed to save data:\n{e}")
+        with pd.HDFStore(self.hdf_filepath, mode="a", swmr=True) as store:
+            # Example: Save tab2 metadata if it exists
+            if self.current_tab == 1:
+                df = self.plot2.metadata_df
+            elif self.current_tab == 2 or self.current_tab == 3:
+                df = self.plot3.metadata_df
+            if df is not None:
+                try:
+                    store.put(
+                        "/trace_metadata/trace_metadata_table",
+                        df,
+                        format="table",
+                        data_columns=True,
+                    )
+                    print("Saved DF to HDF")
+                except Exception as e:
+                    self.warning(f"Failed to save updated DF: {e}")
+            store.close()
+        return True
 
     # -------------------------------
     # Flip Traces Example
@@ -339,12 +446,62 @@ class App(QMainWindow):
         except Exception as e:
             self.warning(f"Error flipping traces:\n{e}")
 
+    def closeEvent(self, event):
+        """
+        Override the closeEvent to save the peak DataFrame before exiting.
+        """
+        if self.hdf_filepath:
+            reply = QMessageBox.question(
+                self,
+                "Exit Confirmation",
+                "Do you want to save your changes to the HDF before exiting?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+
+            if reply == QMessageBox.StandardButton.Yes:
+                if self.current_tab == 3:
+                    self.plot4.update_df()
+                    self.save_peak_df(object=self, name="old")
+                # Call your custom save function
+                if self.save_hdf():
+                    print("Data saved successfully.")
+                    event.accept()
+
+                else:
+                    print("Data was not saved. Try saving manually")
+                    event.ignore()
+            elif reply == QMessageBox.StandardButton.No:
+                event.accept()  # Close without saving
+            else:
+                event.ignore()  # Cancel the close event
+        else:
+            event.accept()
+
     # -------------------------------
     # Show Warning Helper
     # -------------------------------
     def warning(self, message):
         QMessageBox.warning(self, "Warning", message)
 
+
+# Suppress specific warnings
+def suppress_qt_warnings(msg_type, context, message):
+    if isinstance(message, bytes):
+        message = message.decode()
+    if (
+        message.startswith("QObject")
+        or message.startswith("QBasicTimer")
+        or message.startswith("qt.qpa.qwindow")
+        or message.startswith("SetProcess")
+    ):
+        return
+    print(message)  # Show other warnings
+
+
+QtCore.qInstallMessageHandler(suppress_qt_warnings)
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

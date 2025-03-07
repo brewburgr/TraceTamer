@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6 import QtCore
 from matplotlib.widgets import Button, Rectangle
+import tables as tb
 
 
 # Class to create and manage a progress bar
@@ -134,8 +135,9 @@ def get_plot_scale_bar(
 
     # Set vertical size of the scale bar, based on data range.
     cutindex = 0
-    while np.abs(minim) > cut_steps[cutindex]:
+    while cutindex <= len(cut_steps)-1 and np.abs(minim) > cut_steps[cutindex]:
         cutindex += 1
+    
     Ywid = cut_steps[cutindex] * 0.1
     # Ywid = np.max([int(abs(minim) * 2), 0.5]) * 0.1
     Ylabel = "{:10.2f} nA".format(Ywid)
@@ -418,7 +420,6 @@ from PyQt6.QtWidgets import (
 )
 from math import ceil
 
-
 class SaveFigureDialog(QDialog):
     def __init__(self, parent, available_indices, selected_indices):
         super().__init__(parent)
@@ -526,8 +527,12 @@ class SaveFigureDialog(QDialog):
             pass
 
         if save_to_current_folder:
-            filenamefolder = self.parent2.parent.shared_dict["file_location"]
-            filename = f"{filenamefolder}{filename_base}{filetype}"
+            with tb.open_file(self.parent2.parent.hdf_filepath, mode="r") as f:
+                # grp4 = f.create_group("/", "program_attributes", "Program Metadata")
+                grp4 = f.get_node("/program_attributes")
+                folder = grp4._v_attrs.savepath
+            filenamefolder = folder
+            filename = f"{filenamefolder}//{filename_base}{filetype}"
         else:
             filename, _ = QFileDialog.getSaveFileName(
                 self, "Save File", filename_base, f"Images (*{filetype})"
