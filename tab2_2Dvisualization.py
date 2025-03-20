@@ -96,8 +96,9 @@ class TraceVisualizer(FigureCanvas):
             "#bcbd22",
             "black",
             "white",
+            "white",
         ]
-        self.symbols = ["o", "^", "s", "o", "v", "D", "*", "^", "p", "o", "h", "o"]
+        self.symbols = ["o", "^", "s", "o", "v", "D", "*", "^", "p", "o", "h", "o", "o"]
         self.nonremovable_categories = []
 
         # Focus
@@ -309,20 +310,7 @@ class TraceVisualizer(FigureCanvas):
                 print(f"Checkbox for category {n} already exists.")
                 return
 
-        # Build the label if not provided
-        if label is None:
-            label = str(n)
-        full_label = f"{n}: {label}" if not label.startswith(str(n)) else label
-
-        # write to HDF as active category
-        hf_path = self.parent.hdf_filepath
-        with tb.open_file(hf_path, mode="r+") as f:
-            catgrp = f.root.program_attributes.active_categories
-            # check if the category already exists, raise warning
-            if f"cat_{n}" not in catgrp:
-                cat_subgroup = f.create_group(catgrp, f"cat_{n}", f"Category {n}")
-                cat_subgroup._v_attrs.active = checked
-                cat_subgroup._v_attrs.display_name = full_label
+        full_label = self.parent.create_category(n=n, label=label, returnlabel=True)
 
         # Create the CheckButtons in some temporary axes
         # We'll position them properly in update_positions
@@ -522,12 +510,15 @@ class TraceVisualizer(FigureCanvas):
         """
 
         # 4) Toggle selection / rectangle zoom
-        axselectiontoggle = self.fig.add_axes([0.01, 0.85, 0.08, 0.1])
+        axselectiontoggle = self.fig.add_axes([0.01, 0.9, 0.08, 0.07])
         self.btn_selectiontoggle = widgets.Button(
             axselectiontoggle, "Switch to\nrectangle zoom \n(t)"
         )
         self.btn_selectiontoggle.on_clicked(self.toggle_selection)
         self.buttons.append(self.btn_selectiontoggle)
+
+        # Add button that opens prompt for user to set x and y limits
+        # ax_x_ylims
 
         # Zoom / Reset
         yzoom = 0.7
@@ -831,10 +822,10 @@ class TraceVisualizer(FigureCanvas):
         self.zoomactive = not self.zoomactive
         if self.zoomactive:
             self.rectzoom.set_active(True)
-            # self.lasso.set_active(False)
+            self.lasso.set_active(False)
             self.btn_selectiontoggle.label.set_text("Switch to\n lasso selection \n(t)")
         else:
-            # self.lasso.set_active(True)
+            self.lasso.set_active(True)
             self.rectzoom.set_active(False)
             self.btn_selectiontoggle.label.set_text("Switch to\n rectangle zoom \n(t)")
 
@@ -847,11 +838,8 @@ class TraceVisualizer(FigureCanvas):
         # If you store your indices in the DataFrame with the same integer index,
         # be sure they're aligned. If selected is a subset of your row indices, do:
         for idx in self.parent.selected:
-            # if cat not in self.nonremovable_categories:
             # Just set the category
             self.metadata_df.at[idx, "category"] = cat
-            # else:
-            #    print(f"Category {cat} is non-removable. Skipping index {idx}.")
 
     def on_scroll(self, event):
         """Handle scroll event."""
@@ -919,13 +907,16 @@ class TraceVisualizer(FigureCanvas):
             # print("Click")
             # Compute distances with masked elements ignored
             x, y = self.start_point
+            rangex = np.nanmax(self.dataset_lowdim1) - np.nanmin(self.dataset_lowdim1)
+            rangey = np.nanmax(self.dataset_lowdim2) - np.nanmin(self.dataset_lowdim2)
             distances = np.ma.masked_where(
                 ~active_mask,
-                (self.dataset_lowdim1 - x) ** 2 + (self.dataset_lowdim2 - y) ** 2,
+                ((self.dataset_lowdim1 - x) / rangex) ** 2
+                + ((self.dataset_lowdim2 - y) / rangey) ** 2,
             )
-
             # Find the closest point, ignoring masked values
-            i = np.ma.argmin(distances)
+            i = np.nanargmin(distances)
+            print(x, y, len(distances), i)
 
             # Apply selection logic
             if not self.shift_is_pressed and i not in self.parent.selected:
@@ -1112,15 +1103,22 @@ class TraceVisualizer(FigureCanvas):
     def set_axes(self, event=None, cust_xlim=None, cust_ylim=None):
         self.combodim1.blockSignals(True)
         self.combodim2.blockSignals(True)
+        if cust_xlim is None or cust_ylim is None:
+            # get indices of active categories
+            cats = self.parent.get_categories(onlygetactive=True)
+            active_cats = [x[0] for x in cats]
+            # get ids where category is in active_cats from df
+            active_mask = self.metadata_df["category"].isin(active_cats)
         if cust_xlim is None:
-            minx, maxx = np.nanmin(self.dataset_lowdim1), np.nanmax(
-                self.dataset_lowdim1
+            minx, maxx = np.nanmin(self.dataset_lowdim1[active_mask]), np.nanmax(
+                self.dataset_lowdim1[active_mask]
             )
         else:
             minx, maxx = cust_xlim
+
         if cust_ylim is None:
-            miny, maxy = np.nanmin(self.dataset_lowdim2), np.nanmax(
-                self.dataset_lowdim2
+            miny, maxy = np.nanmin(self.dataset_lowdim2[active_mask]), np.nanmax(
+                self.dataset_lowdim2[active_mask]
             )
         else:
             miny, maxy = cust_ylim
@@ -1247,7 +1245,7 @@ class TraceVisualizer(FigureCanvas):
             progress_bar.update(self.progress)
             self.progress += 0.05
 
-    def prompt_keep_tsne(self):
+    def prompt_keep_tsne(self, on_exit=False):
         """
         Prompt the user:
         1) "Keep this T-SNE?" yes/no
@@ -1262,6 +1260,10 @@ class TraceVisualizer(FigureCanvas):
         )
 
         if reply == QMessageBox.StandardButton.No:
+            if on_exit:
+                # get back standard x and y dimensions
+                self.labeldim2 = "Mean event current (nA)"  # changed to user's default
+                self.labeldim1 = "Event duration (us)"
             return
 
         # If yes, we open a second dialog for naming:
@@ -1269,6 +1271,10 @@ class TraceVisualizer(FigureCanvas):
             None, "Name your T-SNE", "Enter t-SNE name:", text="t-SNE_1"
         )
         if not ok or not name:
+            if on_exit:
+                # get back standard x and y dimensions
+                self.labeldim2 = "Mean event current (nA)"  # changed to user's default
+                self.labeldim1 = "Event duration (us)"
             self.warning("No name provided. Discarding T-SNE.")
             return
 
@@ -1304,7 +1310,7 @@ class TraceVisualizer(FigureCanvas):
         2) Possibly prompt if there's an unsaved t-SNE in memory, etc.
         """
         if hasattr(self, "tsne_dim1"):
-            self.prompt_keep_tsne()
+            self.prompt_keep_tsne(on_exit=True)
 
         hf_path = self.parent.hdf_filepath
         if not hf_path:

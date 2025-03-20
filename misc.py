@@ -135,9 +135,9 @@ def get_plot_scale_bar(
 
     # Set vertical size of the scale bar, based on data range.
     cutindex = 0
-    while cutindex <= len(cut_steps)-1 and np.abs(minim) > cut_steps[cutindex]:
+    while cutindex <= len(cut_steps) - 1 and np.abs(minim) > cut_steps[cutindex]:
         cutindex += 1
-    
+
     Ywid = cut_steps[cutindex] * 0.1
     # Ywid = np.max([int(abs(minim) * 2), 0.5]) * 0.1
     Ylabel = "{:10.2f} nA".format(Ywid)
@@ -420,6 +420,7 @@ from PyQt6.QtWidgets import (
 )
 from math import ceil
 
+
 class SaveFigureDialog(QDialog):
     def __init__(self, parent, available_indices, selected_indices):
         super().__init__(parent)
@@ -470,7 +471,7 @@ class SaveFigureDialog(QDialog):
             "Stretching Factor (increase if traces look compressed):"
         )
         self.stretching_factor_input = QLineEdit()
-        self.stretching_factor_input.setText("1.3")
+        self.stretching_factor_input.setText("2.5")
         self.layout.addWidget(self.stretching_factor_label)
         self.layout.addWidget(self.stretching_factor_input)
 
@@ -550,3 +551,92 @@ class SaveFigureDialog(QDialog):
                 show_event_id,
                 stretching_factor,
             )
+
+
+import numpy as np
+
+
+def find_local_extrema_indices(
+    trace,
+    sigma_threshold=3,
+    smoothness_window=3,
+    scaling=6,
+    kernel_type="tanh",
+    length=10,
+    std=15,
+    frontfactor=1.5,
+    frontendoffset=50,
+):
+    """
+    Finds the first local maximum (from the start) and the first local minimum (from the end)
+    in the convolution of the trace with a kernel. The candidate is accepted only if it remains
+    a local extremum over a specified smoothness window and crosses a sigma threshold.
+
+    Parameters:
+    1. trace (np.array): The raw trace data.
+    2. sigma_threshold (float): Sigma multiplier to determine the threshold from the baseline std.
+    3. smoothness_window (int): Number of points over which the candidate must remain the extremum.
+    4. scaling (float): Factor to scale the convolution result.
+    5. kernel_type (str): Currently supports "tanh".
+    6. length (int): Parameter for the tanh kernel (controls kernel length).
+    7. std (float): Standard deviation used to scale the tanh kernel.
+    8. frontfactor (float): Additional multiplier for the threshold in the front search.
+
+    Returns:
+    (local_max_idx, local_min_idx): Tuple of indices for the front local maximum and the back local minimum.
+    """
+
+    # Build the kernel based on the kernel_type. Currently only "tanh" is supported.
+    if kernel_type == "tanh":
+        # Create a tanh kernel over a symmetric range.
+        kernel = np.tanh(np.linspace(-length, length, 2 * length) / std)
+    else:
+        raise ValueError("Unsupported kernel type. Only 'tanh' is supported.")
+
+    # Renormalize kernel so that the sum of the absolute values equals 1.
+    kernel = kernel / np.sum(np.abs(kernel))
+
+    # Compute the convolution of the trace with the kernel and apply scaling.
+    conv = np.convolve(trace, kernel, mode="same") * scaling
+
+    # Compute the baseline standard deviation from the first and last 100 points of conv.
+    baseline_std = np.std(np.concatenate([conv[:100], conv[-100:]]))
+    threshold_val = sigma_threshold * baseline_std
+
+    # --- Find the first local maximum from the start that exceeds threshold_val * frontfactor ---
+    local_max_idx = None
+
+    for i in range(frontendoffset, len(conv) - 1):
+        if (
+            conv[i] > conv[i - 1]
+            and conv[i] > conv[i + 1]
+            and conv[i] > threshold_val * frontfactor
+        ):
+            # Check smoothness: candidate must be the maximum over the next 'smoothness_window' points.
+            end_idx = min(i + smoothness_window, len(conv))
+            if conv[i] == np.max(conv[i:end_idx]):
+                local_max_idx = i
+                break
+
+    # --- Find the first local minimum from the end that goes below -threshold_val ---
+    local_min_idx = None
+    for i in range(len(conv) - frontendoffset, 0, -1):
+        if conv[i] < conv[i - 1] and conv[i] < conv[i + 1] and conv[i] < -threshold_val:
+            # Check smoothness: candidate must be the minimum over the previous 'smoothness_window' points.
+            start_idx = max(i - smoothness_window + 1, 0)
+            if conv[i] == np.min(conv[start_idx : i + 1]):
+                local_min_idx = i
+                break
+
+    return local_max_idx, local_min_idx
+
+
+from matplotlib.ticker import MaxNLocator
+
+
+def set_max_labels(ax, n=5, x=True, y=True):
+    """Applies MaxNLocator to limit axis labels."""
+    if x:
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=n))
+    if y:
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=n))

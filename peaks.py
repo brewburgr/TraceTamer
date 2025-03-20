@@ -15,9 +15,11 @@ from PyQt6.QtWidgets import (
     QWidget,
     QScrollArea,
     QMainWindow,
+    QCheckBox,
 )
 from PyQt6.QtCore import Qt
 import tables as tb
+import scipy
 
 #
 # SciPy for peak detection algorithm
@@ -70,7 +72,8 @@ class PeakAnalysisDialog(QDialog):
 
         self.traces_label = QLabel("Traces")
         self.traces_dropdown = QComboBox()
-        self.traces_dropdown.addItems(["cut+filtered", "fully_processed", "Raw"])
+        self.traces_dropdown.addItems(["cut+filtered"])  # , "fully_processed", "Raw"])
+        # Removed others due to complicated peak position assignment
         self.layout.addWidget(self.traces_label)
         self.layout.addWidget(self.traces_dropdown)
 
@@ -79,6 +82,48 @@ class PeakAnalysisDialog(QDialog):
         self.maxpeak_input.setText("None")
         self.layout.addWidget(self.maxpeak_label)
         self.layout.addWidget(self.maxpeak_input)
+
+        # add checkbox for running custom peakwidth
+        self.run_peakwidth_checkbox = QCheckBox("Run Max' peakwidth")
+        self.run_peakwidth_checkbox.setChecked(True)
+        self.layout.addWidget(self.run_peakwidth_checkbox)
+
+        # add textfield for peakwidth tolerance
+        self.peakwidth_tolerance_label = QLabel(
+            "Peakwidth #strikes: (increase for wider peaks)"
+        )
+        self.peakwidth_tolerance_input = QLineEdit()
+        self.peakwidth_tolerance_input.setText("2")
+        self.layout.addWidget(self.peakwidth_tolerance_label)
+        self.layout.addWidget(self.peakwidth_tolerance_input)
+
+        # textfield for peakwidth smoothing factor
+        self.peakwidth_smoothing_label = QLabel("Peakwidth smoothing: ")
+        self.peakwidth_smoothing_input = QLineEdit()
+        self.peakwidth_smoothing_input.setText("5")
+        self.layout.addWidget(self.peakwidth_smoothing_label)
+        self.layout.addWidget(self.peakwidth_smoothing_input)
+
+        # textfield for peakwidth maxsteps
+        self.peakwidth_maxsteps_label = QLabel("Peakwidth maxsteps: ")
+        self.peakwidth_maxsteps_input = QLineEdit()
+        self.peakwidth_maxsteps_input.setText("20")
+        self.layout.addWidget(self.peakwidth_maxsteps_label)
+        self.layout.addWidget(self.peakwidth_maxsteps_input)
+
+        # textfield for duplicate peak removal tolerance
+        self.duplicate_tolerance_label = QLabel("Duplicate peak tolerance: ")
+        self.duplicate_tolerance_input = QLineEdit()
+        self.duplicate_tolerance_input.setText("10")
+        self.layout.addWidget(self.duplicate_tolerance_label)
+        self.layout.addWidget(self.duplicate_tolerance_input)
+
+        # textfield for max width of peaks - i.e. if higher, reset to maxsteps
+        self.maxpeakwidth_label = QLabel("Recalculate peakwidth \n if larger than: ")
+        self.maxpeakwidth_input = QLineEdit()
+        self.maxpeakwidth_input.setText("100")
+        self.layout.addWidget(self.maxpeakwidth_label)
+        self.layout.addWidget(self.maxpeakwidth_input)
 
         self.filetype_label = QLabel("Algorithm:")
         self.filetype_dropdown = QComboBox()
@@ -111,7 +156,7 @@ class PeakAnalysisDialog(QDialog):
                 elif arg == "width":
                     default = 5
                 elif arg == "rel_height":
-                    default = 0.6
+                    default = 0.3
             arg_input.setText(str(default))
             self.layout2.addWidget(arg_label)
             self.layout2.addWidget(arg_input)
@@ -163,7 +208,7 @@ class PeakAnalysisDialog(QDialog):
                 self.parent.metadata_df["category"] == c
             ].index
         elif self.selection_dropdown.currentText() == "Selected traces":
-            indices = self.parent.selected
+            indices = self.parent.parent.selected
         elif self.selection_dropdown.currentText() == "All traces":
             indices = self.parent.metadata_df[
                 self.parent.metadata_df["category"] != 11
@@ -187,19 +232,32 @@ class PeakAnalysisDialog(QDialog):
                 trace = traces[f"trace_{i}"]
             else:
                 trace = traces[i]
-
+            # all data is stored in format "trace_id", "peak_id", "peak_position", "peak_heights", "prominences", "left_index", "right_index"
             if self.algorithm == find_peaks:
                 if n == 0:
                     data, labels = self.run_findpeaks(
-                        trace, args, i, dataset, return_labels=True
+                        trace, args, i, dataset, return_labels=True, printpeaks=True
                     )
-                    if len(labels) != len(data[0]):
-                        print(labels, data[0])
                 else:
                     data = self.run_findpeaks(trace, args, i, dataset)
-                    if len(labels) != len(data[0]):
-                        print(labels, data[0])
-                allpeaks_global.extend(data)
+                if len(data) == 0:
+                    print(f"No peaks found in trace {i}")
+                elif len(labels) != len(data[0]):
+                    print("Length not matching")
+                    print(i, labels, data[0])
+                # if checkbox is checked, run peakwidth
+                if self.run_peakwidth_checkbox.isChecked():
+                    for nn, d in enumerate(data):
+                        left = self.find_peak_lims(trace, d[5], mode="left")
+                        right = self.find_peak_lims(trace, d[6], mode="right")
+                        # print(data[nn], left, right)
+                        if (
+                            abs(left - data[nn][5]) < 150
+                            and abs(right - data[nn][6]) < 150
+                        ):
+                            data[nn][5] = left
+                            data[nn][6] = right
+            allpeaks_global.extend(data)
         # create df from allpeaks_globals with labels
         df = pd.DataFrame(allpeaks_global, columns=labels)
         if hasattr(self.parent, "peak_df"):
@@ -210,18 +268,70 @@ class PeakAnalysisDialog(QDialog):
             self.parent.parent.save_peak_df(object=self)
         # close dialog
         # change checkbox to checked
-        #self.parent.color_peaks_checkbox.setChecked(True)
+        # self.parent.color_peaks_checkbox.setChecked(True)
         self.close()
 
-    def run_findpeaks(self, trace, args, i, dataset, return_labels=False):
+    def check_interpeakdistance(self, peaks, properties):
+        # check if peaks are too close to each other
+        # get value from textfield
+        duplicate_tolerance = self.duplicate_tolerance_input.text().strip()
+        if duplicate_tolerance.isdigit():
+            duplicate_tolerance = int(duplicate_tolerance)
+            if len(peaks) > 1:
+                for n in range(len(peaks) - 1, 0, -1):  # Iterate backwards
+                    if peaks[n] - peaks[n - 1] < duplicate_tolerance:
+                        peaks = np.delete(peaks, n - 1)
+                        properties["peak_heights"] = np.delete(
+                            properties["peak_heights"], n - 1
+                        )
+                        properties["prominences"] = np.delete(
+                            properties["prominences"], n - 1
+                        )
+                        if "left_ips" in properties and "right_ips" in properties:
+                            properties["left_ips"] = np.delete(
+                                properties["left_ips"], n - 1
+                            )
+                            properties["right_ips"] = np.delete(
+                                properties["right_ips"], n - 1
+                            )
+        return peaks, properties
+
+    def check_peakwidth(self, peaks, properties, trace):
+        maxwidth = self.maxpeakwidth_input.text().strip()
+        if maxwidth.isdigit():
+            maxwidth = int(maxwidth)
+            for n, peak in enumerate(peaks):
+                if (
+                    abs(properties["right_ips"][n] - properties["left_ips"][n])
+                    > maxwidth
+                ):
+                    left, right = self.find_peak_lims(
+                        trace, peak, mode="both", maxstepsfactor=2
+                    )
+                    properties["left_ips"][n] = left
+                    properties["right_ips"][n] = right
+        return peaks, properties
+
+    def run_findpeaks(
+        self, trace, args, i, dataset, return_labels=False, printpeaks=False
+    ):
         trace *= -1
         peaks, properties = find_peaks(trace, **args)
+        if printpeaks:
+            print(peaks)
+            print(properties["peak_heights"])
+            print(properties["prominences"])
+        # delete peaks if they are too close to each other - i.e. for every peak,
+        # check if the previous peak is within 10 points of the current peak, and if so
+        # delete it
+        peaks, properties = self.check_interpeakdistance(peaks, properties)
+        # check if peaks are too wide
+        peaks, properties = self.check_peakwidth(peaks, properties, trace)
         peaks = np.array(peaks)
-
         # Choose a metric for sorting peaks: prioritize 'height' then 'prominence'
         # Build the peakdata dictionary with dynamic column names
         if return_labels:
-            col_labels = ["trace_id", "peak_id"]
+            col_labels = ["trace_id", "peak_id", "peak_position"]
             for key in properties:
                 if key in ["peak_heights", "prominences", "left_ips", "right_ips"]:
                     if key == "left_ips":
@@ -272,6 +382,7 @@ class PeakAnalysisDialog(QDialog):
                     peaklist = []
                     peaklist.append(i)
                     peaklist.append(count)
+                    peaklist.append(peaks[peak_index])
                     # peaklist.append(peak_index)
                     for key in properties:
                         if key in [
@@ -286,11 +397,116 @@ class PeakAnalysisDialog(QDialog):
                     peaklist.append("Original")
                     allpeaks.append(peaklist)
             except UnboundLocalError:
+
                 allpeaks = []
         if return_labels:
             return allpeaks, col_labels
         else:
             return allpeaks
+
+    def find_peak_lims(self, dt0, peak_loc, mode="both", maxstepsfactor=1):
+        strikes_total = 0
+        lftdlt = 0
+        lftlim = None
+        lgrad = 0
+
+        rgtdlt = 0
+        rgtlim = None
+        rgrad = 0
+        if mode == "both":
+            rgtdone = False
+            lftdone = False
+        elif mode == "left":
+            rgtdone = True
+            lftdone = False
+        elif mode == "right":
+            rgtdone = False
+            lftdone = True
+        else:
+            self.parent.warning("Invalid peak limit mode. Defaulting to 'both'.")
+            rgtdone = False
+            lftdone = False
+        peak_loc = int(peak_loc)
+
+        # First find left limit
+        # get values from textboxes
+        peakwidth_tolerance = self.peakwidth_tolerance_input.text().strip()
+        peakwidth_smoothing = self.peakwidth_smoothing_input.text().strip()
+        peakwidth_maxsteps = self.peakwidth_maxsteps_input.text().strip()
+
+        if not peakwidth_tolerance.isdigit():
+            peakwidth_tolerance = 2
+            self.warning("Peakwidth tolerance must be an integer. Defaulting to 2.")
+        else:
+            peakwidth_tolerance = int(peakwidth_tolerance)
+        if not peakwidth_smoothing.isdigit():
+            peakwidth_smoothing = 5
+            self.warning("Peakwidth smoothing must be an integer. Defaulting to 5.")
+        else:
+            peakwidth_smoothing = int(peakwidth_smoothing)
+
+        if not peakwidth_maxsteps.isdigit():
+            peakwidth_maxsteps = None
+            self.warning("Peakwidth maxsteps must be an integer. Defaulting to None.")
+        else:
+            peakwidth_maxsteps = int(peakwidth_maxsteps) * maxstepsfactor
+        # perform smoothing
+        dt = scipy.ndimage.gaussian_filter(dt0, sigma=peakwidth_smoothing)
+        strikes = peakwidth_tolerance
+        while not lftdone:
+            lftdlt += 1
+            if peak_loc - lftdlt <= 0:
+                lftlim = 0
+                lftdone = True
+            else:
+                lgradnew = (dt[peak_loc - lftdlt] - dt[peak_loc - lftdlt + 1]) / np.abs(
+                    (dt[peak_loc - lftdlt] - dt[peak_loc - lftdlt + 1])
+                )
+                if lgradnew * lgrad < 0:
+                    strikes_total += 1
+                    if strikes_total >= strikes:
+                        lftlim = peak_loc - lftdlt + 1 + strikes_total
+                        lftdone = True
+                else:
+                    strikes_total = 0
+                    lgrad = lgradnew
+
+        strikes_total = 0
+
+        # Finding right limit
+        while not rgtdone:
+            rgtdlt += 1
+            if peak_loc + rgtdlt > (len(dt) - 1):
+                rgtlim = len(dt) - 1
+                rgtdone = True
+            else:
+                rgradnew = (dt[peak_loc + rgtdlt] - dt[peak_loc + rgtdlt - 1]) / np.abs(
+                    (dt[peak_loc + rgtdlt] - dt[peak_loc + rgtdlt - 1])
+                )
+                if rgradnew * rgrad < 0:
+                    strikes_total += 1
+                    if strikes_total >= strikes:
+                        rgtlim = peak_loc + rgtdlt - 1 - strikes_total
+                        rgtdone = True
+                else:
+                    strikes_total = 0
+                    rgrad = rgradnew
+        # check if peakwidth is an integer
+        if isinstance(peakwidth_maxsteps, int):
+            if mode == "both" or mode == "left":
+                if np.abs(lftlim - peak_loc) > int(peakwidth_maxsteps):
+                    lftlim = peak_loc - int(peakwidth_maxsteps)
+            if mode == "both" or mode == "right":
+                if np.abs(rgtlim - peak_loc) > int(peakwidth_maxsteps):
+                    rgtlim = peak_loc + int(peakwidth_maxsteps)
+        if lftlim == 0:
+            lftlim = 5
+        if mode == "both":
+            return lftlim, rgtlim
+        elif mode == "left":
+            return lftlim
+        elif mode == "right":
+            return rgtlim
 
     def prompt_peak_df(self, new_df):
         # Create a message box
@@ -299,12 +515,12 @@ class PeakAnalysisDialog(QDialog):
         msg_box.setWindowTitle("Found existing peak_dataframe")
         # check that both dfs have peak_id, trace_id, left_index, right_index, peak_heights
         columns = ["trace_id", "peak_id", "left_index", "right_index", "peak_heights"]
+        dfcols = new_df.columns.tolist()
+        parentcols = self.parent.peak_df.columns.tolist()
         # check that all columns are in the new_df
-        check_columns1 = all([col in new_df.columns.tolist() for col in columns])
+        check_columns1 = all([col in dfcols for col in columns])
         # check that all columns are in the old_df
-        check_columns2 = all(
-            [col in self.parent.peak_df.columns.tolist() for col in columns]
-        )
+        check_columns2 = all([col in parentcols for col in columns])
 
         if not check_columns1 or not check_columns2:
             msg_box.setText(
@@ -318,12 +534,12 @@ class PeakAnalysisDialog(QDialog):
             )
             reduced = True
         else:
-            if not all(self.parent.peak_df.columns == new_df.columns):
+            if len(dfcols) == len(parentcols) and (dfcols == parentcols):
+                msg_box.setText("How would you like to proceed?")
+            else:
                 msg_box.setText(
                     "How would you like to proceed? \n Columns inconsistent, but merging is possible"
                 )
-            else:
-                msg_box.setText("How would you like to proceed?")
             # Add custom buttons
             keep_button = msg_box.addButton(
                 "Merge dataframes \n (overwrite indices if duplicate)",

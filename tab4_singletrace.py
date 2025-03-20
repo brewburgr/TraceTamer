@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QAction
 from PyQt6.QtCore import Qt
 import time
+import misc
 
 import pyqtgraph as pg
 import pyqtgraph.exporters
@@ -49,7 +50,7 @@ class CustomViewBox(pg.ViewBox):
         if self.main_window.dragging:
             self.main_window.stop_dragging()
 
-        if self.main_window.delete_peak:
+        elif self.main_window.delete_peak:
             # get click position
             pos = ev.scenePos()
             mouse_point = self.mapSceneToView(pos)  # Convert to data coordinates
@@ -57,7 +58,6 @@ class CustomViewBox(pg.ViewBox):
             for area in self.main_window.peak_areas:
                 if area[0] <= x_click <= area[1]:
                     self.main_window.remove_peak(area[2])
-                    self.main_window.plot_trace()
                     break
 
             self.main_window.delete_peak = False
@@ -83,19 +83,25 @@ class SingleEventViewer(QWidget):
         # ---------------------
         # 1) Load the Data
         # ---------------------
+        # freeze combobox action
+        self.load_dfs()
         self.init_gui()
         self.re_init(init_combo, initial_init=True)
 
     def re_init(self, trace_idx=None, init_combo=None, initial_init=False):
         if trace_idx is not None:
             self.trace_idx = trace_idx
-        if init_combo is not None or initial_init:
+        if initial_init:
+            self.init_combo(init_combo)
+            self.load_dfs()
+        elif init_combo is not None:
             self.init_combo(init_combo)
         self.edit_goto.setPlaceholderText(f"Trace ID, currently  #{self.trace_idx}")
         self.load_data()
         self.plot_trace()
         self.peakaddeddeleted = False
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        # print("test")
 
     def init_combo(self, init_combo=None):
         # get active categories
@@ -115,6 +121,7 @@ class SingleEventViewer(QWidget):
                     if cat_id == current_cat:
                         self.combo_select.setCurrentIndex(i + 2)
                         break
+
         else:  # default to all traces
             self.combo_select.setCurrentIndex(0)
 
@@ -198,6 +205,10 @@ class SingleEventViewer(QWidget):
         self.btn_remove_peak.clicked.connect(self.on_remove_peak)
         bottom_row.addWidget(self.btn_remove_peak)
 
+        # text for explaining r and s commands
+        self.label = QLabel("R: move right event limit\nW: move left event limit")
+        bottom_row.addWidget(self.label)
+
         # Reset view button
         self.btn_reset_view = QPushButton("Reset view (V)")
         self.btn_reset_view.clicked.connect(self.do_autorange)
@@ -213,31 +224,55 @@ class SingleEventViewer(QWidget):
         self.btn_update_df.clicked.connect(self.update_df)
         bottom_row.addWidget(self.btn_update_df)
 
-    def load_data(self):
+    def load_dfs(self):
+        # load peak_df if available
+        """Load metadata DataFrame"""
+        self.metadata_df = self.parent.load_metadata_df()
         # Pick a trace to plot
+        """Load peak DataFrame"""
+        self.peak_df_name = self.parent.plot3.peak_df_name
+        if self.peak_df_name == "":
+            self.peak_df = pd.DataFrame(
+                columns=[
+                    "trace_id",
+                    "peak_id",
+                    "peak_position",
+                    "peak_heights",
+                    "left_index",
+                    "right_index",
+                    "modified_tab4",
+                ],
+                dtype=object,
+            )
+            # dummy entry to avoid error
+            self.peak_df.loc[0] = [-1, 0, 0, 0, 0, 0, "Dummy"]
+            self.parent.save_peak_df()
+        else:
+            with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
+                df = store[f"/peak_data/{self.peak_df_name}"]
+                self.peak_df = df
+                print(f"Loaded peak DataFrame: {self.peak_df_name}")
+
+    def load_data(self):
         self.trace = self.parent.plot3.traces[f"trace_{self.trace_idx}"]
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         # Identify peak boundaries for the chosen trace (just an example)
-        self.offset = int(self.parent.plot3.metadata_df.at[self.trace_idx, "start"])
-        self.event_end = int(self.parent.plot3.metadata_df.at[self.trace_idx, "stop"])
-        indices = [self.offset, self.event_end]
-        labels = ["start", "end"]
-        if hasattr(self.parent.plot3, "peak_df"):
-            self.peak_indices = self.parent.plot3.peak_df[
-                self.parent.plot3.peak_df["trace_id"] == self.trace_idx
-            ].index
-            for peak in self.peak_indices:
-                left_index = int(
-                    self.parent.plot3.peak_df.at[peak, "left_index"] + self.offset
-                )
-                right_index = int(
-                    self.parent.plot3.peak_df.at[peak, "right_index"] + self.offset
-                )
-                indices.append(left_index)
-                indices.append(right_index)
-                labels.append(f"peak_{peak}_left")
-                labels.append(f"peak_{peak}_right")
+        self.offset = int(self.metadata_df.at[self.trace_idx, "cut_start"])
+        self.start = int(self.metadata_df.at[self.trace_idx, "start"])
+        self.event_end = int(self.metadata_df.at[self.trace_idx, "stop"])
+        indices = [self.start, self.event_end]
+        labels = ["start", "stop"]
+        self.peak_indices = self.peak_df[
+            self.peak_df["trace_id"] == self.trace_idx
+        ].index
+        for peak in self.peak_indices:
+            left_index = int(self.peak_df.at[peak, "left_index"] + self.offset)
+            right_index = int(self.peak_df.at[peak, "right_index"] + self.offset)
+            indices.append(left_index)
+            indices.append(right_index)
+            labels.append(f"peak_{peak}_left")
+            labels.append(f"peak_{peak}_right")
 
         self.data_list = []
         for i, idx in enumerate(indices):
@@ -260,28 +295,15 @@ class SingleEventViewer(QWidget):
                 }
             )
 
-    def update_df(self):
-        df = self.parent.plot3.metadata_df
-        for d in self.data_list[:2]:
-            if d["data"]["label"] == "start":
-                df.at[self.trace_idx, "start"] = d["pos"][0]
-            elif d["data"]["label"] == "end":
-                df.at[self.trace_idx, "end"] = d["pos"][1]
-        if not hasattr(self.parent.plot3, "peak_df"):
-            self.parent.plot3.peak_df = pd.DataFrame(
-                columns=[
-                    "trace_id",
-                    "peak_id",
-                    "left_index",
-                    "right_index",
-                    "peak_heights",
-                    "modified_tab4",
-                ]
-            )
-            # save peak_df_name
-            self.parent.save_peak_df()
+    def update_df(self, metadata_only=False):
+        start = self.data_list[0]["pos"][0]
+        end = self.data_list[1]["pos"][0]
+        self.metadata_df.at[self.trace_idx, "start"] = start
+        self.metadata_df.at[self.trace_idx, "stop"] = end
+        self.metadata_df.at[self.trace_idx, "Event duration (us)"] = end - start
 
-        peak_df = self.parent.plot3.peak_df
+        if metadata_only:
+            return
         if len(self.data_list) > 2:
             cut_list = self.data_list[2:]
             numpeaks = len(cut_list) // 2
@@ -290,22 +312,26 @@ class SingleEventViewer(QWidget):
                     peak_id = i
                     left = cut_list[2 * i]
                     right = cut_list[2 * i + 1]
-                    modified_ = left["data"]["modified"] or right["data"]["modified"]
+
                     left_pos = left["pos"][0]
                     right_pos = right["pos"][0]
-                    id = (peak_df["trace_id"] == self.trace_idx) & (
-                        peak_df["peak_id"] == int(peak_id)
+                    id = (self.peak_df["trace_id"] == self.trace_idx) & (
+                        self.peak_df["peak_id"] == int(peak_id)
                     )
+                    self.peak_df.loc[id, "left_index"] = left_pos - self.offset
+                    self.peak_df.loc[id, "right_index"] = right_pos - self.offset
+                    maxheight = min(self.y[int(left_pos) : int(right_pos)])
+                    self.peak_df.loc[id, "peak_heights"] = maxheight
+
+                    modified_ = left["data"]["modified"] or right["data"]["modified"]
                     if modified_:
-                        peak_df.loc[id, "left_index"] = left_pos - self.offset
-                        peak_df.loc[id, "right_index"] = right_pos - self.offset
-                        peak_df.loc[id, "modified_tab4"] = "Shifted"
-                        maxheight = min(self.y[int(left_pos) : int(right_pos)])
-                        peak_df.loc[id, "peak_heights"] = maxheight
+                        self.peak_df.loc[id, "modified_tab4"] = "Shifted"
+
             else:
                 mini_data = []
-                all_columns = peak_df.columns
+                all_columns = self.peak_df.columns
                 peak_id = 0
+                peak_id_internal = 0
                 for i in range(numpeaks):
                     left = cut_list[2 * i]
                     right = cut_list[2 * i + 1]
@@ -314,17 +340,18 @@ class SingleEventViewer(QWidget):
                     left_pos = left["pos"][0]
                     right_pos = right["pos"][0]
                     if np.isnan(left_pos) or np.isnan(right_pos):
-                        peak_id += 1
+                        peak_id_internal += 1
                         continue
                     # Extract peak_id if available; assign None if it's non-numeric
                     if left["data"]["added"]:
                         modlabel = "Added"
                         base_dict = {col: np.nan for col in all_columns}
                         update = True
+
                     else:
-                        dfslice = peak_df.loc[
-                            (peak_df["trace_id"] == self.trace_idx)
-                            & (peak_df["peak_id"] == int(peak_id))
+                        dfslice = self.peak_df.loc[
+                            (self.peak_df["trace_id"] == self.trace_idx)
+                            & (self.peak_df["peak_id"] == int(peak_id_internal))
                         ]
                         if len(dfslice) == 1:
                             base_dict = dfslice.iloc[0].to_dict()
@@ -338,12 +365,15 @@ class SingleEventViewer(QWidget):
                             update = False
                     # Create a base dictionary with default values for all columns.
                     maxheight = -min(self.y[left_pos:right_pos])
+                    peak_pos = np.argmin(self.y[left_pos:right_pos])
                     # Set the values we know
                     if update:
+                        # get minimum value of trace in peak region
                         base_dict.update(
                             {
                                 "trace_id": self.trace_idx,
                                 "peak_id": peak_id,
+                                "peak_position": peak_pos - self.offset,
                                 "peak_heights": maxheight,
                                 "left_index": left_pos - self.offset,
                                 "right_index": right_pos - self.offset,
@@ -352,22 +382,28 @@ class SingleEventViewer(QWidget):
                         )
                     mini_data.append(base_dict)
                     peak_id += 1
+                    peak_id_internal += 1
+                if len(mini_data) == 0:
+                    # remove all peaks for this trace
+                    self.peak_df = self.peak_df[
+                        self.peak_df["trace_id"] != self.trace_idx
+                    ].copy()
+                else:
+                    # Create mini_df with the same columns as peak_df
+                    mini_df = pd.DataFrame(mini_data, columns=all_columns)
+                    mini_df.sort_values(["left_index"], inplace=True, ignore_index=True)
+                    # adapt peak_ids to index
+                    mini_df["peak_id"] = range(len(mini_df))
+                    # Remove existing peaks for the current trace from peak_df and merge
+                    peak_df2 = self.peak_df[
+                        self.peak_df["trace_id"] != self.trace_idx
+                    ].copy()
+                    self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
+                    self.peak_df.sort_values(
+                        ["trace_id", "peak_id"], inplace=True, ignore_index=True
+                    )
 
-                # Create mini_df with the same columns as peak_df
-                mini_df = pd.DataFrame(mini_data, columns=all_columns)
-                mini_df.sort_values(["left_index"], inplace=True, ignore_index=True)
-                # adapt peak_ids to index
-                mini_df["peak_id"] = range(len(mini_df))
-                # Remove existing peaks for the current trace from peak_df and merge
-                peak_df2 = peak_df[peak_df["trace_id"] != self.trace_idx].copy()
-                self.parent.plot3.peak_df = pd.concat(
-                    [peak_df2, mini_df], ignore_index=True
-                )
-                self.parent.plot3.peak_df.sort_values(
-                    ["trace_id", "peak_id"], inplace=True, ignore_index=True
-                )
-
-    def plot_trace(self):
+    def plot_trace(self, autorange=True):
         #
         # ---------------------
         #  Create PlotWidget
@@ -443,7 +479,8 @@ class SingleEventViewer(QWidget):
         self.scatter_plot.sigClicked.connect(self.on_marker_clicked)
         # connect for general clicking
         # Let the plot auto-range
-        self.do_autorange()
+        if autorange:
+            self.do_autorange()
 
     # --------------------------------------------------------------------------
     #  Toolbar Setup
@@ -568,6 +605,12 @@ class SingleEventViewer(QWidget):
                 self.warning("Finish dragging first.")
             event.accept()
         elif event.key() == Qt.Key.Key_R:
+            self.start_dragging(1)
+            event.accept()
+        elif event.key() == Qt.Key.Key_W:
+            self.start_dragging(0)
+            event.accept()
+        elif event.key() == Qt.Key.Key_P:
             self.on_reset_positions()
             event.accept()
         elif event.key() == Qt.Key.Key_Right or event.key() == Qt.Key.Key_E:
@@ -579,6 +622,46 @@ class SingleEventViewer(QWidget):
         elif event.key() == Qt.Key.Key_V:
             self.do_autorange()
             event.accept()
+        # chck if digit is pressed
+        # get string ofevent key
+        elif event.key() >= Qt.Key.Key_0 and event.key() <= Qt.Key.Key_9:
+            trace_currentcat = self.metadata_df.at[self.trace_idx, "category"]
+            cat_code = event.key() - Qt.Key.Key_0
+            if not cat_code == trace_currentcat:
+                # update the category button labels
+                # If cat_code not in known categories, open a creation dialog if you want
+                known_cat_ids = [c[0] for c in self.parent.get_categories()]  # from HDF
+                if cat_code not in known_cat_ids:
+                    if cat_code == 10:
+                        self.parent.create_category(label="Deleted", n=cat_code)
+                    else:
+                        dialog = misc.CategoryDialog()  # your custom logic
+                        dialog.category_submitted.connect(
+                            lambda label: self.parent.create_category(
+                                label=label, n=cat_code
+                            )
+                        )
+                        dialog.exec()
+                    self.init_combo(2)
+                known_cat_ids = [c[0] for c in self.parent.get_categories()]  # from HDF
+                if cat_code in known_cat_ids:
+                    self.metadata_df.at[self.trace_idx, "category"] = cat_code
+                    # get current index of combobox
+                    i = self.combo_select.currentIndex()
+                    if i < 2:
+                        self.init_combo(i)
+                    else:
+                        if len(self.trace_indices) == 1:
+                            self.parent.plot3.current_category = cat_code
+                            self.init_combo(2)
+                        else:
+                            pos = self.trace_indices.index(self.trace_idx)
+                            if pos == len(self.trace_indices) - 1:
+                                self.trace_idx = self.trace_indices[0]
+                            else:
+                                self.trace_idx = self.trace_indices[pos + 1]
+
+
         else:
             super().keyPressEvent(event)
 
@@ -655,15 +738,47 @@ class SingleEventViewer(QWidget):
         old_idx = self.selected_marker_index
         self.selected_marker_index = None
         if self.add_peak_right:
-            self.update_marker_positions(old_idx - 1, modified=True)
+            self.update_marker_positions(old_idx, modified=True)
+            # self.calc_peak_position(old_idx)
             self.add_peak_right = False
-        if self.add_peak_left:
-            self.start_time_dragging = time.time()
-            self.add_peak_left = False
-            self.add_right_marker()
-        self.update_marker_positions(old_idx, modified=True)
+            self.update_marker_positions(old_idx - 1, modified=True)
+        else:
+            if self.add_peak_left:
+                self.start_time_dragging = time.time()
+                self.add_peak_left = False
+                self.add_right_marker()
+            else:
+                self.update_marker_positions(old_idx, modified=True)
         if not self.add_peak_left and not self.add_peak_right:
-            self.plot_trace()
+            self.plot_trace(autorange=False)
+
+        """       item_left = {
+            "pos": (new_x_index, self.y[new_x_index]),
+            "pen": pg.mkPen("purple"),
+            "brush": pg.mkBrush("purple"),
+            "data": {
+                "index": len(self.data_list),
+                "old_location": new_x_index,
+                "label": f"peak_new_left",
+                "added": True,
+                "modified": True,
+            },
+        }"""
+
+    def calc_peak_position(self, idx):
+        ##################
+        ### IN DEVELOPMENT
+        ##################
+        if not idx % 2 == 0:
+            self.warning("Left marker expected")
+            return
+        right = self.data_list[idx]
+        left = self.data_list[idx - 1]
+        leftx = left["pos"][0]
+        rightx = right["pos"][0]
+        if leftx > rightx:
+            pass
+        # get pos from markers
 
     def on_mouse_moved(self, pos):
         """
@@ -699,10 +814,9 @@ class SingleEventViewer(QWidget):
             for cat in cats:
                 if choice == cat[1]:
                     self.trace_indices = list(
-                        self.parent.plot3.metadata_df[
-                            self.parent.plot3.metadata_df["category"] == cat[0]
-                        ].index
+                        self.metadata_df[self.metadata_df["category"] == cat[0]].index
                     )
+                    self.parent.plot3.current_category = cat[0]
                     break
         if len(self.trace_indices) == 0:
             self.combo_select.setCurrentIndex(0)
@@ -893,48 +1007,47 @@ class SingleEventViewer(QWidget):
         self.data_list[other_idx]["data"]["modified"] = True
         self.peakaddeddeleted = True
         # self.stop_dragging()
-        self.plot_trace()
+        self.plot_trace(autorange=False)
 
     def on_exit(self):
         # ask prompt if changes should be saved to datafile
-        # check if changes have been made
-        self.update_df()
+        self.check_update()
+        # check if self.peak_df_name exists
         with pd.HDFStore(self.parent.hdf_filepath, mode="r+") as store:
-            df_name = self.parent.plot3.peak_df_name
-            # check if df_name exists
-            if df_name == "":
-                self.warning("No peak_df created yet, please run peak analysis first.")
-                # save peak_df
-                # self.parent.save_peak_df()
-                # return
-            elif f"/peak_data/{df_name}" not in store:
-                self.warning(f"Dataframe {df_name} not found in HDF5 file.")
+            self.parent.save_hdf()
+            if (
+                self.peak_df_name == ""
+                or f"/peak_data/{self.peak_df_name}" not in store
+            ):
+                try:
+                    self.parent.save_peak_df()
+                except:
+                    self.warning(f"peak_df could not be saved")
                 return
-            df_old = store[f"/peak_data/{df_name}"]
-            if not df_old.equals(self.parent.plot3.peak_df):
-                # check checkbox
-                if self.check_auto_update.isChecked():
-                    self.update_df()
+            df_old = store[f"/peak_data/{self.peak_df_name}"]
+            if self.check_auto_update.isChecked():
+                self.update_df()
+                store.close()
+                self.parent.save_peak_df(name=self.peak_df_name)
+            else:
+                reply = QMessageBox.question(
+                    None,
+                    "Save changes",
+                    "Would you like to save your changes to the dataframe?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.No:
+                    self.parent.peak_df = df_old
+                reply = QMessageBox.question(
+                    None,
+                    "Save changes",
+                    "Would you like to save your changes to the HDF5file?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
                     store.close()
-                    self.parent.save_peak_df(name=df_name)
-                else:
-                    reply = QMessageBox.question(
-                        None,
-                        "Save changes",
-                        "Would you like to save your changes to the dataframe?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    )
-                    if reply == QMessageBox.StandardButton.No:
-                        self.parent.peak_df = df_old
-                    reply = QMessageBox.question(
-                        None,
-                        "Save changes",
-                        "Would you like to save your changes to the HDF5file?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    )
-                    if reply == QMessageBox.StandardButton.Yes:
-                        store.close()
-                        self.parent.save_peak_df()
+                    self.parent.save_peak_df()
+
             return
 
     def warning(self, msg):

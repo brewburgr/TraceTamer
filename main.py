@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6 import QtCore
 import pandas as pd
+import shutil
 
 # Example placeholders for the tab content:
 import tab1_load_preprocess
@@ -85,8 +86,8 @@ class App(QMainWindow):
         self.load_button.clicked.connect(self.load_hdf_file)
         button_layout.addWidget(self.load_button)
 
-        self.save_button = QPushButton("Update HDF")
-        self.save_button.clicked.connect(self.save_hdf)
+        self.save_button = QPushButton("Save HDF as _ ")
+        self.save_button.clicked.connect(lambda: self.save_hdf(saveas=True))
         button_layout.addWidget(self.save_button)
 
         self.flip_button = QPushButton("Flip Traces")
@@ -97,6 +98,8 @@ class App(QMainWindow):
 
     def on_tab_change(self, tabindex):
         """Handles tab change events."""
+        if self.current_tab == 0:
+            self.save_hdf()
         if self.current_tab == 1:
             self.plot2.on_exit()
         if self.current_tab == 2:
@@ -112,16 +115,18 @@ class App(QMainWindow):
         elif tabindex == 2:
             if not self.tab3active:
                 self.init_tab3()
+            elif self.current_tab == 3:
+                self.plot3.re_init(peak_df_from_tab4=self.plot4.peak_df_name)
             else:
                 self.plot3.re_init()
 
         if tabindex == 3:
-            if self.current_tab == 0:
-                comboindex = 0
-            elif self.current_tab == 1:
+            if self.current_tab == 1:
                 comboindex = 1
             elif self.current_tab == 2:
                 comboindex = 2
+            else:
+                comboindex = 0
             if not self.tab4active:
                 self.init_tab4(init_combo=comboindex)
             else:
@@ -130,7 +135,7 @@ class App(QMainWindow):
                         init_combo=comboindex, trace_idx=self.selected[0]
                     )
                 else:
-                    self.plot4.re_init(init_combo=comboindex)
+                    self.plot4.re_init(init_combo=comboindex, initial_init=True)
         self.current_tab = tabindex
 
     def init_tab2(self):
@@ -160,18 +165,22 @@ class App(QMainWindow):
     # -------------------------------
     # HDF5 Creation using PyTables
     # -------------------------------
-    def create_hdf(self, folder=None):
+    def create_hdf(self, folder=None, custom_path=None):
         """Creates a new HDF5 file with PyTables."""
-        date_str = datetime.now().strftime("%d%b%y")
-        base_name = f"Analysis_{date_str}"
-        final_name = base_name + ".h5"
+        if custom_path:
+            final_name = custom_path
+            folder = os.path.dirname(custom_path)
+        else:
+            date_str = datetime.now().strftime("%d%b%y")
+            base_name = f"Analysis_{date_str}"
+            final_name = base_name + ".h5"
 
-        suffix = 0
-        while os.path.exists(final_name):
-            suffix += 1
-            final_name = f"{base_name}_{suffix}.h5"
-        if folder:
-            final_name = os.path.join(folder, final_name)
+            suffix = 0
+            while os.path.exists(final_name):
+                suffix += 1
+                final_name = f"{base_name}_{suffix}.h5"
+            if folder:
+                final_name = os.path.join(folder, final_name)
         with tb.open_file(final_name, mode="w") as f:
             f.create_group("/", "trace_data", "Trace Data")
             f.create_group("/", "trace_metadata", "Trace Metadata")
@@ -265,21 +274,21 @@ class App(QMainWindow):
         if not hf_path or not os.path.exists(hf_path):
             self.warning("No HDF5 file found. Create or load a file first.")
             return False
-        # Save the peak DataFrame from tab3 if it exists
-        if not hasattr(self, "plot3"):
-            return
-        else:
-            if not (hasattr(self.plot3, "peak_df") and self.plot3.peak_df is not None):
+        # Save the peak DataFrame from tab3 if it exist
+        if self.current_tab == 2:
+            if not hasattr(self.plot3, "peak_df") or self.plot3.peak_df is None:
                 return
-        # Use the DataFrame stored in self.plot3
-        df = self.plot3.peak_df
-
-        # Check if DataFrame is valid
-        if df is None or df.empty:
-            self.warning("No peak DataFrame to save.")
-            self.plot3.peak_df_saved = True
-            return False
-
+            else:
+                df = self.plot3.peak_df
+        elif self.current_tab == 3:
+            print("Saving peak_df from tab4")
+            if not hasattr(self.plot4, "peak_df") or self.plot4.peak_df is None:
+                return
+            else:
+                df = self.plot4.peak_df
+                print("Get peak_df from tab4")
+        else:
+            return
         # Prompt for a filename with a default value
         if object is None:
             object = self  # Use self as the parent if no object is provided
@@ -298,11 +307,12 @@ class App(QMainWindow):
             text = name
         text = text.replace(" ", "_")  # Remove spaces for compatibility
         self.plot3.peak_df_name = text
+        if hasattr(self, "plot4"):
+            self.plot4.peak_df_name = text
         # Define the full path in the HDF5 structure
         table_path = f"/peak_data/{text}"
-
         try:
-            with pd.HDFStore(hf_path, mode="a") as store:
+            with pd.HDFStore(hf_path, mode="r+") as store:
                 store.put(table_path, df, format="table", data_columns=True)
             # Store the name for future reference
             print(f"DataFrame saved as {table_path} in {hf_path}")
@@ -327,10 +337,46 @@ class App(QMainWindow):
                 return None
             df_ = store["/trace_metadata/trace_metadata_table"].copy()
             store.close()
+            # check if df_ has column "initialstart"
+            if "cut_start" not in df_.columns:
+                # copy values from "start" to "initialstart"
+                df_["cut_start"] = df_["start"]
             return df_
+
         except Exception as e:
             self.warning(f"Error loading DF from HDF: {e}")
             return None
+
+    def create_category(self, label=None, n=None, returnlabel=True):
+        """
+        Create a checkbox for a category with integer code n.
+        Stores it in self.checkboxes in ascending order of n.
+        Then calls update_positions() to place them.
+
+        We keep misc.increase_checkboxsize(box) for resizing the checkbox,
+        but remove old step-by-step insertion logic and calls to resize_font/draw_idle.
+        """
+        # Build the label if not provided
+        if n is None:
+            self.warning("Category code not provided. Please provide a category code.")
+        if label is None:
+            label = "str(n)"
+        full_label = f"{n}: {label}" if not label.startswith(str(n)) else label
+
+        # write to HDF as active category
+        hf_path = self.hdf_filepath
+        with tb.open_file(hf_path, mode="r+") as f:
+            catgrp = f.root.program_attributes.active_categories
+            # check if the category already exists, raise warning
+            if f"cat_{n}" not in catgrp:
+                cat_subgroup = f.create_group(catgrp, f"cat_{n}", f"Category {n}")
+                if n == 10:
+                    cat_subgroup._v_attrs.active = False
+                else:
+                    cat_subgroup._v_attrs.active = True
+                cat_subgroup._v_attrs.display_name = full_label
+        if returnlabel:
+            return full_label
 
     def get_categories(self, getlength=False, onlygetactive=False):
         hf_path = self.hdf_filepath
@@ -398,16 +444,38 @@ class App(QMainWindow):
     # -------------------------------
     # HDF5 Saving using PyTables
     # -------------------------------
-    def save_hdf(self):
+    def save_hdf(self, saveas=False):
         """Saves/updates the current data into the HDF5 file."""
         # --- 1) Save relevant dataframes using pandas.HDFStore (or PyTables) ---
+        if saveas:
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Save HDF5 File", "", "HDF5 files (*.h5 *.hdf5)"
+            )
+            if not filename:
+                return
+            # 2) If we have an existing file, copy it to the new location
+            #    so the new file starts off as a copy of the old data
+            if self.hdf_filepath and os.path.exists(self.hdf_filepath):
+                # shutil.copy2 preserves file metadata where possible
+                shutil.copy(self.hdf_filepath, filename)
+            else:
+                self.create_hdf(custom_path=filename)
+            self.hdf_filepath = filename
 
         with pd.HDFStore(self.hdf_filepath, mode="a", swmr=True) as store:
             # Example: Save tab2 metadata if it exists
-            if self.current_tab == 1:
+            if self.current_tab == 0:
+                df = self.plot1.metadata_df
+                print("Saving metadata from tab1")
+            elif self.current_tab == 1:
                 df = self.plot2.metadata_df
-            elif self.current_tab == 2 or self.current_tab == 3:
+                print("Saving metadata from tab2")
+            elif self.current_tab == 2:
                 df = self.plot3.metadata_df
+            elif self.current_tab == 3:
+                df = self.plot4.metadata_df
+            else:
+                df = None
             if df is not None:
                 try:
                     store.put(

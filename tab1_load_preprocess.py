@@ -123,6 +123,14 @@ class LoadAndHist(FigureCanvas):
         ax_process = self.fig.add_axes([0.73, 0.92, 0.1, 0.06])
         self.btn_process = widgets.Button(ax_process, "pre-process data")
         self.btn_process.on_clicked(self.on_process_data_clicked)
+
+        # 6) calculate time since start of measurement
+        ax_timestamps = self.fig.add_axes([0.88, 0.92, 0.1, 0.06])
+        self.btn_time = widgets.Button(
+            ax_timestamps, "Calculate timestamps \n (Full trace only)"
+        )
+        self.btn_time.on_clicked(self.calculate_timestamps)
+
         self.draw()
 
     def open_threshold_dialog(self, event):
@@ -247,6 +255,8 @@ class LoadAndHist(FigureCanvas):
             for group in td.groups():
                 for channel in group.channels():
                     arr = channel[:]
+                    mean = np.mean(arr[:100])
+                    arr -= mean
                     self.raw_traces_mem.append(arr)
                     self.rawfilelengths.append(len(arr))
                     break
@@ -274,13 +284,13 @@ class LoadAndHist(FigureCanvas):
         # histogram of all points
         allpoints = np.concatenate(self.raw_traces_mem)
         self.ax[1].clear()
-        bins = np.linspace(-1,0.1,100)
+        bins = np.linspace(-1, 0.1, 100)
         hist = self.ax[1].hist(allpoints, bins=bins, alpha=0.7)
         self.ax[1].set_yscale("log")
-        #get max value of bin
+        # get max value of bin
         maxval = np.max(hist[0])
-        self.ax[1].set_ylim(maxval/1e3, maxval)
-        #self.
+        self.ax[1].set_ylim(maxval / 1e3, maxval)
+        # self.
         self.ax[1].set_title("All Points Histogram")
         plt.close(fig)
         self.draw()
@@ -372,7 +382,7 @@ class LoadAndHist(FigureCanvas):
         lastpoint = len(trace) - 1
         cutoff = self.xpeak_DNA + cutoff_perc * (self.xpeak_I0 - self.xpeak_DNA)
         if usecounting:
-            return firstpoint+250, lastpoint-250, cutoff
+            return firstpoint + 250, lastpoint - 250, cutoff
         for i in range(len(trace)):
             if trace[i] < cutoff:
                 firstpoint = i
@@ -383,7 +393,7 @@ class LoadAndHist(FigureCanvas):
                 break
         return firstpoint, lastpoint, cutoff
 
-    def filter_cut_normalize_stretch(self):
+    def filter_cut_normalize_stretch(self, offsetlength=250):
         """
         Create 4 arrays:
           filtered_mem
@@ -413,12 +423,13 @@ class LoadAndHist(FigureCanvas):
             "fulllength",
             "start",
             "stop",
+            "cut_start",
         ]
         # if os.path.isfile(self.datapath + "/Event statistics.dat"):
         #    self.load_event_statistics(self.datapath + "/Event statistics.dat")
         #    eventstats = True
         # else:
-        eventstats = False
+        eventlength = "convolution"
         self.metadata_df = pd.DataFrame(
             data=np.nan, index=range(self.numfiles), columns=columns
         )
@@ -428,17 +439,23 @@ class LoadAndHist(FigureCanvas):
                 copy_len = len(arr)
                 self.filtered_mem[i, :copy_len] = arr[:copy_len]
                 self.metadata_df.loc[i, "category"] = 0
-                if eventstats:
-                    firstpoint = 250
-                    lastpoint = (
-                        firstpoint + self.metadata_df.loc[i, "Event duration (us)"]
-                    )
-                else:
+                if eventlength == "threshold":
                     firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
-                trace = arr[firstpoint:lastpoint]
+                elif eventlength == "convolution":
+                    firstpoint, lastpoint = misc.find_local_extrema_indices(arr)
+                if (
+                    lastpoint is None
+                    or firstpoint is None
+                    or eventlength == "eventfinder"
+                ):
+                    lastpoint = copy_len - offsetlength
+                    firstpoint = offsetlength
+
                 length = lastpoint - firstpoint
                 if length > 30:
+                    trace = arr[firstpoint:lastpoint]
                     self.metadata_df.loc[i, "start"] = firstpoint
+                    self.metadata_df.loc[i, "cut_start"] = firstpoint
                     self.metadata_df.loc[i, "stop"] = lastpoint
                     self.metadata_df.loc[i, "fulllength"] = copy_len
                     self.metadata_df.loc[i, "Event duration (us)"] = length
@@ -489,6 +506,46 @@ class LoadAndHist(FigureCanvas):
         else:
         """
         self.build_event_statistics()
+
+    def calculate_timestamps(self, event):
+        if hasattr(self, "datapath"):
+            filepath = self.datapath + "/Event statistics.dat"
+        else:
+            try:
+                hf_path = self.parent.hdf_filepath
+                with tb.open_file(hf_path, mode="a") as f:
+                    filepath = (
+                        f.root.program_attributes._v_attrs.file_location
+                        + "/Event statistics.dat"
+                    )
+            except:
+                # open file dialog to get file (not folder)
+                filepath = QFileDialog.getOpenFileName(
+                    None, "Open .dat file", "", "dat files (*.dat)"
+                )
+                if filepath[0] == "":
+                    return
+        data = pd.read_csv(filepath, sep="\t", header=0)
+        key_t = "Time in file/s"
+        key_n = "File number"
+        if key_t in data.keys() and key_n in data.keys():
+            l = len(data[key_t])
+            if not l == self.numfiles:
+                self.warning(
+                    f"Data dimensions of Event statistics file dont' match.\n length_data={self.numfiles}, length_stat={l}. Please delete and reload to continue"
+                )
+                return
+            timestamps = np.zeros(self.numfiles)
+            standardlength = 3
+            self.fulltracelength = standardlength * self.sample_rate_khz / 1000
+            for n in range(l):
+                timestamps[n] = data[key_t][n] + self.fulltracelength * (
+                    data[key_n][n] - 1
+                )
+            # add new column to metadata_df
+            self.metadata_df["Timestamps"] = timestamps
+            self.parent.save_hdf()
+            print("Timestamps calculated and stored in metadata_df.")
 
     def load_event_statistics(self, filename):
         data = pd.read_csv(filename, sep="\t", header=0)
@@ -581,7 +638,7 @@ class LoadAndHist(FigureCanvas):
                     continue
                 mean_ = cut_trace.mean()
                 peak_ = cut_trace.min()
-                ECD = length * mean_
+                ECD = -length * mean_
                 self.metadata_df["Mean event current (nA)"][i] = mean_
                 self.metadata_df["Peak current value (nA)"][i] = peak_
                 self.metadata_df["Event charge deficit (fC)"][i] = ECD
@@ -896,7 +953,6 @@ class LoadAndHist(FigureCanvas):
 
         except Exception as e:
             self.warning(f"Failed to import data:\n{e}")
-
 
     ###############################
     # Warning Helper

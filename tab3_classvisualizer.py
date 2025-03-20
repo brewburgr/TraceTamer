@@ -46,6 +46,7 @@ class ClassVisualizer(FigureCanvas):
 
         # We'll store the numeric code of the currently displayed category
         self.current_category = 0
+        self.clickaxindex = 0
 
         self.checkboxes = []  # For "same scale x", "same scale y", etc.
         self.buttons = []  # For page flipping or other UI
@@ -88,7 +89,7 @@ class ClassVisualizer(FigureCanvas):
     # Initialization and setup
     ##############################
 
-    def re_init(self):
+    def re_init(self, peak_df_from_tab4=None):
         """
         Called every time we return to Tab3 from another tab.
         We re-load the DF and the processed traces,
@@ -96,6 +97,12 @@ class ClassVisualizer(FigureCanvas):
         and re-display the current category.
         """
         self.metadata_df = self.parent.load_metadata_df()
+        if peak_df_from_tab4:
+            self.peak_df_name = peak_df_from_tab4
+            with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
+                df = store[f"/peak_data/{self.peak_df_name}"]
+                self.peak_df = df
+                print("Loaded peak_df from Tab4 into Tab3.")
         self.traces = self.parent.load_raw_traces()
         if self.metadata_df is None or len(self.metadata_df) == 0:
             self.warning("No DF found in re_init for Tab3.")
@@ -146,15 +153,20 @@ class ClassVisualizer(FigureCanvas):
         self.padding_textbox.on_submit(self.display_traces)
         self.buttons.append(self.padding_textbox)
 
+        self.ax_recalc = self.fig.add_axes([0.53, 0.05, 0.07, 0.04])
+        self.recalc_button = widgets.Button(self.ax_recalc, "Recalculate\nmetadata")
+        self.recalc_button.on_clicked(self.recalculate_metadata)
+        self.buttons.append(self.recalc_button)
+
         # Increase/Decrease
-        self.ax_increase = self.fig.add_axes([0.55, 0.05, 0.05, 0.04])
+        self.ax_increase = self.fig.add_axes([0.62, 0.05, 0.05, 0.04])
         self.increase_button = widgets.Button(
             self.ax_increase, f"show {(self.sqrtnum_traces_to_show+1)**2}\ntraces"
         )
         self.increase_button.on_clicked(self.increase_traces)
         self.buttons.append(self.increase_button)
 
-        self.ax_decrease = self.fig.add_axes([0.62, 0.05, 0.05, 0.04])
+        self.ax_decrease = self.fig.add_axes([0.69, 0.05, 0.05, 0.04])
         self.decrease_button = widgets.Button(
             self.ax_decrease, f"show {(self.sqrtnum_traces_to_show-1)**2} \ntraces"
         )
@@ -163,12 +175,12 @@ class ClassVisualizer(FigureCanvas):
 
         # Page flipping
         self.ax_prev = self.fig.add_axes([0.75, 0.05, 0.05, 0.04])
-        self.prev_button = widgets.Button(self.ax_prev, "<")
+        self.prev_button = widgets.Button(self.ax_prev, "Prev Page \n (Q/<-)")
         self.prev_button.on_clicked(self.prev_page)
         self.buttons.append(self.prev_button)
 
         self.ax_next = self.fig.add_axes([0.82, 0.05, 0.05, 0.04])
-        self.next_button = widgets.Button(self.ax_next, ">")
+        self.next_button = widgets.Button(self.ax_next, "Next Page \n (E/->)")
         self.next_button.on_clicked(self.next_page)
         self.buttons.append(self.next_button)
 
@@ -192,10 +204,17 @@ class ClassVisualizer(FigureCanvas):
         # add checkbox for color peaks
         self.ax_color_peaks = self.fig.add_axes([0.3, 0.05, 0.1, 0.04])
         self.color_peaks_checkbox = widgets.CheckButtons(
-            self.ax_color_peaks, ["Color Peaks"], [False]
+            self.ax_color_peaks, ["Color Peaks"], [True]
         )
         self.color_peaks_checkbox.on_clicked(self.display_traces)
         self.checkboxes.append(self.color_peaks_checkbox)
+
+        self.ax_eventduration = self.fig.add_axes([0.41, 0.05, 0.1, 0.04])
+        self.shade_duration_checkbox = widgets.CheckButtons(
+            self.ax_eventduration, ["shade duration"], [True]
+        )
+        self.shade_duration_checkbox.on_clicked(self.display_traces)
+        self.checkboxes.append(self.shade_duration_checkbox)
 
         # scale up the checkboxes, etc.
         for box in self.checkboxes:
@@ -219,6 +238,7 @@ class ClassVisualizer(FigureCanvas):
         self.catbuttons = []
 
         # We'll place them vertically
+        cat_index = 0
         for i, (cat_id, disp_name, is_active) in enumerate(cat_list):
             cat_count = (self.metadata_df["category"] == cat_id).sum()
             catbuttonax = self.fig.add_axes([0.005, 0.9 - 0.05 * i, 0.16, 0.04])
@@ -232,10 +252,12 @@ class ClassVisualizer(FigureCanvas):
             button.on_clicked(lambda evt, c=cat_id: self.on_change_category(c))
             self.catbuttons.append(button)
             self.fig.canvas.draw()
+            if cat_id == self.current_category:
+                cat_index = i
 
-        # highlight the first category's button if you want
+        # highlight the current category's button if you want
         if len(self.catbuttons) > 0:
-            self.catbuttons[self.current_category].color = "lightgrey"
+            self.catbuttons[cat_index].color = "lightgrey"
 
     def empty_category(self):
         self.clear_axes()
@@ -285,55 +307,65 @@ class ClassVisualizer(FigureCanvas):
         # SHIFT/CTRL
         if key == "control":
             self.ctrl_is_pressed = True
-        if key == "shift":
+        elif key == "shift":
             self.shift_is_pressed = True
 
         # Print info
-        if key == "i":
+        elif key == "i":
             print("Selected indices:", self.parent.selected)
-        if key == "n":
+        elif key == "n":
             print("Number of selected:", len(self.parent.selected))
 
         # Delete -> remove selected => set category=10
-        if key == "delete":
+        elif key == "delete":
             if len(self.parent.selected) > 0:
                 cat_code = 11
                 assign = True
                 plot = True
 
         # 'r' => clear selection
-        if key == "r":
+        elif key == "r":
             self.parent.selected.clear()
             plot = True
 
         # a: assign current indices to selected
-        if key == "a":
+        elif key == "a":
             self.parent.selected = self.indices_to_display.copy()
             plot = True
 
-        if key == "p":
+        elif key == "p":
             self.run_peak_detection(event)
 
-        if key == "l":
+        elif key == "l":
             self.load_peaks(event)
 
+        elif key == "q" or key == "left":
+            self.prev_page(event)
+            plot = True
+        elif key == "e" or key == "right":
+            self.next_page(event)
+            plot = True
+
         # If user pressed 0..9 => assign category
-        if key in string.digits:
+        elif key in string.digits:
             cat_code = int(key)
             assign = True
             plot = True
 
         if assign and len(self.parent.selected) > 0:
-            self.assign_category_to_selected(cat_code)
             # If cat_code not in known categories, open a creation dialog if you want
             known_cat_ids = [c[0] for c in self.parent.get_categories()]  # from HDF
             if cat_code not in known_cat_ids:
                 self.open_category_dialog_tab3(cat_code)
-            # If you want to update label logic, do so here
-        cat_list = self.parent.get_categories()
-        for i, (cat_id, disp_name, is_active) in enumerate(cat_list):
-            cat_count = (self.metadata_df["category"] == cat_id).sum()
-            self.catbuttons[i].label.set_text(disp_name + f"(n={cat_count})")
+            # if category creation successful, update the buttons and assign
+            cat_list = self.parent.get_categories()
+            if cat_code in [c[0] for c in cat_list]:
+                self.assign_category_to_selected(cat_code)
+                # If you want to update label logic, do so here
+                for i, (cat_id, disp_name, is_active) in enumerate(cat_list):
+                    cat_count = (self.metadata_df["category"] == cat_id).sum()
+                    self.catbuttons[i].label.set_text(disp_name + f"(n={cat_count})")
+
         if plot:
             self.display_traces()
             self.fig.canvas.draw_idle()
@@ -347,43 +379,14 @@ class ClassVisualizer(FigureCanvas):
         # if cat_code is passed, that means we want to set a label for cat_code
         # For demonstration, let's do:
         if cat_code == 10:
-            self.create_category("Deleted", cat_code)
+            self.parent.create_category(label="Deleted", n=cat_code)
         else:
             dialog = misc.CategoryDialog()  # your custom logic
             dialog.category_submitted.connect(
-                lambda label: self.create_category(label, cat_code)
+                lambda label: self.parent.create_category(label=label, n=cat_code)
             )
             dialog.exec()
         self.setup_category_buttons()
-
-    def create_category(self, label=None, n=None):
-        """
-        Create a checkbox for a category with integer code n.
-        Stores it in self.checkboxes in ascending order of n.
-        Then calls update_positions() to place them.
-
-        We keep misc.increase_checkboxsize(box) for resizing the checkbox,
-        but remove old step-by-step insertion logic and calls to resize_font/draw_idle.
-        """
-        # Build the label if not provided
-        if n is None:
-            self.warning("Category code not provided. Please provide a category code.")
-        if label is None:
-            label = "str(n)"
-        full_label = f"{n}: {label}" if not label.startswith(str(n)) else label
-
-        # write to HDF as active category
-        hf_path = self.parent.hdf_filepath
-        with tb.open_file(hf_path, mode="r+") as f:
-            catgrp = f.root.program_attributes.active_categories
-            # check if the category already exists, raise warning
-            if f"cat_{n}" not in catgrp:
-                cat_subgroup = f.create_group(catgrp, f"cat_{n}", f"Category {n}")
-                if n == 10:
-                    cat_subgroup._v_attrs.active = False
-                else:
-                    cat_subgroup._v_attrs.active = True
-                cat_subgroup._v_attrs.display_name = full_label
 
     def on_key_release(self, event):
         """Track SHIFT/CTRL releases."""
@@ -413,7 +416,7 @@ class ClassVisualizer(FigureCanvas):
             self.metadata_df.at[idx, "category"] = cat_code
         # update the category button labels
 
-    def on_trace_click(self, event, click_treshold=0.3):
+    def on_trace_click(self, event, click_treshold=0.5):
         """
         If user clicks on a subplot's Axes, toggle that trace's selection.
         If ctrl isn't pressed, we clear selection first.
@@ -429,16 +432,15 @@ class ClassVisualizer(FigureCanvas):
                 ax = self.axcontainer[nx, ny]
                 if isinstance(ax, plt.Axes):
                     # which trace is in this Axes?
-                    if nx * self.sqrtnum_traces_to_show + ny < len(
-                        self.indices_to_display
-                    ):
-                        trace_index = self.indices_to_display[
-                            ny * self.sqrtnum_traces_to_show + nx
-                        ]
+                    index = ny * self.sqrtnum_traces_to_show + nx
+                    if index < len(self.indices_to_display):
+                        trace_index = self.indices_to_display[index]
                         if ax == event.inaxes:
+                            print(click_time - self.last_click_time)
                             if (
                                 not self.ctrl_is_pressed
                                 and (click_time - self.last_click_time) < click_treshold
+                                and self.clickaxindex == index
                             ):
                                 self.call_tracewindow(trace_index)
                                 return
@@ -446,6 +448,7 @@ class ClassVisualizer(FigureCanvas):
                                 self.parent.selected.remove(trace_index)
                             else:
                                 self.parent.selected.append(trace_index)
+                            self.clickaxindex = index
                         color = (
                             "red" if trace_index in self.parent.selected else "white"
                         )
@@ -473,20 +476,22 @@ class ClassVisualizer(FigureCanvas):
             self.catbuttons[new_i].color = "lightgrey"
 
         self.current_page = 0
-        if self.current_category == 11:
+        if self.current_category == 11 or self.current_category == 12:
             scalebar = False
         else:
             scalebar = True
         self.display_traces(scalebar=scalebar)
         self.fig.canvas.draw_idle()
 
-    def resize_font(self, event):
+    def resize_font(self, event, textsizefactor=None):
         fig_width, fig_height = self.fig.get_size_inches()
         base_font_size = 4  # Base font size for a standard figure size
         scaling_factor = 6  # Adjust this factor to scale the font size
         new_font_size = base_font_size * (fig_width / scaling_factor)
         for txt in self.fig.findobj(lambda x: isinstance(x, mtext.Text)):
             txt.set_fontsize(new_font_size)
+        if textsizefactor:
+            txt.set_fontsize(new_font_size * textsizefactor)
 
     ##############################
     # page flipping, category change
@@ -733,11 +738,44 @@ class ClassVisualizer(FigureCanvas):
                         scalebar=scalebar,
                     )
                     # check if the color peaks checkbox is active
-                    if self.color_peaks_checkbox.get_status()[0] and hasattr(
-                        self, "peak_df"
-                    ):
-                        self.color_peaks(rawtrace, trace_idx, ax)
+                    cat = self.current_category
+                    if cat != 11 and cat != 12:
+                        if self.color_peaks_checkbox.get_status()[0] and hasattr(
+                            self, "peak_df"
+                        ):
+                            self.color_peaks(rawtrace, trace_idx, ax)
+                        if self.shade_duration_checkbox.get_status()[0]:
+                            self.shade_duration(rawtrace, trace_idx, ax)
                     counter += 1
+
+    def shade_duration(self, rawtrace, trace_idx, ax):
+        """
+        Shade the duration of the event based on the peak_df.
+        """
+        # get the indices where trace_idx is present in the trace_id column in df
+
+        left = self.metadata_df.at[trace_idx, "start"]
+        right = self.metadata_df.at[trace_idx, "stop"]
+        # check if left and right are numbers
+        if (
+            not isinstance(left, (int, float))
+            or not isinstance(right, (int, float))
+            or np.isnan(left)
+            or np.isnan(right)
+            or left == right
+        ):
+            return
+        leftindex = int(left)
+        rightindex = int(right)
+        x_vals = np.arange(leftindex, rightindex + 1)
+        top_values = np.zeros(len(x_vals))
+        ax.fill_between(
+            x_vals,
+            rawtrace[leftindex : rightindex + 1],
+            top_values,
+            color="lightgrey",
+            alpha=0.4,
+        )
 
     def color_peaks(self, rawtrace, trace_idx, ax):
         """
@@ -745,7 +783,7 @@ class ClassVisualizer(FigureCanvas):
         """
         # get the indices where trace_idx is present in the trace_id column in df
         peak_indices = self.peak_df.index[self.peak_df["trace_id"] == trace_idx]  #
-        offset = self.metadata_df.at[trace_idx, "start"]
+        offset = self.metadata_df.at[trace_idx, "cut_start"]
         import matplotlib.cm as cm
 
         colors = cm.rainbow(np.linspace(0, 1, len(peak_indices)))
@@ -761,7 +799,9 @@ class ClassVisualizer(FigureCanvas):
             interp_values = np.interp(
                 x_vals, [leftindex, rightindex], [y_left, y_right]
             )
-
+            if len(interp_values) != len(rawtrace[leftindex : rightindex + 1]):
+                print("Error with plotting peaks for trace ", trace_idx)
+                continue
             # Color the region below the interpolation line
             ax.fill_between(
                 x_vals,
@@ -815,6 +855,7 @@ class ClassVisualizer(FigureCanvas):
         spinecolor=True,
         scalebar=True,
         maxx=0,
+        forexportfactor=1,
     ):
         """
         Actually draws a single trace in one sub-Axes.
@@ -855,7 +896,7 @@ class ClassVisualizer(FigureCanvas):
 
         ax.plot(xcut, rawtrace_cut, color="black")
         ax.set_ylim(
-            np.abs(self.miny * 1.05) * np.sign(self.miny),
+            np.abs(self.miny * 1.05) * np.sign(self.miny) * forexportfactor,
             np.abs(self.maxy * 1.05) * np.sign(self.maxy),
         )
 
@@ -887,6 +928,7 @@ class ClassVisualizer(FigureCanvas):
             self.scalebartexts.append(texty)
 
         if index:
+            # get current normal text size
             t = ax.text(
                 0.5,
                 0.95,
@@ -894,6 +936,7 @@ class ClassVisualizer(FigureCanvas):
                 horizontalalignment="center",
                 verticalalignment="center",
                 transform=ax.transAxes,
+                # change size,
             )
             self.texts.append(t)
 
@@ -932,7 +975,7 @@ class ClassVisualizer(FigureCanvas):
             # toggle the peak checkbox
             self.color_peaks_checkbox.set_active(0)
 
-    def load_peaks(self, event):
+    def load_peaks(self, event=None):
         # open dialog which has a button for every dataframe that exists in
         # the peak folder in the hdf file
         dialog = peaks.LoadPeaksDialog(self)
@@ -941,6 +984,25 @@ class ClassVisualizer(FigureCanvas):
             self.color_peaks_checkbox.set_active(0)
             if x == "Load2":
                 dialog.exec()
+
+    def recalculate_metadata(self, event=None):
+        for i in range(len(self.metadata_df)):
+            # check for category
+            cat = self.metadata_df.at[i, "category"]
+            if cat == 11 or cat == 12:
+                continue
+            # get current start and end
+            start = int(self.metadata_df.at[i, "start"])
+            end = int(self.metadata_df.at[i, "stop"])
+            trace = self.traces[f"trace_{i}"]
+            cut_trace = trace[start:end]
+            mean_ = cut_trace.mean()
+            peak_ = cut_trace.min()
+            ECD = -(end - start) * mean_
+            self.metadata_df.at[i, "Mean event current (nA)"] = mean_
+            self.metadata_df.at[i, "Peak current value (nA)"] = peak_
+            self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD
+        print("Successfully recalculated metadata.")
 
     def save_traces_to_file(
         self,
@@ -952,6 +1014,7 @@ class ClassVisualizer(FigureCanvas):
         scalebar0,
         show_event_id,
         stretching_factor,
+        textsizefactor=1.25,
     ):
         """
         Exports a grid of subplots, each containing one trace from 'indices',
@@ -1013,7 +1076,10 @@ class ClassVisualizer(FigureCanvas):
                 indexnumber=trace_index,
                 spinecolor=False,
                 scalebar=scalebar,
+                forexportfactor=1.25,
             )
+            if textsizefactor > 1:
+                self.resize_font(None, textsizefactor)
 
             ax.set_xticks([])
             ax.set_yticks([])
@@ -1052,7 +1118,8 @@ class ClassVisualizer(FigureCanvas):
             self.parent.init_tab4(traceindex, 2)
             # switch to the tab
             self.parent.tab_widget.setCurrentIndex(3)
+            self.parent.plot4.re_init(traceindex, 2, initial_init=True)
         else:
             # switch to tab 4
-            self.parent.plot4.re_init(traceindex, 2)
             self.parent.tab_widget.setCurrentIndex(3)
+            self.parent.plot4.re_init(traceindex, 2, initial_init=True)
