@@ -9,6 +9,7 @@ import pickle
 import numpy as np
 import pandas as pd
 from scipy.optimize import curve_fit
+from scipy.signal import butter, bessel, lfilter
 from nptdms import TdmsFile
 from collections import deque
 
@@ -19,6 +20,8 @@ import matplotlib.pyplot as plt
 import matplotlib.widgets as widgets
 import matplotlib.text as mtext
 import warnings
+
+import denoise
 
 
 ###########################
@@ -99,37 +102,50 @@ class LoadAndHist(FigureCanvas):
         self.btn_load_data.on_clicked(self.on_load_data_clicked)
 
         # 2) Threshold button that opens a dialog
-        ax_thresh = self.fig.add_axes([0.24, 0.92, 0.1, 0.06])
+        ax_thresh = self.fig.add_axes([0.15, 0.92, 0.1, 0.06])
         self.btn_thresh = widgets.Button(
-            ax_thresh, "Threshold: " + str(self.threshold) + "\n (click to change)"
+            ax_thresh,
+            "Event duration limit: " + str(self.threshold) + "\n (click to change)",
         )
         self.btn_thresh.on_clicked(self.open_threshold_dialog)
 
         # 3) Sample Rate button that opens a dialog
-        ax_sr = self.fig.add_axes([0.4, 0.92, 0.1, 0.06])
+        ax_sr = self.fig.add_axes([0.28, 0.92, 0.1, 0.06])
         self.btn_sr = widgets.Button(
             ax_sr, "Rate(kHz): " + str(self.sample_rate_khz) + "\n (click to change)"
         )
         self.btn_sr.on_clicked(self.open_samplerate_dialog)
 
         # 4) Manual DNA level button instead of a checkbox
-        ax_DNA = self.fig.add_axes([0.58, 0.92, 0.1, 0.06])
+        ax_DNA = self.fig.add_axes([0.41, 0.92, 0.1, 0.06])
         self.btn_manual = widgets.Button(
             ax_DNA, f"DNA Level: " + str(self.xpeak_DNA) + "\n (click to change)"
         )
         self.btn_manual.on_clicked(self.open_DNA_dialog)
 
         # 5) Pre-process data Button
-        ax_process = self.fig.add_axes([0.73, 0.92, 0.1, 0.06])
+        ax_process = self.fig.add_axes([0.54, 0.94, 0.1, 0.04])
         self.btn_process = widgets.Button(ax_process, "pre-process data")
         self.btn_process.on_clicked(self.on_process_data_clicked)
 
-        # 6) calculate time since start of measurement
-        ax_timestamps = self.fig.add_axes([0.88, 0.92, 0.1, 0.06])
+        # 6) Denoising
+        ax_denoise = self.fig.add_axes([0.54, 0.89, 0.1, 0.04])
+        self.btn_denoise = widgets.Button(ax_denoise, "Denoising")
+        self.btn_denoise.on_clicked(self.run_denoising)
+
+        # 7) Calculate time since start of measurement
+        ax_timestamps = self.fig.add_axes([0.67, 0.92, 0.1, 0.06])
         self.btn_time = widgets.Button(
             ax_timestamps, "Calculate timestamps \n (Full trace only)"
         )
         self.btn_time.on_clicked(self.calculate_timestamps)
+
+        # 8) Load timestamps since start of measurement
+        ax_timestamps = self.fig.add_axes([0.80, 0.92, 0.1, 0.06])
+        self.btn_time = widgets.Button(
+            ax_timestamps, "Load timestamps \n in event statistics"
+        )
+        self.btn_time.on_clicked(self.calculate_timestampsdirect)
 
         self.draw()
 
@@ -142,9 +158,10 @@ class LoadAndHist(FigureCanvas):
         )
         if ok:
             self.threshold = val
-            self.btn_thresh.label.set_text(f"Threshold: {self.threshold}")
+            self.btn_thresh.label.set_text(f"Event duration limit: {self.threshold}")
             # update line
-            self.ax[0].lines[-1].set_xdata(self.threshold)
+            self.ax[0].lines[-1].set_xdata([self.threshold, self.threshold])
+            self.ax[0].lines[-1].set_ydata(self.ax[0].get_ylim())
         self.fig.canvas.draw_idle()
 
     def open_samplerate_dialog(self, event):
@@ -276,7 +293,9 @@ class LoadAndHist(FigureCanvas):
             50,
         )
         self.ax[0].hist(self.rawfilelengths, bins=bins, alpha=0.7)
-        self.ax[0].axvline(self.threshold, color="r", linestyle="--", label="threshold")
+        self.ax[0].axvline(
+            self.threshold, color="r", linestyle="--", label="Event duration limit"
+        )
         self.ax[0].set_title("Event duration Histogram (including  padding)")
         self.ax[0].set_xlim(0.5 * min(self.rawfilelengths), 5000)
         self.ax[0].legend()
@@ -300,9 +319,9 @@ class LoadAndHist(FigureCanvas):
         try:
             val = int(txt)
             self.threshold = val
-            print(f"Threshold updated to {self.threshold}")
+            print(f"Event duration limit updated to {self.threshold}")
         except ValueError:
-            self.warning("Threshold must be an integer.")
+            self.warning("Event duration limit must be an integer.")
 
     def on_samplerate_changed(self, txt):
         """Update self.sample_rate_khz from the text box."""
@@ -353,12 +372,13 @@ class LoadAndHist(FigureCanvas):
             xval = event.xdata
             if xval is not None:
                 self.threshold = int(xval)
-                print(f"Threshold set from click: {self.threshold}")
+                print(f"Event duration limit set from click: {self.threshold}")
                 # update the red line
-                self.ax[0].lines[-1].set_xdata(self.threshold)
+                self.ax[0].lines[-1].set_xdata([self.threshold, self.threshold])
+                self.ax[0].lines[-1].set_ydata(self.ax[0].get_ylim())
                 # update button label
                 self.btn_thresh.label.set_text(
-                    f"Threshold: {self.threshold}\n (click to change)"
+                    f"Event duration limit: {self.threshold}\n (click to change)"
                 )
                 self.fig.canvas.draw_idle()
 
@@ -439,7 +459,7 @@ class LoadAndHist(FigureCanvas):
                 copy_len = len(arr)
                 self.filtered_mem[i, :copy_len] = arr[:copy_len]
                 self.metadata_df.loc[i, "category"] = 0
-                if eventlength == "threshold":
+                if eventlength == "Event duration limit":
                     firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
                 elif eventlength == "convolution":
                     firstpoint, lastpoint = misc.find_local_extrema_indices(arr)
@@ -507,7 +527,7 @@ class LoadAndHist(FigureCanvas):
         """
         self.build_event_statistics()
 
-    def calculate_timestamps(self, event):
+    def calculate_timestamps(self, event, directread=False):
         if hasattr(self, "datapath"):
             filepath = self.datapath + "/Event statistics.dat"
         else:
@@ -544,8 +564,56 @@ class LoadAndHist(FigureCanvas):
                 )
             # add new column to metadata_df
             self.metadata_df["Timestamps"] = timestamps
+            self.timestamps = timestamps
             self.parent.save_hdf()
+            self.plot_timestamps()
             print("Timestamps calculated and stored in metadata_df.")
+
+    def calculate_timestampsdirect(self, event):
+        if hasattr(self, "datapath"):
+            filepath = self.datapath + "/Event statistics.dat"
+        else:
+            try:
+                hf_path = self.parent.hdf_filepath
+                with tb.open_file(hf_path, mode="a") as f:
+                    filepath = (
+                        f.root.program_attributes._v_attrs.file_location
+                        + "/Event statistics.dat"
+                    )
+            except:
+                # open file dialog to get file (not folder)
+                filepath = QFileDialog.getOpenFileName(
+                    None, "Open .dat file", "", "dat files (*.dat)"
+                )
+                if filepath[0] == "":
+                    return
+        data = pd.read_csv(filepath, sep="\t", header=0)
+        try:
+            self.timestamps = data["Event timestamp (s)"]
+        except:
+            self.warning(f"Event timestamps not loaded from event statistics")
+        # add new column to metadata_df
+        self.metadata_df["Timestamps"] = self.timestamps
+        self.parent.save_hdf()
+        print("Timestamps calculated and stored in metadata_df.")
+        self.plot_timestamps()
+
+    def plot_timestamps(self):
+        """Plot distribution of times between events as a histogram and display in a separate window."""
+        self.tfig, self.tax = plt.subplots(1, 1, figsize=(7, 7))
+        self.tax.set_title("Distribution of times between events")
+        self.tfig.canvas.draw()
+        self.timediffs = np.diff(self.timestamps).tolist()
+        rangemax = np.percentile(self.timediffs, 95)
+        self.tax.set_xlabel("Time (s)")
+        self.tax.set_xlim(0, rangemax)
+        self.tax.hist(self.timediffs, range=(0, rangemax))
+        self.tfig.show()
+
+    def run_denoising(self, event):
+        dialog = denoise.DenoisingDialog(self)
+        if dialog.exec():
+            print("Denoising done.")
 
     def load_event_statistics(self, filename):
         data = pd.read_csv(filename, sep="\t", header=0)
@@ -750,6 +818,7 @@ class LoadAndHist(FigureCanvas):
         4) Writes program_attributes => threshold, sample_rate, file_location, categories
         """
         hf_path = self.parent.hdf_filepath
+        self.hf_path = hf_path
         if not hf_path:
             self.warning("No HDF file path set. Can't save.")
             return
@@ -849,6 +918,7 @@ class LoadAndHist(FigureCanvas):
         """
         # Make sure we have a valid HDF path
         hf_path = self.parent.hdf_filepath
+        self.hf_path = hf_path
         if not hf_path or not os.path.exists(hf_path):
             self.warning("No valid HDF file to import from.")
             return
@@ -863,7 +933,7 @@ class LoadAndHist(FigureCanvas):
                 if hasattr(f.root, "program_attributes"):
                     pa = f.root.program_attributes._v_attrs
                     # Restore threshold
-                    if hasattr(pa, "threshold"):
+                    if hasattr(pa, "Event duration limit"):
                         self.threshold = pa.threshold
                     # Restore sample_rate_khz
                     if hasattr(pa, "sample_rate_khz"):
@@ -915,7 +985,7 @@ class LoadAndHist(FigureCanvas):
             # 4) Update UI elements
             # -----------------------------
             self.btn_thresh.label.set_text(
-                "Threshold: " + str(self.threshold) + " \n (click to change)"
+                "Event duration limit: " + str(self.threshold) + " \n (click to change)"
             )
             self.btn_sr.label.set_text(
                 "Sample rate (kHz): " + str(self.threshold) + " \n (click to change)"
@@ -930,7 +1000,7 @@ class LoadAndHist(FigureCanvas):
             self.ax[0].clear()
             self.ax[0].hist(self.rawfilelengths, bins=50, alpha=0.7)
             self.ax[0].axvline(
-                self.threshold, color="r", linestyle="--", label="threshold"
+                self.threshold, color="r", linestyle="--", label="Event duration limit"
             )
             self.ax[0].set_title("Event duration Histogram (including  padding)")
             self.ax[0].legend()

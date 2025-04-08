@@ -2,7 +2,7 @@ import numpy as np
 import pickle
 import tables as tb
 import pandas as pd
-from PyQt6.QtWidgets import QWidget, QFileDialog, QComboBox, QVBoxLayout
+from PyQt6.QtWidgets import QWidget, QFileDialog, QComboBox, QVBoxLayout, QInputDialog
 from PyQt6.QtCore import Qt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
@@ -89,7 +89,7 @@ class ClassVisualizer(FigureCanvas):
     # Initialization and setup
     ##############################
 
-    def re_init(self, peak_df_from_tab4=None):
+    def re_init(self, peak_df_from_tab4=None, loadname="Raw traces"):
         """
         Called every time we return to Tab3 from another tab.
         We re-load the DF and the processed traces,
@@ -103,7 +103,28 @@ class ClassVisualizer(FigureCanvas):
                 df = store[f"/peak_data/{self.peak_df_name}"]
                 self.peak_df = df
                 print("Loaded peak_df from Tab4 into Tab3.")
-        self.traces = self.parent.load_raw_traces()
+        if loadname == "Raw traces":
+            self.traces = self.parent.load_raw_traces()
+        else:
+            hdf_filepath = self.parent.hdf_filepath
+            # Open the file in read mode
+            traces = {}
+            with tb.open_file(hdf_filepath, mode="r") as f:
+                # Navigate to the raw_traces group
+                denoised_traces_grp = f.root.trace_data.denoised_traces
+                for denoised_traces in denoised_traces_grp:
+                    if denoised_traces._v_name == loadname:
+
+                        # List all traces
+                        trace_names = [
+                            node._v_name for node in denoised_traces._f_list_nodes()
+                        ]
+
+                        # Load each trace as a numpy array
+                        for name in trace_names:
+                            trace = denoised_traces._f_get_child(name)
+                            traces[name] = trace.read()  # Load data as a numpy array
+                self.traces = traces
         if self.metadata_df is None or len(self.metadata_df) == 0:
             self.warning("No DF found in re_init for Tab3.")
             return
@@ -123,6 +144,31 @@ class ClassVisualizer(FigureCanvas):
         # Ensure keyboard focus
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFocus()
+
+    def is_data_denoised(self):
+        """
+        Check HDF5 for 'trace_data.denoised_traces' and
+        load the names of the denoised traces if so.
+        """
+        hf_path = self.parent.hdf_filepath
+        if not hf_path:
+            return False
+        try:
+            with tb.open_file(hf_path, mode="r") as f:
+                if not hasattr(f.root, "denoising_attributes"):
+                    return False
+                if not hasattr(f.root.trace_data, "denoised_traces"):
+                    return False
+                else:
+                    self.denoised_list = ["Filtered traces"]
+                    denoised_supergrp = f.root.trace_data.denoised_traces
+                    subgroups = denoised_supergrp._f_list_nodes()
+                    for subgrp in subgroups:
+                        subgrp_name = subgrp._v_name
+                        self.denoised_list.append(subgrp_name)
+                    return True
+        except:
+            return False
 
     def setup_interactive_controls(self):
         """
@@ -194,6 +240,11 @@ class ClassVisualizer(FigureCanvas):
         self.peak_button = widgets.Button(self.ax_peak, "Peak detection (P)")
         self.peak_button.on_clicked(self.run_peak_detection)
         self.buttons.append(self.peak_button)
+
+        self.ax_denoise = self.fig.add_axes([0.12, 0.05, 0.07, 0.04])
+        self.denoisechoose_btn = widgets.Button(self.ax_denoise, "Change to\ndenoised")
+        self.denoisechoose_btn.on_clicked(self.on_denoisechoose_click)
+        self.buttons.append(self.denoisechoose_btn)
 
         # add button for loading peaks
         self.ax_load_peaks = self.fig.add_axes([0.2, 0.05, 0.08, 0.04])
@@ -483,6 +534,30 @@ class ClassVisualizer(FigureCanvas):
         self.display_traces(scalebar=scalebar)
         self.fig.canvas.draw_idle()
 
+    def on_denoisechoose_click(self, event):
+        """
+        Opens a dropdown menu to choose one of the groups of denoised traces or the original processed traces.
+        """
+        if self.is_data_denoised():
+            loadname, ok = QInputDialog.getItem(
+                None,
+                "Select trace group",
+                "Choose group of traces",
+                self.denoised_list,
+                0,
+            )
+            if ok:
+                self.re_init(loadname=loadname)
+
+        else:
+            loadname, ok = QInputDialog.getItem(
+                None,
+                "Select trace group",
+                "Choose group of traces",
+                ["Filtered traces"],
+                0,
+            )
+
     def resize_font(self, event, textsizefactor=None):
         fig_width, fig_height = self.fig.get_size_inches()
         base_font_size = 4  # Base font size for a standard figure size
@@ -722,8 +797,16 @@ class ClassVisualizer(FigureCanvas):
                         start_idx = self.metadata_df.at[trace_idx, "start_idx"]
                         stop_idx = self.metadata_df.at[trace_idx, "stop_idx"]
 
+                    # Convert self.parent.selected to list of integers to avoid void type comparison issues
+                    selected_indices = []
+                    for idx in self.parent.selected:
+                        try:
+                            selected_indices.append(int(idx))
+                        except (TypeError, ValueError):
+                            pass
+
                     # highlight the spine if it's selected
-                    spinecolor = trace_idx in self.parent.selected
+                    spinecolor = int(trace_idx) in selected_indices
 
                     self.plot_trace(
                         ax,
