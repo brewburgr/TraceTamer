@@ -1,6 +1,6 @@
 # TraceTamer
 
-TraceTamer is an data visualization and analysis tool designed for working with nanopore sequencing data. It provides an intuitive interface for loading, processing, and visualizing inidividual nanopore traces, making it easier to analyze and categorize your data.
+TraceTamer is a data visualization and analysis tool designed for working with nanopore sequencing data. It provides an intuitive interface for loading, processing, and visualizing inidividual nanopore traces, making it easier to analyze and categorize your data.
 
 ## Workflow
 
