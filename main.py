@@ -21,9 +21,12 @@ from PyQt6 import QtCore
 import pandas as pd
 import shutil
 
-# Example placeholders for the tab content:
+# Import tab implementations:
 import tab1_load_preprocess
+
+# Import both visualization options (matplotlib and pyqtgraph)
 import tab2_2Dvisualization
+import tab2_pyqtgraph
 import tab3_classvisualizer
 import tab4_singletrace
 
@@ -45,6 +48,9 @@ class App(QMainWindow):
         self.tab4active = False
         self.current_tab = 0
         self.selected = []
+
+        # Use PyQtGraph for Tab 2 by default
+        self.use_pyqtgraph = True
 
         # Initialize the GUI
         main_widget = QWidget(self)
@@ -90,9 +96,16 @@ class App(QMainWindow):
         self.save_button.clicked.connect(lambda: self.save_hdf(saveas=True))
         button_layout.addWidget(self.save_button)
 
-        self.flip_button = QPushButton("Flip Traces")
-        self.flip_button.clicked.connect(self.flip_traces)
-        button_layout.addWidget(self.flip_button)
+        # self.flip_button = QPushButton("Flip Traces")
+        # self.flip_button.clicked.connect(self.flip_traces)
+        # button_layout.addWidget(self.flip_button)
+
+        # # Add toggle button for matplotlib/pyqtgraph
+        # self.toggle_viz_button = QPushButton(
+        #     "Use PyQtGraph" if self.use_pyqtgraph else "Use Matplotlib"
+        # )
+        # self.toggle_viz_button.clicked.connect(self.toggle_visualization)
+        # button_layout.addWidget(self.toggle_viz_button)
 
         self.show()
 
@@ -141,9 +154,52 @@ class App(QMainWindow):
     def init_tab2(self):
         """Initializes the second tab."""
         self.tab2_layout = QVBoxLayout(self.tab2)
-        self.plot2 = tab2_2Dvisualization.TraceVisualizer(parent=self)
+
+        # Use PyQtGraph implementation if specified, otherwise use matplotlib
+        if self.use_pyqtgraph:
+            self.plot2 = tab2_pyqtgraph.TraceVisualizerPyQtGraph(parent=self)
+        else:
+            self.plot2 = tab2_2Dvisualization.TraceVisualizer(parent=self)
+
         self.tab2_layout.addWidget(self.plot2)
         self.tab2active = True
+
+    def toggle_visualization(self):
+        """Toggle between matplotlib and PyQtGraph for Tab 2"""
+        self.use_pyqtgraph = not self.use_pyqtgraph
+        self.toggle_viz_button.setText(
+            "Use PyQtGraph" if self.use_pyqtgraph else "Use Matplotlib"
+        )
+
+        if self.tab2active:
+            # Save current state
+            current_df = None
+            if hasattr(self, "plot2") and hasattr(self.plot2, "metadata_df"):
+                current_df = self.plot2.metadata_df
+                self.plot2.on_exit()
+
+            # Remove old widget
+            if self.plot2 is not None:
+                self.plot2.deleteLater()
+
+            # Clear layout
+            while self.tab2_layout.count():
+                item = self.tab2_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+
+            # Reinitialize with new implementation
+            if self.use_pyqtgraph:
+                self.plot2 = tab2_pyqtgraph.TraceVisualizerPyQtGraph(parent=self)
+            else:
+                self.plot2 = tab2_2Dvisualization.TraceVisualizer(parent=self)
+
+            self.tab2_layout.addWidget(self.plot2)
+
+            # Restore state if needed
+            if current_df is not None:
+                self.plot2.metadata_df = current_df
 
     def init_tab3(self):
         """Initializes the third tab."""
@@ -300,7 +356,8 @@ class App(QMainWindow):
                 object, "Save peak DataFrame", "Enter a filename:", text=default_text
             )
             if not ok:
-                text = default_text
+                self.warning("No filename provided. Peak DataFrame not saved.")
+                return False
         elif name == "old":
             text = self.plot3.peak_df_name
         else:

@@ -197,10 +197,21 @@ def get_plot_scale_bar(
 
 # Function to increase the size of a checkbox
 def increase_checkboxsize(box):
+    # dir(box)
     new_width = 0.1
     new_height = 0.3
-    # Adjust the coordinates and size of the cross
-    for rect, lines in zip(box.rectangles, box.lines):
+    try:
+        rectangles = box.rectangles
+        check_lines = box.lines
+    except AttributeError:
+        try:
+            rectangles = box._rectangles
+            check_lines = box._lines
+        except:
+            return
+    # in case non works, return
+
+    for rect, lines in zip(rectangles, check_lines):
         rect.set_width(new_width)
         rect.set_height(new_height)
         x0, y0 = rect.get_xy()

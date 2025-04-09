@@ -642,7 +642,7 @@ class SingleEventViewer(QWidget):
                             )
                         )
                         dialog.exec()
-                    self.init_combo(2)
+                        self.init_combo(2)
                 known_cat_ids = [c[0] for c in self.parent.get_categories()]  # from HDF
                 if cat_code in known_cat_ids:
                     self.metadata_df.at[self.trace_idx, "category"] = cat_code
@@ -660,7 +660,7 @@ class SingleEventViewer(QWidget):
                                 self.trace_idx = self.trace_indices[0]
                             else:
                                 self.trace_idx = self.trace_indices[pos + 1]
-
+                            self.on_combo_change()
 
         else:
             super().keyPressEvent(event)
