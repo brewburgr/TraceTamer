@@ -1888,3 +1888,4 @@ class TraceVisualizerPyQtGraph(QWidget):
         """Display a warning message"""
         print("Warning:", msg)
         QMessageBox.warning(self, "Warning", msg)
+
