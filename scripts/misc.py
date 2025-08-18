@@ -105,7 +105,7 @@ def get_plot_scale_bar(
     trace,
     ax,
     points_per_ms=1000,
-    cut_steps=[0.05, 0.1, 0.2, 0.5, 1, 2, 5],
+    cut_steps=[0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
     Y0_float=0.9,
     X0_float=0,
     xlabel_offset=0.01,
@@ -135,9 +135,10 @@ def get_plot_scale_bar(
 
     # Set vertical size of the scale bar, based on data range.
     cutindex = 0
-    while cutindex <= len(cut_steps) - 1 and np.abs(minim) > cut_steps[cutindex]:
+    while cutindex < len(cut_steps) - 1 and np.abs(minim) > cut_steps[cutindex]:
         cutindex += 1
-
+    if len(cut_steps) == 0:
+        return
     Ywid = cut_steps[cutindex] * 0.1
     # Ywid = np.max([int(abs(minim) * 2), 0.5]) * 0.1
     Ylabel = "{:10.2f} nA".format(Ywid)
@@ -160,6 +161,7 @@ def get_plot_scale_bar(
                 Xwid = points_per_ms * c * 0.1
                 Xlabel = str(c * 0.1) + " ms"
                 break
+
     Xlabel = "{:10.2f} ms".format(Xwid * 0.001)
     # Set plot limits if specified.
     if xlims is not None:
@@ -640,6 +642,22 @@ def find_local_extrema_indices(
                 break
 
     return local_max_idx, local_min_idx
+
+
+def calc_integral(trace_fraction):
+    # Calculate the integral of the trace fraction between the two peaks
+    # calculate area of trapezoid between first and last position, linear interpolation
+    point0 = [0, trace_fraction[0]]
+    point1 = [len(trace_fraction) - 1, trace_fraction[-1]]
+    # calculate integral as trapezoid area
+    integral_trapezoid = np.abs(0.5 * (point1[1] + point0[1]) * len(trace_fraction))
+    # calculate integral under curve
+    integral_trace = np.abs(np.sum(trace_fraction))
+    diff = integral_trace - integral_trapezoid
+    # if diff is negative, set it to 0
+    if diff < 0:
+        diff = 0
+    return diff
 
 
 from matplotlib.ticker import MaxNLocator

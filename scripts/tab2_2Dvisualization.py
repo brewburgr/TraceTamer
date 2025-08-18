@@ -1258,8 +1258,7 @@ class TraceVisualizer(FigureCanvas):
             "Would you like to keep the old t-SNE?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-
-        if reply == QMessageBox.StandardButton.No:
+        if not (reply == QMessageBox.StandardButton.Yes):
             if on_exit:
                 # get back standard x and y dimensions
                 self.labeldim2 = "Mean event current (nA)"  # changed to user's default

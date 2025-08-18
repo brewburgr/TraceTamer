@@ -236,12 +236,12 @@ class ClassVisualizer(FigureCanvas):
         self.save_fig_button.on_clicked(self.save_fig)
         self.buttons.append(self.save_fig_button)
 
-        self.ax_peak = self.fig.add_axes([0.05, 0.05, 0.1, 0.04])
+        self.ax_peak = self.fig.add_axes([0.03, 0.05, 0.1, 0.04])
         self.peak_button = widgets.Button(self.ax_peak, "Peak detection (P)")
         self.peak_button.on_clicked(self.run_peak_detection)
         self.buttons.append(self.peak_button)
 
-        self.ax_denoise = self.fig.add_axes([0.12, 0.05, 0.07, 0.04])
+        self.ax_denoise = self.fig.add_axes([0.9, 0.05, 0.07, 0.04])
         self.denoisechoose_btn = widgets.Button(self.ax_denoise, "Change to\ndenoised")
         self.denoisechoose_btn.on_clicked(self.on_denoisechoose_click)
         self.buttons.append(self.denoisechoose_btn)
@@ -487,7 +487,7 @@ class ClassVisualizer(FigureCanvas):
                     if index < len(self.indices_to_display):
                         trace_index = self.indices_to_display[index]
                         if ax == event.inaxes:
-                            print(click_time - self.last_click_time)
+                            # print(click_time - self.last_click_time)
                             if (
                                 not self.ctrl_is_pressed
                                 and (click_time - self.last_click_time) < click_treshold
@@ -1075,17 +1075,23 @@ class ClassVisualizer(FigureCanvas):
             if cat == 11 or cat == 12:
                 continue
             # get current start and end
-            start = int(self.metadata_df.at[i, "start"])
-            end = int(self.metadata_df.at[i, "stop"])
-            trace = self.traces[f"trace_{i}"]
-            cut_trace = trace[start:end]
-            mean_ = cut_trace.mean()
-            peak_ = cut_trace.min()
-            ECD = -(end - start) * mean_
-            self.metadata_df.at[i, "Mean event current (nA)"] = mean_
-            self.metadata_df.at[i, "Peak current value (nA)"] = peak_
-            self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD
-        print("Successfully recalculated metadata.")
+
+            start = self.metadata_df.at[i, "start"]
+            end = self.metadata_df.at[i, "stop"]
+            if not np.isnan(start) and not np.isnan(end):
+                start = int(start)
+                end = int(end)
+                trace = self.traces[f"trace_{i}"]
+                cut_trace = trace[start:end]
+                mean_ = cut_trace.mean()
+                peak_ = cut_trace.min()
+                ECD = -(end - start) * mean_
+                self.metadata_df.at[i, "Mean event current (nA)"] = mean_
+                self.metadata_df.at[i, "Peak current value (nA)"] = peak_
+                self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD
+        print(
+            "Successfully recalculated metadata (Mean/peak event current (nA), Event charge deficit (ECD))"
+        )
 
     def save_traces_to_file(
         self,

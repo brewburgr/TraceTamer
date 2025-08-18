@@ -2,6 +2,7 @@
 import inspect
 import numpy as np
 import pandas as pd
+import misc
 
 from PyQt6.QtWidgets import (
     QDialog,
@@ -328,12 +329,30 @@ class PeakAnalysisDialog(QDialog):
         # check if peaks are too wide
         peaks, properties = self.check_peakwidth(peaks, properties, trace)
         peaks = np.array(peaks)
+        # get integrals of peaks
+        # add integrals to properties
+        properties.setdefault("integral (fC)", [])
+        for n_peak, p in enumerate(peaks):
+            # get left and right index of peak
+            # offset = self.parent.metadata_df.at[i, "cut_start"]
+            left_index = int(properties["left_ips"][n_peak])
+            right_index = int(properties["right_ips"][n_peak])
+            # calculate integral of peak
+            integral = misc.calc_integral(-trace[left_index:right_index])
+            # add integral to properties
+            properties["integral (fC)"].append(integral)
         # Choose a metric for sorting peaks: prioritize 'height' then 'prominence'
         # Build the peakdata dictionary with dynamic column names
         if return_labels:
             col_labels = ["trace_id", "peak_id", "peak_position"]
             for key in properties:
-                if key in ["peak_heights", "prominences", "left_ips", "right_ips"]:
+                if key in [
+                    "peak_heights",
+                    "prominences",
+                    "left_ips",
+                    "right_ips",
+                    "integral (fC)",
+                ]:
                     if key == "left_ips":
                         col_labels.append("left_index")
                     elif key == "right_ips":
@@ -390,6 +409,7 @@ class PeakAnalysisDialog(QDialog):
                             "prominences",
                             "left_ips",
                             "right_ips",
+                            "integral (fC)",
                         ]:
                             # Append the property value for this peak; rounding can be applied if needed
                             peaklist.append(properties[key][peak_index])
@@ -514,7 +534,14 @@ class PeakAnalysisDialog(QDialog):
         msg_box = QMessageBox()
         msg_box.setWindowTitle("Found existing peak_dataframe")
         # check that both dfs have peak_id, trace_id, left_index, right_index, peak_heights
-        columns = ["trace_id", "peak_id", "left_index", "right_index", "peak_heights"]
+        columns = [
+            "trace_id",
+            "peak_id",
+            "left_index",
+            "right_index",
+            "peak_heights",
+            "integral (fC)",
+        ]
         dfcols = new_df.columns.tolist()
         parentcols = self.parent.peak_df.columns.tolist()
         # check that all columns are in the new_df

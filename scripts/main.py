@@ -96,6 +96,14 @@ class App(QMainWindow):
         self.save_button.clicked.connect(lambda: self.save_hdf(saveas=True))
         button_layout.addWidget(self.save_button)
 
+        self.show_attributes_button = QPushButton("Show Metadata")
+        self.show_attributes_button.clicked.connect(self.show_attributes)
+        button_layout.addWidget(self.show_attributes_button)
+
+        self.reset_button = QPushButton("Reset Program")
+        self.reset_button.clicked.connect(self.reset_program)
+        button_layout.addWidget(self.reset_button)
+
         # self.flip_button = QPushButton("Flip Traces")
         # self.flip_button.clicked.connect(self.flip_traces)
         # button_layout.addWidget(self.flip_button)
@@ -496,7 +504,32 @@ class App(QMainWindow):
         except Exception as e:
             self.warning(f"Failed to load file:\n{e}")
         self.plot1.import_hdf_data()
+
         # show warning when people try to load in later tab
+
+    def show_attributes(self):
+        """Displays the attributes stored in the /program_attributes group of the HDF5 file."""
+        if not self.hdf_filepath or not os.path.exists(self.hdf_filepath):
+            self.warning("No HDF5 file loaded. Cannot display attributes.")
+            return
+
+        try:
+            with tb.open_file(self.hdf_filepath, mode="r") as f:
+                if not hasattr(f.root, "program_attributes"):
+                    self.warning("No /program_attributes group found in HDF5 file.")
+                    return
+
+                attrs = f.root.program_attributes._v_attrs
+                attr_text = f"Attributes from file:\n{self.hdf_filepath}\n\n"
+                for name in attrs._v_attrnamesuser:
+                    val = getattr(attrs, name)
+                    attr_text += f"{name}: {val}\n"
+
+            # Show in QMessageBox
+            QMessageBox.information(self, "Program Attributes", attr_text.strip())
+
+        except Exception as e:
+            self.warning(f"Error reading attributes: {e}")
 
     # -------------------------------
     # HDF5 Saving using PyTables
@@ -570,6 +603,18 @@ class App(QMainWindow):
 
         except Exception as e:
             self.warning(f"Error flipping traces:\n{e}")
+
+    def reset_program(self):
+        """Prompts to save, then resets the application if the user confirms."""
+        if not self.hdf_filepath:
+            self.warning("No HDF5 file loaded. Please load or create a file first.")
+            return
+        success = self.save_hdf()
+        if success:
+            QtCore.QProcess.startDetached(sys.executable, sys.argv)
+            self.close()
+        else:
+            self.warning("Save failed. Reset cancelled.")
 
     def closeEvent(self, event):
         """

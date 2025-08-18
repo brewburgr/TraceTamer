@@ -142,10 +142,10 @@ class LoadAndHist(FigureCanvas):
 
         # 8) Load timestamps since start of measurement
         ax_timestamps = self.fig.add_axes([0.80, 0.92, 0.1, 0.06])
-        self.btn_time = widgets.Button(
-            ax_timestamps, "Load timestamps \n in event statistics"
+        self.btn_time2 = widgets.Button(
+            ax_timestamps, "Load timestamps \n  event statistics (jamie)"
         )
-        self.btn_time.on_clicked(self.calculate_timestampsdirect)
+        self.btn_time2.on_clicked(self.calculate_timestampsdirect)
 
         self.draw()
 
@@ -449,7 +449,7 @@ class LoadAndHist(FigureCanvas):
         #    self.load_event_statistics(self.datapath + "/Event statistics.dat")
         #    eventstats = True
         # else:
-        eventlength = "convolution"
+        eventlength = "standard_250pt"
         self.metadata_df = pd.DataFrame(
             data=np.nan, index=range(self.numfiles), columns=columns
         )
@@ -459,6 +459,9 @@ class LoadAndHist(FigureCanvas):
                 copy_len = len(arr)
                 self.filtered_mem[i, :copy_len] = arr[:copy_len]
                 self.metadata_df.loc[i, "category"] = 0
+                if eventlength == "standard_250pt":
+                    firstpoint = 250
+                    lastpoint = copy_len - 250
                 if eventlength == "Event duration limit":
                     firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
                 elif eventlength == "convolution":
@@ -949,6 +952,9 @@ class LoadAndHist(FigureCanvas):
                             self.warning("HDF file not fully processed.")
                         else:
                             self.unlockflag = True
+                    if hasattr(pa, "file_location"):
+                        self.datapath = pa.file_location
+                        self.parent.datapath = pa.file_location
 
                 # -----------------------------
                 # 2) Read raw_traces

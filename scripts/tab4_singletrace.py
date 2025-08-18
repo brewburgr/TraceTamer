@@ -18,6 +18,8 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QLineEdit,
     QLabel,
+    QDialog,
+    QGroupBox,
 )
 from PyQt6.QtGui import QAction
 from PyQt6.QtCore import Qt
@@ -101,7 +103,6 @@ class SingleEventViewer(QWidget):
         self.plot_trace()
         self.peakaddeddeleted = False
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        # print("test")
 
     def init_combo(self, init_combo=None):
         # get active categories
@@ -209,6 +210,16 @@ class SingleEventViewer(QWidget):
         self.label = QLabel("R: move right event limit\nW: move left event limit")
         bottom_row.addWidget(self.label)
 
+        # recalculate start stop
+        self.btn_recalc = QPushButton("Recalculate \n start/stop (all)")
+        self.btn_recalc.clicked.connect(self.recalc)
+        bottom_row.addWidget(self.btn_recalc)
+
+        # Update all peak positions
+        self.btn_peak_positions = QPushButton("Update peak \n minima (all, argmin)")
+        self.btn_peak_positions.clicked.connect(self.update_all_peak_positions)
+        bottom_row.addWidget(self.btn_peak_positions)
+
         # Reset view button
         self.btn_reset_view = QPushButton("Reset view (V)")
         self.btn_reset_view.clicked.connect(self.do_autorange)
@@ -258,9 +269,29 @@ class SingleEventViewer(QWidget):
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         # Identify peak boundaries for the chosen trace (just an example)
-        self.offset = int(self.metadata_df.at[self.trace_idx, "cut_start"])
-        self.start = int(self.metadata_df.at[self.trace_idx, "start"])
-        self.event_end = int(self.metadata_df.at[self.trace_idx, "stop"])
+        offsetval = self.metadata_df.at[self.trace_idx, "cut_start"]
+        startval = self.metadata_df.at[self.trace_idx, "start"]
+        # check if offsetval is number
+        if isinstance(offsetval, (int, float)) and not np.isnan(offsetval):
+            self.offset = int(offsetval)
+        else:
+            if isinstance(startval, (str, float)) and not np.isnan(startval):
+                self.offset = int(self.startval)
+            else:
+                self.offset = 0
+            self.metadata_df.at[self.trace_idx, "cut_start"] = self.offset
+
+        if isinstance(startval, (int, float)) and not np.isnan(startval):
+            self.start = int(startval)
+        else:
+            self.start = 0
+            self.metadata_df.at[self.trace_idx, "start"] = self.start
+        stopval = self.metadata_df.at[self.trace_idx, "stop"]
+        if isinstance(stopval, (int, float)) and not np.isnan(stopval):
+            self.event_end = int(stopval)
+        else:
+            self.event_end = len(self.trace) - 1
+            self.metadata_df.at[self.trace_idx, "stop"] = self.event_end
         indices = [self.start, self.event_end]
         labels = ["start", "stop"]
         self.peak_indices = self.peak_df[
@@ -307,6 +338,7 @@ class SingleEventViewer(QWidget):
         if len(self.data_list) > 2:
             cut_list = self.data_list[2:]
             numpeaks = len(cut_list) // 2
+            """
             if not self.peakaddeddeleted:
                 for i in range(numpeaks):
                     peak_id = i
@@ -326,82 +358,87 @@ class SingleEventViewer(QWidget):
                     modified_ = left["data"]["modified"] or right["data"]["modified"]
                     if modified_:
                         self.peak_df.loc[id, "modified_tab4"] = "Shifted"
+            """
 
-            else:
-                mini_data = []
-                all_columns = self.peak_df.columns
-                peak_id = 0
-                peak_id_internal = 0
-                for i in range(numpeaks):
-                    left = cut_list[2 * i]
-                    right = cut_list[2 * i + 1]
-                    # Skip peaks marked as deleted (assuming pos[0] as NaN indicates deletion)
+            mini_data = []
+            all_columns = self.peak_df.columns
+            peak_id = 0
+            peak_id_internal = 0
+            for i in range(numpeaks):
+                left = cut_list[2 * i]
+                right = cut_list[2 * i + 1]
+                # Skip peaks marked as deleted (assuming pos[0] as NaN indicates deletion)
 
-                    left_pos = left["pos"][0]
-                    right_pos = right["pos"][0]
-                    if np.isnan(left_pos) or np.isnan(right_pos):
-                        peak_id_internal += 1
-                        continue
-                    # Extract peak_id if available; assign None if it's non-numeric
-                    if left["data"]["added"]:
-                        modlabel = "Added"
-                        base_dict = {col: np.nan for col in all_columns}
-                        update = True
-
-                    else:
-                        dfslice = self.peak_df.loc[
-                            (self.peak_df["trace_id"] == self.trace_idx)
-                            & (self.peak_df["peak_id"] == int(peak_id_internal))
-                        ]
-                        if len(dfslice) == 1:
-                            base_dict = dfslice.iloc[0].to_dict()
-                        else:
-                            self.warning(f"Peak {peak_id} not found in peak_df")
-                            continue
-                        if left["data"]["modified"] or right["data"]["modified"]:
-                            modlabel = "Shifted"
-                            update = True
-                        else:
-                            update = False
-                    # Create a base dictionary with default values for all columns.
-                    maxheight = -min(self.y[left_pos:right_pos])
-                    peak_pos = np.argmin(self.y[left_pos:right_pos])
-                    # Set the values we know
-                    if update:
-                        # get minimum value of trace in peak region
-                        base_dict.update(
-                            {
-                                "trace_id": self.trace_idx,
-                                "peak_id": peak_id,
-                                "peak_position": peak_pos - self.offset,
-                                "peak_heights": maxheight,
-                                "left_index": left_pos - self.offset,
-                                "right_index": right_pos - self.offset,
-                                "modified_tab4": modlabel,
-                            }
-                        )
-                    mini_data.append(base_dict)
-                    peak_id += 1
+                left_pos = left["pos"][0]
+                right_pos = right["pos"][0]
+                if np.isnan(left_pos) or np.isnan(right_pos):
                     peak_id_internal += 1
-                if len(mini_data) == 0:
-                    # remove all peaks for this trace
-                    self.peak_df = self.peak_df[
-                        self.peak_df["trace_id"] != self.trace_idx
-                    ].copy()
+                    continue
+                # Extract peak_id if available; assign None if it's non-numeric
+                if left["data"]["added"]:
+                    modlabel = "Added"
+                    base_dict = {col: np.nan for col in all_columns}
+                    update = True
+
                 else:
-                    # Create mini_df with the same columns as peak_df
-                    mini_df = pd.DataFrame(mini_data, columns=all_columns)
-                    mini_df.sort_values(["left_index"], inplace=True, ignore_index=True)
-                    # adapt peak_ids to index
-                    mini_df["peak_id"] = range(len(mini_df))
-                    # Remove existing peaks for the current trace from peak_df and merge
-                    peak_df2 = self.peak_df[
-                        self.peak_df["trace_id"] != self.trace_idx
-                    ].copy()
-                    self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
-                    self.peak_df.sort_values(
-                        ["trace_id", "peak_id"], inplace=True, ignore_index=True
+                    dfslice = self.peak_df.loc[
+                        (self.peak_df["trace_id"] == self.trace_idx)
+                        & (self.peak_df["peak_id"] == int(peak_id_internal))
+                    ]
+                    if len(dfslice) == 1:
+                        base_dict = dfslice.iloc[0].to_dict()
+                    else:
+                        self.warning(f"Peak {peak_id} not found in peak_df")
+                        continue
+                    if left["data"]["modified"] or right["data"]["modified"]:
+                        modlabel = "Shifted"
+                        update = True
+                    else:
+                        update = False
+                # Create a base dictionary with default values for all columns.
+                ycut = self.y[left_pos:right_pos]
+                maxheight = -min(ycut)
+                # print(left_pos, right_pos, maxheight)
+                peak_pos = np.argmin(ycut)
+                # print(peak_pos)
+                integral = misc.calc_integral(ycut)
+                # Set the values we know
+                if update:
+                    # get minimum value of trace in peak region
+                    base_dict.update(
+                        {
+                            "trace_id": self.trace_idx,
+                            "peak_id": peak_id,
+                            "peak_position": peak_pos + left_pos - self.offset,
+                            "peak_heights": maxheight,
+                            "left_index": left_pos - self.offset,
+                            "right_index": right_pos - self.offset,
+                            "modified_tab4": modlabel,
+                            "integral (fC)": integral,
+                        }
                     )
+                mini_data.append(base_dict)
+                peak_id += 1
+                peak_id_internal += 1
+            if len(mini_data) == 0:
+                # remove all peaks for this trace
+                self.peak_df = self.peak_df[
+                    self.peak_df["trace_id"] != self.trace_idx
+                ].copy()
+            else:
+                # Create mini_df with the same columns as peak_df
+                mini_df = pd.DataFrame(mini_data, columns=all_columns)
+                mini_df.sort_values(["left_index"], inplace=True, ignore_index=True)
+                # adapt peak_ids to index
+                mini_df["peak_id"] = range(len(mini_df))
+                # Remove existing peaks for the current trace from peak_df and merge
+                peak_df2 = self.peak_df[
+                    self.peak_df["trace_id"] != self.trace_idx
+                ].copy()
+                self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
+                self.peak_df.sort_values(
+                    ["trace_id", "peak_id"], inplace=True, ignore_index=True
+                )
 
     def plot_trace(self, autorange=True):
         #
@@ -654,13 +691,16 @@ class SingleEventViewer(QWidget):
                         if len(self.trace_indices) == 1:
                             self.parent.plot3.current_category = cat_code
                             self.init_combo(2)
+                            self.on_combo_change()
                         else:
                             pos = self.trace_indices.index(self.trace_idx)
                             if pos == len(self.trace_indices) - 1:
                                 self.trace_idx = self.trace_indices[0]
                             else:
                                 self.trace_idx = self.trace_indices[pos + 1]
-                            self.on_combo_change()
+                            self.trace_indices.pop(pos)
+                            self.re_init(self.trace_idx)
+                            #
 
         else:
             super().keyPressEvent(event)
@@ -765,20 +805,38 @@ class SingleEventViewer(QWidget):
             },
         }"""
 
-    def calc_peak_position(self, idx):
-        ##################
-        ### IN DEVELOPMENT
-        ##################
-        if not idx % 2 == 0:
-            self.warning("Left marker expected")
-            return
-        right = self.data_list[idx]
-        left = self.data_list[idx - 1]
-        leftx = left["pos"][0]
-        rightx = right["pos"][0]
-        if leftx > rightx:
-            pass
-        # get pos from markers
+    def update_all_peak_positions(self):
+        """Update the positions of all peak positions"""
+        for trace_id in list(range(len(self.parent.plot3.traces))):
+            self.trace = self.parent.plot3.traces[f"trace_{trace_id}"]
+            category = self.metadata_df.at[trace_id, "category"]
+            # check if trace_id is in metadata_df and not filtered out
+            if (
+                trace_id not in self.metadata_df.index
+                or category == 11
+                or category == 12
+            ):
+                # Trace not found in metadata, skip it
+                continue
+            offsetval = int(self.metadata_df.at[trace_id, "cut_start"])
+            # get start stop values of all peaks
+            for peak_id in self.peak_df[self.peak_df["trace_id"] == trace_id].index:
+                left_index = int(self.peak_df.at[peak_id, "left_index"])
+                right_index = int(self.peak_df.at[peak_id, "right_index"])
+                if isinstance(offsetval, (int, float)) and not np.isnan(offsetval):
+                    left_index += offsetval
+                    right_index += offsetval
+
+                # get maximum value
+                ycut = self.trace[left_index:right_index]
+                maxheight = -min(ycut)
+                peak_pos = np.argmin(ycut)
+                integral = misc.calc_integral(ycut)  #
+                self.peak_df.at[peak_id, "peak_heights"] = np.abs(maxheight)
+                self.peak_df.at[peak_id, "peak_position"] = np.abs(
+                    peak_pos + left_index - offsetval
+                )
+                self.peak_df.at[peak_id, "integral (fC)"] = np.abs(integral)
 
     def on_mouse_moved(self, pos):
         """
@@ -799,7 +857,7 @@ class SingleEventViewer(QWidget):
             if self.drag_line is not None:
                 self.drag_line.setPos(new_x)
 
-    def on_combo_change(self):
+    def on_combo_change(self, skipchange=True):
         """
         Called when the user changes the combo_select dropdown.
         You may want to update the trace_idx based on the new choice.
@@ -1008,6 +1066,156 @@ class SingleEventViewer(QWidget):
         self.peakaddeddeleted = True
         # self.stop_dragging()
         self.plot_trace(autorange=False)
+
+    def recalc(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Recalculate Start/Stop")
+
+        layout = QVBoxLayout(dialog)
+
+        # Explanation button
+        btn_explain = QPushButton("Explanation")
+        btn_explain.clicked.connect(
+            lambda: QMessageBox.information(
+                dialog,
+                "Explanation",
+                "Start: From index X walk backward until value > Y.\n"
+                "Optional: Enforce a minimum index (Xmin).\n"
+                "Stop: From -X (from end) walk forward until value < Y.",
+            )
+        )
+        layout.addWidget(btn_explain)
+
+        # Current category only checkbox
+        chk_current_only = QCheckBox("Apply to current category only")
+        chk_current_only.setChecked(True)
+        layout.addWidget(chk_current_only)
+
+        # --- Start groupbox ---
+        group_start = QGroupBox("Start recalculation")
+        layout_start = QVBoxLayout()
+        self.start_x = QLineEdit("275")
+        self.start_y = QLineEdit("-0.005")
+        self.start_xmin = QLineEdit("None")
+        layout_start.addWidget(QLabel("Start from index X:"))
+        layout_start.addWidget(self.start_x)
+        layout_start.addWidget(QLabel("Stop if value > Y:"))
+        layout_start.addWidget(self.start_y)
+        layout_start.addWidget(QLabel("Minimum X override (optional):"))
+        layout_start.addWidget(self.start_xmin)
+        group_start.setLayout(layout_start)
+        layout.addWidget(group_start)
+
+        # --- Stop groupbox ---
+        group_stop = QGroupBox("Stop recalculation")
+        layout_stop = QVBoxLayout()
+        self.stop_x = QLineEdit("0")
+        self.stop_y = QLineEdit("-0.12")
+        layout_stop.addWidget(QLabel("Start from index -X:"))
+        layout_stop.addWidget(self.stop_x)
+        layout_stop.addWidget(QLabel("Stop if value < Y:"))
+        layout_stop.addWidget(self.stop_y)
+        group_stop.setLayout(layout_stop)
+        layout.addWidget(group_stop)
+
+        # Trial button
+        btn_trial = QPushButton("Trial on current trace")
+        btn_trial.clicked.connect(
+            lambda: self._apply_recalc(
+                trial_only=True, current_only=False, dialog=None  # no close
+            )
+        )
+        layout.addWidget(btn_trial)
+
+        # Final apply and close button
+        btn_apply = QPushButton("Apply and close")
+        btn_apply.clicked.connect(
+            lambda: self._apply_recalc(
+                trial_only=False,
+                current_only=chk_current_only.isChecked(),
+                dialog=dialog,
+            )
+        )
+        layout.addWidget(btn_apply)
+
+        dialog.exec()
+
+    def _apply_recalc(self, trial_only=False, current_only=False, dialog=None):
+        try:
+            x_start = int(self.start_x.text())
+            y_thresh_start = float(self.start_y.text())
+            x_min = (
+                None
+                if self.start_xmin.text() == "None"
+                else int(self.start_xmin.text())
+            )
+            x_stop = int(self.stop_x.text())
+            y_thresh_stop = float(self.stop_y.text())
+        except ValueError:
+            self.warning("Invalid numeric input.")
+            return
+
+        if trial_only:
+            trace_ids = [self.trace_idx]
+        else:
+            trace_ids = (
+                self.trace_indices
+                if current_only
+                else range(len(self.parent.plot3.traces))
+            )
+
+        for tid in trace_ids:
+            y = self.parent.plot3.traces[f"trace_{tid}"]
+
+            # START: walk backward from x_start to 0
+            i = x_start
+            while i >= 0 and i < len(y):
+                if y[i] > y_thresh_start:
+                    if x_min is not None and i < x_min:
+                        i = x_min
+                    break
+                i -= 1
+            new_start = max(i, 0)
+
+            # STOP: walk backward from len - x_stop - 1
+            i = len(y) - x_stop - 1
+            while i >= 0:
+                if y[i] < y_thresh_stop:
+                    break
+                i -= 1
+            new_stop = max(i, new_start + 1)
+            if trial_only:
+                self.data_list[0]["pos"] = (new_start, self.y[new_start])
+                self.data_list[1]["pos"] = (new_stop, self.y[new_stop])
+                self.update_marker_positions(0, new_x=new_start)
+                self.update_marker_positions(1, new_x=new_stop)
+                if hasattr(self, "trial_lines"):
+                    for line in self.trial_lines:
+                        self.plot_item.removeItem(line)
+                self.trial_lines = []
+                # Draw new trial lines for start_Y and stop_Y
+                length = len(y)
+                start_line = pg.PlotDataItem(
+                    x=[0, length / 2],
+                    y=[y_thresh_stop, y_thresh_stop],
+                    pen=pg.mkPen("g", width=2),
+                )
+                stop_line = pg.PlotDataItem(
+                    x=[length / 2, length],
+                    y=[self.y[new_stop], y_thresh_stop],
+                    pen=pg.mkPen("r", width=2),
+                )
+                self.plot_item.addItem(start_line)
+                self.plot_item.addItem(stop_line)
+                self.trial_lines = [start_line, stop_line]
+
+            else:
+                self.metadata_df.at[tid, "start"] = new_start
+                self.metadata_df.at[tid, "stop"] = new_stop
+                self.metadata_df.at[tid, "Event duration (us)"] = new_stop - new_start
+
+        if dialog:
+            dialog.accept()
 
     def on_exit(self):
         # ask prompt if changes should be saved to datafile
