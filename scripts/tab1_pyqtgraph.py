@@ -64,6 +64,9 @@ class PreprocessingDialog(QDialog):
         self.threshold_stop_x = 0
         self.threshold_stop_y = -0.12
 
+        # Track which method was used last
+        self.last_method_used = None  # Will be "length" or "threshold"
+
         self.setWindowTitle("Preprocessing Configuration")
         self.setMinimumSize(800, 700)
 
@@ -175,6 +178,8 @@ class PreprocessingDialog(QDialog):
 
         self.apply_btn = QPushButton("Apply start/stop to all traces and pre-process")
         self.apply_btn.clicked.connect(self.apply_and_preprocess)
+        self.apply_btn.setEnabled(False)  # Initially greyed out
+        self.apply_btn.setStyleSheet("color: grey;")
         nav_layout.addWidget(self.apply_btn)
 
         main_layout.addLayout(nav_layout)
@@ -396,6 +401,11 @@ class PreprocessingDialog(QDialog):
 
             self.add_start_stop_visualization(start_idx, stop_idx, "Length")
 
+            # Track that length-based method was used last and enable apply button
+            self.last_method_used = "length"
+            self.apply_btn.setEnabled(True)
+            self.apply_btn.setStyleSheet("")  # Remove grey styling
+
         except ValueError:
             self.parent.warning("Invalid number of points.")
 
@@ -429,6 +439,11 @@ class PreprocessingDialog(QDialog):
             self.add_threshold_visualization(
                 current_trace, start_idx, stop_idx, walking_start, walking_stop
             )
+
+            # Track that threshold-based method was used last and enable apply button
+            self.last_method_used = "threshold"
+            self.apply_btn.setEnabled(True)
+            self.apply_btn.setStyleSheet("")  # Remove grey styling
 
         except ValueError:
             self.parent.warning("Invalid numeric input.")
@@ -482,8 +497,13 @@ class PreprocessingDialog(QDialog):
 
     def apply_and_preprocess(self):
         """Apply start/stop calculation to all traces and run preprocessing."""
+        # Check which method was used last
+        if self.last_method_used is None:
+            self.parent.warning("Please trial a method first before applying.")
+            return
+
         # Store current parameters in parent for use during processing
-        if self.method_combo.currentText() == "Length-based":
+        if self.last_method_used == "length":
             # Update parent's numpoints_start_end
             try:
                 self.parent.numpoints_start_end = int(self.length_points_input.text())
@@ -492,11 +512,12 @@ class PreprocessingDialog(QDialog):
                 self.parent.warning("Invalid number of points.")
                 return
 
-            # Update parent's button text
-            self.parent.btn_num_points.setText(
-                f"Number of Points (start/end): {self.parent.numpoints_start_end}\n (click to change)"
-            )
-        else:  # Threshold-based
+            # Update parent's button text if it exists
+            if hasattr(self.parent, "btn_num_points"):
+                self.parent.btn_num_points.setText(
+                    f"Number of Points (start/end): {self.parent.numpoints_start_end}\n (click to change)"
+                )
+        else:  # threshold-based
             # Store threshold parameters in parent
             try:
                 self.parent.threshold_start_x = int(self.threshold_start_x_input.text())

@@ -2,14 +2,32 @@ import numpy as np
 import pickle
 import tables as tb
 import pandas as pd
-from PyQt6.QtWidgets import QWidget, QFileDialog, QComboBox, QVBoxLayout, QInputDialog
-from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (
+    QWidget,
+    QFileDialog,
+    QComboBox,
+    QVBoxLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QPushButton,
+    QCheckBox,
+    QLineEdit,
+    QLabel,
+    QGridLayout,
+    QFrame,
+    QApplication,
+    QSizePolicy,
+)
+from PyQt6.QtCore import Qt, QEvent
+from PyQt6.QtGui import QPalette, QColor
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
 import matplotlib.widgets as widgets
 import matplotlib.text as mtext
+import matplotlib.cm as cm
 import sys
 from math import ceil
+import string
 
 
 sys.path.append("../")
@@ -18,8 +36,13 @@ import misc  # Assuming this is the custom module you mentioned
 import time
 
 
-class ClassVisualizer(FigureCanvas):
+class ClassVisualizer(QWidget):
     def __init__(self, parent=None):
+        super().__init__(parent)
+
+        # Set global black font style for all PyQt widgets
+        self.setup_black_font_style()
+
         # We'll do minimal setup, then call initial_init() if data is processed
         self.parent = parent
         self.ctrl_is_pressed = False
@@ -31,12 +54,14 @@ class ClassVisualizer(FigureCanvas):
         self.fig, self.ax0 = plt.subplots(1, 1)
         self.axcontainer = [[]]
         self.fig.canvas.mpl_disconnect(self.fig.canvas.manager.key_press_handler_id)
-        super().__init__(self.fig)
 
-        # Layout / figure settings
-        self.ax0.set_position([0.1, 0.1, 0.8, 0.8])
+        # Create matplotlib canvas
+        self.canvas = FigureCanvas(self.fig)
+
+        # Layout / figure settings - remove left margin since buttons are now in PyQt
+        self.ax0.set_position([0.03, 0.03, 0.93, 0.93])  # Use almost full canvas area
         self.ax0.set_axis_off()
-        self.fig.set_dpi(30)
+        self.fig.set_dpi(50)
 
         # For selected events, category logic, etc.
         self.sqrtnum_traces_to_show = 4
@@ -48,8 +73,9 @@ class ClassVisualizer(FigureCanvas):
         self.current_category = 0
         self.clickaxindex = 0
 
-        self.checkboxes = []  # For "same scale x", "same scale y", etc.
-        self.buttons = []  # For page flipping or other UI
+        # PyQt widgets instead of matplotlib widgets
+        self.qt_checkboxes = []  # For PyQt checkboxes
+        self.qt_buttons = []  # For PyQt buttons
         self.catbuttons = []  # For category-specific buttons
         self.texts = []
         self.scalebartexts = []
@@ -76,14 +102,153 @@ class ClassVisualizer(FigureCanvas):
         self.symbols = ["o", "^", "s", "o", "v", "D", "*", "^", "p", "o", "h", "o"]
         self.nonremovable_categories = []
 
-        # Initialize
+        # Setup the layout with PyQt widgets
+        self.setup_layout()
         self.setup_interactive_controls()
         self.current_category = 0
         self.re_init()
         parent.tab3active = True
-        # Ensure keyboard focus
+
+        # Enhanced focus management for keyboard events (called after canvas setup)
+        self.setup_focus_management()
+
+        # Ensure keyboard focus on the canvas
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.canvas.setFocus()
+
+    def setup_black_font_style(self):
+        """No longer needed - removed black font styling."""
+        pass
+
+    def setup_focus_management(self):
+        """Set up comprehensive focus management to ensure canvas always receives keyboard events."""
+        # Set the main widget to accept focus and capture all keyboard events
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFocus()
+
+        # Install event filter on all widgets to redirect focus back to canvas
+        self.installEventFilter(self)
+
+        # Set up all buttons to return focus to canvas after clicking
+        for button in self.qt_buttons:
+            button.clicked.connect(self.return_focus_to_canvas)
+
+        for checkbox in self.qt_checkboxes:
+            checkbox.stateChanged.connect(self.return_focus_to_canvas)
+
+        # Special handling for text input - return focus after editing
+        if hasattr(self, "padding_textbox"):
+            self.padding_textbox.editingFinished.connect(self.return_focus_to_canvas)
+
+    def return_focus_to_canvas(self):
+        """Force focus back to the canvas for keyboard event capture."""
+        self.canvas.setFocus()
+
+    def eventFilter(self, obj, event):
+        """Event filter to capture focus changes and redirect keyboard events."""
+        # If any widget gets focus, redirect it back to canvas (except text editing)
+        if event.type() == QEvent.Type.FocusIn:
+            # Allow text editing in padding textbox
+            if obj != self.padding_textbox:
+                self.canvas.setFocus()
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        """Override to ensure all keyboard events are forwarded to matplotlib canvas."""
+        # Convert PyQt key event to matplotlib-compatible event and forward it
+        # This ensures keyboard shortcuts work even when focus is lost
+        if hasattr(self, "canvas") and self.canvas:
+            # Create a mock matplotlib event for the canvas
+            matplotlib_event = type(
+                "MockEvent",
+                (),
+                {
+                    "key": self.qt_key_to_matplotlib_key(event.key()),
+                    "inaxes": None,
+                    "canvas": self.canvas,
+                },
+            )()
+
+            # Forward to our matplotlib key handler
+            self.on_key_press(matplotlib_event)
+
+        # Always accept the event to prevent it from propagating
+        event.accept()
+
+    def qt_key_to_matplotlib_key(self, qt_key):
+        """Convert PyQt key codes to matplotlib key strings."""
+        key_mapping = {
+            Qt.Key.Key_Control: "control",
+            Qt.Key.Key_Shift: "shift",
+            Qt.Key.Key_Delete: "delete",
+            Qt.Key.Key_Left: "left",
+            Qt.Key.Key_Right: "right",
+            Qt.Key.Key_A: "a",
+            Qt.Key.Key_E: "e",
+            Qt.Key.Key_I: "i",
+            Qt.Key.Key_L: "l",
+            Qt.Key.Key_N: "n",
+            Qt.Key.Key_P: "p",
+            Qt.Key.Key_Q: "q",
+            Qt.Key.Key_R: "r",
+            Qt.Key.Key_0: "0",
+            Qt.Key.Key_1: "1",
+            Qt.Key.Key_2: "2",
+            Qt.Key.Key_3: "3",
+            Qt.Key.Key_4: "4",
+            Qt.Key.Key_5: "5",
+            Qt.Key.Key_6: "6",
+            Qt.Key.Key_7: "7",
+            Qt.Key.Key_8: "8",
+            Qt.Key.Key_9: "9",
+        }
+        return key_mapping.get(qt_key, str(qt_key))
+
+    def setup_layout(self):
+        """Setup the main layout with PyQt widgets around the matplotlib canvas."""
+        main_layout = QVBoxLayout(self)
+        main_layout.setSpacing(0)  # Minimize spacing
+        main_layout.setContentsMargins(5, 5, 5, 5)  # Small margins
+
+        # Top controls row - use minimum size needed
+        self.top_controls_widget = QWidget()
+        self.top_controls_layout = QHBoxLayout(self.top_controls_widget)
+        self.top_controls_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Minimum,
+        )
+        main_layout.addWidget(self.top_controls_widget)
+
+        # Middle section with category buttons (left) and matplotlib canvas (center) - maximize this
+        middle_layout = QHBoxLayout()
+
+        # Left panel for category buttons - align to top
+        self.category_widget = QWidget()
+        self.category_widget.setMaximumWidth(200)
+        self.category_widget.setMinimumWidth(200)
+        self.category_layout = QVBoxLayout(self.category_widget)
+        self.category_layout.setAlignment(
+            Qt.AlignmentFlag.AlignTop
+        )  # Align buttons to top
+        self.category_layout.setSpacing(2)  # Small spacing between category buttons
+        middle_layout.addWidget(self.category_widget)
+
+        # Matplotlib canvas in the center
+        middle_layout.addWidget(self.canvas, stretch=1)
+
+        # Add middle layout with maximum stretch
+        main_layout.addLayout(
+            middle_layout, stretch=1
+        )  # This takes maximum available space
+
+        # Bottom controls row - use minimum size needed
+        self.bottom_controls_widget = QWidget()
+        self.bottom_controls_layout = QHBoxLayout(self.bottom_controls_widget)
+        self.bottom_controls_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Minimum,
+        )
+        main_layout.addWidget(self.bottom_controls_widget)
 
     ##############################
     # Initialization and setup
@@ -133,17 +298,18 @@ class ClassVisualizer(FigureCanvas):
             return
 
         # Re-setup categories
-        # Possibly remove old catbuttons first
-        for b in self.catbuttons:
-            b.disconnect_events()
-            b.ax.remove()
+        # Clear existing category buttons (PyQt buttons)
+        for i in reversed(range(self.category_layout.count())):
+            widget = self.category_layout.itemAt(i).widget()
+            if widget:
+                widget.deleteLater()
         self.catbuttons = []
         self.setup_category_buttons()
         # Re-display
         self.display_traces()
-        # Ensure keyboard focus
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFocus()
+        # Ensure keyboard focus on the canvas
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.canvas.setFocus()
 
     def is_data_denoised(self):
         """
@@ -172,147 +338,156 @@ class ClassVisualizer(FigureCanvas):
 
     def setup_interactive_controls(self):
         """
-        Creates checkboxes for 'Same Scale x'/'Same Scale y', a padding text box,
-        page flipping buttons, etc.
-        (like the old approach, but no references to shared_dict).
+        Creates PyQt checkboxes, buttons, and text inputs instead of matplotlib widgets.
         """
-        # Example:
-        self.ax_same_scale_x = self.fig.add_axes([0.33, 0.955, 0.11, 0.04])
-        self.same_scale_x_checkbox = widgets.CheckButtons(
-            self.ax_same_scale_x, ["Same Scale x"], [True]
+        # Clear existing controls
+        for i in reversed(range(self.top_controls_layout.count())):
+            self.top_controls_layout.itemAt(i).widget().deleteLater()
+        for i in reversed(range(self.bottom_controls_layout.count())):
+            self.bottom_controls_layout.itemAt(i).widget().deleteLater()
+
+        # Top row controls
+        # Same Scale X checkbox
+        self.same_scale_x_checkbox = QCheckBox("Same Scale x")
+        self.same_scale_x_checkbox.setChecked(True)
+        self.same_scale_x_checkbox.stateChanged.connect(self.display_traces)
+        self.qt_checkboxes.append(self.same_scale_x_checkbox)
+        self.top_controls_layout.addWidget(self.same_scale_x_checkbox)
+
+        # Same Scale Y checkbox
+        self.same_scale_checkbox = QCheckBox("Same Scale y")
+        self.same_scale_checkbox.setChecked(True)
+        self.same_scale_checkbox.stateChanged.connect(self.display_traces)
+        self.qt_checkboxes.append(self.same_scale_checkbox)
+        self.top_controls_layout.addWidget(self.same_scale_checkbox)
+
+        # Padding text box
+        padding_label = QLabel("Padding (#points):")
+        self.padding_textbox = QLineEdit("50")
+        self.padding_textbox.returnPressed.connect(self.display_traces)
+        self.top_controls_layout.addWidget(padding_label)
+        self.top_controls_layout.addWidget(self.padding_textbox)
+
+        # Save figure button
+        self.save_fig_button = QPushButton("Save Fig")
+        self.save_fig_button.clicked.connect(self.save_fig)
+        self.qt_buttons.append(self.save_fig_button)
+        self.top_controls_layout.addWidget(self.save_fig_button)
+
+        # Add stretch to distribute controls horizontally
+        self.top_controls_layout.addStretch()
+
+        # Bottom row controls
+        # Peak detection button
+        self.peak_button = QPushButton("Peak detection (P)")
+        self.peak_button.clicked.connect(self.run_peak_detection)
+        self.qt_buttons.append(self.peak_button)
+        self.bottom_controls_layout.addWidget(self.peak_button)
+
+        # Load peaks button
+        self.load_peaks_button = QPushButton("Load Peaks (L)")
+        self.load_peaks_button.clicked.connect(self.load_peaks)
+        self.qt_buttons.append(self.load_peaks_button)
+        self.bottom_controls_layout.addWidget(self.load_peaks_button)
+
+        # Color peaks checkbox
+        self.color_peaks_checkbox = QCheckBox("Color Peaks")
+        self.color_peaks_checkbox.setChecked(True)
+        self.color_peaks_checkbox.stateChanged.connect(self.display_traces)
+        self.qt_checkboxes.append(self.color_peaks_checkbox)
+        self.bottom_controls_layout.addWidget(self.color_peaks_checkbox)
+
+        # Shade duration checkbox
+        self.shade_duration_checkbox = QCheckBox("shade duration")
+        self.shade_duration_checkbox.setChecked(True)
+        self.shade_duration_checkbox.stateChanged.connect(self.display_traces)
+        self.qt_checkboxes.append(self.shade_duration_checkbox)
+        self.bottom_controls_layout.addWidget(self.shade_duration_checkbox)
+
+        # Recalculate metadata button
+        self.recalc_button = QPushButton("Recalculate\nmetadata")
+        self.recalc_button.clicked.connect(self.recalculate_metadata)
+        self.qt_buttons.append(self.recalc_button)
+        self.bottom_controls_layout.addWidget(self.recalc_button)
+
+        # Increase traces button
+        self.increase_button = QPushButton(
+            f"show {(self.sqrtnum_traces_to_show+1)**2}\ntraces"
         )
-        self.same_scale_x_checkbox.on_clicked(self.display_traces)
-        self.checkboxes.append(self.same_scale_x_checkbox)
+        self.increase_button.clicked.connect(self.increase_traces)
+        self.qt_buttons.append(self.increase_button)
+        self.bottom_controls_layout.addWidget(self.increase_button)
 
-        self.ax_same_scale = self.fig.add_axes([0.48, 0.955, 0.11, 0.04])
-        self.same_scale_checkbox = widgets.CheckButtons(
-            self.ax_same_scale, ["Same Scale y"], [True]
+        # Decrease traces button
+        self.decrease_button = QPushButton(
+            f"show {(self.sqrtnum_traces_to_show-1)**2}\ntraces"
         )
-        self.same_scale_checkbox.on_clicked(self.display_traces)
-        self.checkboxes.append(self.same_scale_checkbox)
+        self.decrease_button.clicked.connect(self.decrease_traces)
+        self.qt_buttons.append(self.decrease_button)
+        self.bottom_controls_layout.addWidget(self.decrease_button)
 
-        # padding
-        self.ax_padding = self.fig.add_axes([0.7, 0.955, 0.15, 0.04])
-        self.padding_textbox = widgets.TextBox(
-            self.ax_padding, r"Padding (#points):", initial="50"
-        )
-        self.padding_textbox.on_submit(self.display_traces)
-        self.buttons.append(self.padding_textbox)
+        # Previous page button
+        self.prev_button = QPushButton("Prev Page\n(Q/<-)")
+        self.prev_button.clicked.connect(self.prev_page)
+        self.qt_buttons.append(self.prev_button)
+        self.bottom_controls_layout.addWidget(self.prev_button)
 
-        self.ax_recalc = self.fig.add_axes([0.53, 0.05, 0.07, 0.04])
-        self.recalc_button = widgets.Button(self.ax_recalc, "Recalculate\nmetadata")
-        self.recalc_button.on_clicked(self.recalculate_metadata)
-        self.buttons.append(self.recalc_button)
+        # Next page button
+        self.next_button = QPushButton("Next Page\n(E/->)")
+        self.next_button.clicked.connect(self.next_page)
+        self.qt_buttons.append(self.next_button)
+        self.bottom_controls_layout.addWidget(self.next_button)
 
-        # Increase/Decrease
-        self.ax_increase = self.fig.add_axes([0.62, 0.05, 0.05, 0.04])
-        self.increase_button = widgets.Button(
-            self.ax_increase, f"show {(self.sqrtnum_traces_to_show+1)**2}\ntraces"
-        )
-        self.increase_button.on_clicked(self.increase_traces)
-        self.buttons.append(self.increase_button)
+        # Change to denoised button
+        self.denoisechoose_btn = QPushButton("Change to\ndenoised")
+        self.denoisechoose_btn.clicked.connect(self.on_denoisechoose_click)
+        self.qt_buttons.append(self.denoisechoose_btn)
+        self.bottom_controls_layout.addWidget(self.denoisechoose_btn)
 
-        self.ax_decrease = self.fig.add_axes([0.69, 0.05, 0.05, 0.04])
-        self.decrease_button = widgets.Button(
-            self.ax_decrease, f"show {(self.sqrtnum_traces_to_show-1)**2} \ntraces"
-        )
-        self.decrease_button.on_clicked(self.decrease_traces)
-        self.buttons.append(self.decrease_button)
+        # Add stretch to distribute controls horizontally
+        self.bottom_controls_layout.addStretch()
 
-        # Page flipping
-        self.ax_prev = self.fig.add_axes([0.75, 0.05, 0.05, 0.04])
-        self.prev_button = widgets.Button(self.ax_prev, "Prev Page \n (Q/<-)")
-        self.prev_button.on_clicked(self.prev_page)
-        self.buttons.append(self.prev_button)
-
-        self.ax_next = self.fig.add_axes([0.82, 0.05, 0.05, 0.04])
-        self.next_button = widgets.Button(self.ax_next, "Next Page \n (E/->)")
-        self.next_button.on_clicked(self.next_page)
-        self.buttons.append(self.next_button)
-
-        # Save figure if needed
-        self.ax_save_fig = self.fig.add_axes([0.9, 0.955, 0.08, 0.04])
-        self.save_fig_button = widgets.Button(self.ax_save_fig, "Save Fig")
-        self.save_fig_button.on_clicked(self.save_fig)
-        self.buttons.append(self.save_fig_button)
-
-        self.ax_peak = self.fig.add_axes([0.03, 0.05, 0.1, 0.04])
-        self.peak_button = widgets.Button(self.ax_peak, "Peak detection (P)")
-        self.peak_button.on_clicked(self.run_peak_detection)
-        self.buttons.append(self.peak_button)
-
-        self.ax_denoise = self.fig.add_axes([0.9, 0.05, 0.07, 0.04])
-        self.denoisechoose_btn = widgets.Button(self.ax_denoise, "Change to\ndenoised")
-        self.denoisechoose_btn.on_clicked(self.on_denoisechoose_click)
-        self.buttons.append(self.denoisechoose_btn)
-
-        # add button for loading peaks
-        self.ax_load_peaks = self.fig.add_axes([0.2, 0.05, 0.08, 0.04])
-        self.load_peaks_button = widgets.Button(self.ax_load_peaks, "Load Peaks (L)")
-        self.load_peaks_button.on_clicked(self.load_peaks)
-        self.buttons.append(self.load_peaks_button)
-
-        # add checkbox for color peaks
-        self.ax_color_peaks = self.fig.add_axes([0.3, 0.05, 0.1, 0.04])
-        self.color_peaks_checkbox = widgets.CheckButtons(
-            self.ax_color_peaks, ["Color Peaks"], [True]
-        )
-        self.color_peaks_checkbox.on_clicked(self.display_traces)
-        self.checkboxes.append(self.color_peaks_checkbox)
-
-        self.ax_eventduration = self.fig.add_axes([0.41, 0.05, 0.1, 0.04])
-        self.shade_duration_checkbox = widgets.CheckButtons(
-            self.ax_eventduration, ["shade duration"], [True]
-        )
-        self.shade_duration_checkbox.on_clicked(self.display_traces)
-        self.checkboxes.append(self.shade_duration_checkbox)
-
-        # scale up the checkboxes, etc.
-        for box in self.checkboxes:
-            misc.increase_checkboxsize(box)
+        # Set up focus management after all widgets are created
+        if hasattr(self, "canvas"):  # Only if canvas exists
+            self.setup_focus_management()
 
     def setup_category_buttons(self):
         """
-        Builds a row (or column) of buttons, one for each category in HDF.
-        We'll read them from self.parent.get_categories().
-        Then we label the first one as the default and call self.display_traces().
+        Builds PyQt buttons for each category in HDF, placed in the left panel.
         """
         cat_list = self.parent.get_categories()
         if not cat_list:
             self.warning("No categories found. Check your HDF file.")
             return
 
-        # remove old catbuttons if any
-        for b in self.catbuttons:
-            b.disconnect_events()
-            b.ax.remove()
+        # Clear existing category buttons
+        for i in reversed(range(self.category_layout.count())):
+            widget = self.category_layout.itemAt(i).widget()
+            if widget:
+                widget.deleteLater()
         self.catbuttons = []
 
-        # We'll place them vertically
+        # Create PyQt buttons for each category
         cat_index = 0
         for i, (cat_id, disp_name, is_active) in enumerate(cat_list):
             cat_count = (self.metadata_df["category"] == cat_id).sum()
-            catbuttonax = self.fig.add_axes([0.005, 0.9 - 0.05 * i, 0.16, 0.04])
-            button = widgets.Button(
-                catbuttonax,
-                disp_name + f"(n={cat_count})",
-                color="white",
-                hovercolor="lightgrey",
-            )
-            # event => we set self.current_category = cat_id, re-draw
-            button.on_clicked(lambda evt, c=cat_id: self.on_change_category(c))
+            button = QPushButton(f"{disp_name} (n={cat_count})")
+            button.clicked.connect(lambda checked, c=cat_id: self.on_change_category(c))
+            # Ensure focus returns to canvas after clicking category buttons
+            button.clicked.connect(self.return_focus_to_canvas)
             self.catbuttons.append(button)
-            self.fig.canvas.draw()
+            self.category_layout.addWidget(button)
+
             if cat_id == self.current_category:
                 cat_index = i
 
-        # highlight the current category's button if you want
+        # Highlight the current category's button
         if len(self.catbuttons) > 0:
-            self.catbuttons[cat_index].color = "lightgrey"
+            self.catbuttons[cat_index].setStyleSheet("background-color: lightgrey;")
 
     def empty_category(self):
         self.clear_axes()
-        self.fig.canvas.draw()
+        self.canvas.draw()
 
     ##############################
     # UI Interaction
@@ -320,12 +495,12 @@ class ClassVisualizer(FigureCanvas):
 
     def connect_events(self):
         """
-        Connect mouse, keyboard, resize, and trace-click events.
+        Connect mouse, keyboard, resize, and trace-click events to the matplotlib canvas.
         """
-        self.fig.canvas.mpl_connect("key_press_event", self.on_key_press)
-        self.fig.canvas.mpl_connect("key_release_event", self.on_key_release)
-        self.fig.canvas.mpl_connect("resize_event", self.resize_font)
-        self.fig.canvas.mpl_connect("button_press_event", self.on_trace_click)
+        self.canvas.mpl_connect("key_press_event", self.on_key_press)
+        self.canvas.mpl_connect("key_release_event", self.on_key_release)
+        self.canvas.mpl_connect("resize_event", self.resize_font)
+        self.canvas.mpl_connect("button_press_event", self.on_trace_click)
 
     def on_key_press(self, event):
         """
@@ -346,10 +521,9 @@ class ClassVisualizer(FigureCanvas):
             self.warning("Data not loaded. Please load data first.")
             return
 
-        import string
-
-        if isinstance(event.inaxes, widgets.TextBox):
-            return  # skip if user is typing in a text box
+        # Skip if user is typing in the padding text box
+        if self.padding_textbox.hasFocus():
+            return
 
         key = event.key
         assign = False
@@ -415,11 +589,11 @@ class ClassVisualizer(FigureCanvas):
                 # If you want to update label logic, do so here
                 for i, (cat_id, disp_name, is_active) in enumerate(cat_list):
                     cat_count = (self.metadata_df["category"] == cat_id).sum()
-                    self.catbuttons[i].label.set_text(disp_name + f"(n={cat_count})")
+                    self.catbuttons[i].setText(f"{disp_name} (n={cat_count})")
 
         if plot:
             self.display_traces()
-            self.fig.canvas.draw_idle()
+            self.canvas.draw_idle()
 
     def open_category_dialog_tab3(self, cat_code=None):
         """
@@ -472,6 +646,9 @@ class ClassVisualizer(FigureCanvas):
         If user clicks on a subplot's Axes, toggle that trace's selection.
         If ctrl isn't pressed, we clear selection first.
         """
+        # Ensure canvas has focus for keyboard events
+        self.canvas.setFocus()
+
         if event.inaxes is None or len(self.axcontainer) == 0:
             return
         if not self.ctrl_is_pressed:
@@ -505,7 +682,7 @@ class ClassVisualizer(FigureCanvas):
                         )
                         self.update_spine_color(nx, ny, color)
         self.last_click_time = click_time
-        self.fig.canvas.draw_idle()
+        self.canvas.draw_idle()
 
     def on_change_category(self, cat_id):
         """
@@ -521,10 +698,12 @@ class ClassVisualizer(FigureCanvas):
         cat_ids = [c[0] for c in cat_list]
         if oldcat in cat_ids:
             old_i = cat_ids.index(oldcat)
-            self.catbuttons[old_i].color = "white"
+            self.catbuttons[old_i].setStyleSheet(
+                ""
+            )  # Clear the style to return to default
         if cat_id in cat_ids:
             new_i = cat_ids.index(cat_id)
-            self.catbuttons[new_i].color = "lightgrey"
+            self.catbuttons[new_i].setStyleSheet("background-color: lightgrey;")
 
         self.current_page = 0
         if self.current_category == 11 or self.current_category == 12:
@@ -532,7 +711,10 @@ class ClassVisualizer(FigureCanvas):
         else:
             scalebar = True
         self.display_traces(scalebar=scalebar)
-        self.fig.canvas.draw_idle()
+        self.canvas.draw_idle()
+
+        # Ensure canvas gets focus after category change
+        self.canvas.setFocus()
 
     def on_denoisechoose_click(self, event):
         """
@@ -590,10 +772,10 @@ class ClassVisualizer(FigureCanvas):
         self.current_page = minindex // total_squares
 
         # Update button labels
-        self.increase_button.label.set_text(
+        self.increase_button.setText(
             f"show {(self.sqrtnum_traces_to_show+1)**2}\ntraces"
         )
-        self.decrease_button.label.set_text(
+        self.decrease_button.setText(
             f"show {(self.sqrtnum_traces_to_show-1)**2}\ntraces"
         )
 
@@ -612,6 +794,8 @@ class ClassVisualizer(FigureCanvas):
         ) + self.traceoffset < self.total_traces:
             self.current_page += 1
             self.display_traces()
+        # Ensure canvas keeps focus
+        self.canvas.setFocus()
 
     def prev_page(self, event):
         if self.current_page > 0:
@@ -620,6 +804,8 @@ class ClassVisualizer(FigureCanvas):
         elif self.current_page == 0 and self.traceoffset > 0:
             self.traceoffset = 0
             self.display_traces()
+        # Ensure canvas keeps focus
+        self.canvas.setFocus()
 
     def shown_numbers(self):
         """
@@ -677,11 +863,11 @@ class ClassVisualizer(FigureCanvas):
             self.clear_axes()
 
         # 5) Same-scale logic for Y
-        if self.same_scale_checkbox.get_status()[0]:
+        if self.same_scale_checkbox.isChecked():
             self.set_same_scale_y()  # sets self.miny, self.maxy across all displayed traces
 
         # 6) Same-scale logic for X
-        if self.same_scale_x_checkbox.get_status()[0]:
+        if self.same_scale_x_checkbox.isChecked():
             self.minx = 0
             lengths_to_display = [len(trace) for trace in self.traces_to_display]
             self.maxx = np.max(lengths_to_display)
@@ -701,7 +887,7 @@ class ClassVisualizer(FigureCanvas):
         self.resize_font(None)
 
         # 10) Force a re-draw
-        self.fig.canvas.draw()
+        self.canvas.draw()
 
     def prepare_traces_to_display(self):
         """
@@ -813,8 +999,8 @@ class ClassVisualizer(FigureCanvas):
                         rawtrace,
                         start=start_idx,
                         stop=stop_idx,
-                        same_scale_x=self.same_scale_x_checkbox.get_status()[0],
-                        same_scale_y=self.same_scale_checkbox.get_status()[0],
+                        same_scale_x=self.same_scale_x_checkbox.isChecked(),
+                        same_scale_y=self.same_scale_checkbox.isChecked(),
                         index=True,
                         indexnumber=trace_idx,
                         spinecolor=spinecolor,
@@ -823,11 +1009,11 @@ class ClassVisualizer(FigureCanvas):
                     # check if the color peaks checkbox is active
                     cat = self.current_category
                     if cat != 11 and cat != 12:
-                        if self.color_peaks_checkbox.get_status()[0] and hasattr(
+                        if self.color_peaks_checkbox.isChecked() and hasattr(
                             self, "peak_df"
                         ):
                             self.color_peaks(rawtrace, trace_idx, ax)
-                        if self.shade_duration_checkbox.get_status()[0]:
+                        if self.shade_duration_checkbox.isChecked():
                             self.shade_duration(rawtrace, trace_idx, ax)
                     counter += 1
 
@@ -902,7 +1088,7 @@ class ClassVisualizer(FigureCanvas):
         """
         from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
-        xoffset = 0.1
+        xoffset = 0
         width_height = "100%"
         ax = inset_axes(
             self.ax0,
@@ -955,7 +1141,7 @@ class ClassVisualizer(FigureCanvas):
             self.miny = np.min(rawtrace)
             self.maxy = np.max(rawtrace)
 
-        padding = int(self.padding_textbox.text)
+        padding = int(self.padding_textbox.text())
         if (start - stop + 2 * padding) > len(rawtrace):
             self.warning("Padding too large for trace. Please reduce padding.")
 
@@ -1014,7 +1200,7 @@ class ClassVisualizer(FigureCanvas):
             # get current normal text size
             t = ax.text(
                 0.5,
-                0.95,
+                0.92,
                 str(indexnumber),
                 horizontalalignment="center",
                 verticalalignment="center",
@@ -1042,7 +1228,7 @@ class ClassVisualizer(FigureCanvas):
         for spine in ax.spines.values():
             spine.set_edgecolor(color)
             spine.set_linewidth(2 if color == "red" else 1)
-        self.fig.canvas.draw_idle()
+        self.canvas.draw_idle()
 
     def save_fig(self, event):
         dialog = misc.SaveFigureDialog(
@@ -1055,8 +1241,9 @@ class ClassVisualizer(FigureCanvas):
         dialog = peaks.PeakAnalysisDialog(self)
         if dialog.exec():
             print("Peak detection done.")
-            # toggle the peak checkbox
-            self.color_peaks_checkbox.set_active(0)
+            # Enable the peak checkbox and retrigger display
+            self.color_peaks_checkbox.setChecked(True)
+            self.display_traces()
 
     def load_peaks(self, event=None):
         # open dialog which has a button for every dataframe that exists in
@@ -1064,7 +1251,9 @@ class ClassVisualizer(FigureCanvas):
         dialog = peaks.LoadPeaksDialog(self)
         x = dialog.run(peakbutton=True)
         if x == "Load2" or x == "Load1":
-            self.color_peaks_checkbox.set_active(0)
+            # Enable the peak checkbox and retrigger display
+            self.color_peaks_checkbox.setChecked(True)
+            self.display_traces()
             if x == "Load2":
                 dialog.exec()
 
@@ -1113,8 +1302,6 @@ class ClassVisualizer(FigureCanvas):
         - self.metadata_df['start_idx'][trace_index], self.metadata_df['stop_idx'][trace_index] if needed
         - self.plot_trace(...) to do the actual plotting logic
         """
-        import matplotlib.pyplot as plt
-        from math import ceil
 
         num_plots = len(indices)
         grid_size = ceil(num_plots**0.5)

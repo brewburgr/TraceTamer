@@ -45,6 +45,7 @@ class App(QMainWindow):
 
         # Keep track of which tabs are active
         self._active_tab = 0
+        self.tab1active = True  # Tab 1 is always active
         self.tab2active = False
         self.tab3active = False
         self.tab4active = False
@@ -132,6 +133,12 @@ class App(QMainWindow):
             self.plot3.on_exit()
         if self.current_tab == 3:
             self.plot4.on_exit()
+
+        if tabindex == 0:
+            if self.tab1active:
+                self.plot1.import_hdf_data()
+            # load the HDF file new
+
         if tabindex == 1:
             if not self.tab2active:
                 self.init_tab2()

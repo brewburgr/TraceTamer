@@ -237,7 +237,7 @@ class PeakAnalysisDialog(QDialog):
             if self.algorithm == find_peaks:
                 if n == 0:
                     data, labels = self.run_findpeaks(
-                        trace, args, i, dataset, return_labels=True, printpeaks=True
+                        trace, args, i, dataset, return_labels=True
                     )
                 else:
                     data = self.run_findpeaks(trace, args, i, dataset)
