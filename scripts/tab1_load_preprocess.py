@@ -530,7 +530,7 @@ class LoadAndHist(FigureCanvas):
         """
         self.build_event_statistics()
 
-    def calculate_timestamps(self, event, directread=False):
+    def calculate_timestamps(self, event):
         if hasattr(self, "datapath"):
             filepath = self.datapath + "/Event statistics.dat"
         else:
@@ -559,7 +559,9 @@ class LoadAndHist(FigureCanvas):
                 )
                 return
             timestamps = np.zeros(self.numfiles)
+            # standard length of full trace in seconds, usually 3
             standardlength = 3
+            # calculate full trace length in seconds based on sample rate
             self.fulltracelength = standardlength * self.sample_rate_khz / 1000
             for n in range(l):
                 timestamps[n] = data[key_t][n] + self.fulltracelength * (

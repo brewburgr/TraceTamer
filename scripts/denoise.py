@@ -297,7 +297,7 @@ class DenoisingDialog(QDialog):
         if self.trace_denoised == False:
             return
         if self.is_processed == True:
-            hdf_path = self.parent.hf_path
+            hdf_path = self.parent.hdf_filepath
             with tb.open_file(hdf_path, mode="r") as f:
                 if hasattr(f.root.trace_data, "denoised_traces"):
                     denoised_supergrp = f.root.trace_data.denoised_traces
@@ -356,13 +356,30 @@ class DenoisingDialog(QDialog):
         #
         # 2) Write traces to HDF5 file
         #
-        folder = self.parent.datapath
-        if self.is_processed == False:
-            self.create_hdf(folder)
-            hdf_path = self.hf_path
-
+        if hasattr(self.parent, "datapath"):
+            folder = self.parent.datapath
         else:
-            hdf_path = self.parent.hf_path
+            self.warning(
+                "No folder selected - please select a folder - Data not preprocessed "
+            )
+            # close dialog
+            self.close()
+        if self.is_processed == False:
+            self.warning(
+                "Data not preprocessed - please process first to create hdf file"
+            )
+            self.close()
+            return
+        else:
+            if hasattr(self.parent, "hf_path"):
+                hdf_path = self.parent.hf_path
+            else:
+                try:
+                    hdf_path = self.parent.parent.hdf_filepath
+                except:
+                    self.warning("No HDF5 filepath found.")
+                    self.close()
+                    return
 
         # Step 1: denoised traces
         with tb.open_file(hdf_path, mode="a") as f:
@@ -418,33 +435,6 @@ class DenoisingDialog(QDialog):
                 )
                 denoiseatt_subgrp._v_attrs.filterorder = self.order_slider.value()
                 denoiseatt_subgrp._v_attrs.filtercutoffkhz = self.freq_slider.value()
-
-    def create_hdf(self, folder=None, custom_path=None):
-        """Creates a new HDF5 file with PyTables."""
-        if custom_path:
-            final_name = custom_path
-            folder = os.path.dirname(custom_path)
-        else:
-            date_str = datetime.now().strftime("%d%b%y")
-            base_name = f"Analysis_{date_str}"
-            final_name = base_name + ".h5"
-
-            suffix = 0
-            while os.path.exists(final_name):
-                suffix += 1
-                final_name = f"{base_name}_{suffix}.h5"
-            if folder:
-                final_name = os.path.join(folder, final_name)
-        with tb.open_file(final_name, mode="w") as f:
-            f.create_group("/", "trace_data", "Trace Data")
-            f.create_group("/", "trace_metadata", "Trace Metadata")
-            f.create_group("/", "peak_data", "Peak Data")
-            grp4 = f.create_group("/", "program_attributes", "Program Metadata")
-            grp4._v_attrs.savepath = folder
-            grp4._v_attrs.CreationDate = datetime.now().isoformat()
-            grp4._v_attrs.processed = False
-
-        self.hf_path = final_name
 
     def warning(self, msg):
         print("Warning:", msg)

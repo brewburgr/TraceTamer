@@ -23,10 +23,12 @@ import shutil
 
 # Import tab implementations:
 import tab1_load_preprocess
+import tab1_pyqtgraph
 
 # Import both visualization options (matplotlib and pyqtgraph)
 import tab2_2Dvisualization
 import tab2_pyqtgraph
+import tab3_pyqtgraph
 import tab3_classvisualizer
 import tab4_singletrace
 
@@ -49,7 +51,7 @@ class App(QMainWindow):
         self.current_tab = 0
         self.selected = []
 
-        # Use PyQtGraph for Tab 2 by default
+        # Use PyQtGraph for Tab 2&1 by default
         self.use_pyqtgraph = True
 
         # Initialize the GUI
@@ -76,7 +78,10 @@ class App(QMainWindow):
 
         # Add tab1 content
         self.tab1_layout = QVBoxLayout(self.tab1)
-        self.plot1 = tab1_load_preprocess.LoadAndHist(parent=self)
+        if self.use_pyqtgraph:
+            self.plot1 = tab1_pyqtgraph.LoadAndHistPyQtGraph(parent=self)
+        else:
+            self.plot1 = tab1_load_preprocess.LoadAndHist(parent=self)
         self.tab1_layout.addWidget(self.plot1)
 
         # We'll init tab2 and tab3 on demand
@@ -153,7 +158,9 @@ class App(QMainWindow):
             else:
                 if len(self.selected) == 1:
                     self.plot4.re_init(
-                        init_combo=comboindex, trace_idx=self.selected[0]
+                        initial_init=True,
+                        init_combo=comboindex,
+                        trace_idx=self.selected[0],
                     )
                 else:
                     self.plot4.re_init(init_combo=comboindex, initial_init=True)
@@ -212,7 +219,7 @@ class App(QMainWindow):
     def init_tab3(self):
         """Initializes the third tab."""
         self.tab3_layout = QVBoxLayout(self.tab3)
-        self.plot3 = tab3_classvisualizer.ClassVisualizer(parent=self)
+        self.plot3 = tab3_pyqtgraph.ClassVisualizer(parent=self)
         self.tab3_layout.addWidget(self.plot3)
         self.tab3active = True
         self.tab_widget.setTabEnabled(3, True)
@@ -562,8 +569,10 @@ class App(QMainWindow):
                 print("Saving metadata from tab2")
             elif self.current_tab == 2:
                 df = self.plot3.metadata_df
+                print("Saving metadata from tab3")
             elif self.current_tab == 3:
                 df = self.plot4.metadata_df
+                print("Saving metadata from tab4")
             else:
                 df = None
             if df is not None:
