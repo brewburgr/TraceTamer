@@ -297,7 +297,7 @@ class DenoisingDialog(QDialog):
         if self.trace_denoised == False:
             return
         if self.is_processed == True:
-            hdf_path = self.parent.hdf_filepath
+            hdf_path = self.parent.parent.hdf_filepath
             with tb.open_file(hdf_path, mode="r") as f:
                 if hasattr(f.root.trace_data, "denoised_traces"):
                     denoised_supergrp = f.root.trace_data.denoised_traces

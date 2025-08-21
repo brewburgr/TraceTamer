@@ -10,6 +10,7 @@ from nptdms import TdmsFile
 from collections import deque
 
 import tables as tb
+import matplotlib.pyplot as plt
 from PyQt6.QtWidgets import (
     QFileDialog,
     QMessageBox,
@@ -25,6 +26,8 @@ from PyQt6.QtWidgets import (
     QDialog,
     QCheckBox,
     QLineEdit,
+    QProgressDialog,
+    QApplication,
 )
 from PyQt6.QtCore import Qt
 import pyqtgraph as pg
@@ -62,7 +65,11 @@ class PreprocessingDialog(QDialog):
         self.threshold_start_y = -0.005
         self.threshold_start_xmin = None
         self.threshold_stop_x = 0
-        self.threshold_stop_y = -0.12
+        # if available use DNA level treshold
+        if self.parent.xpeak_DNA is not None:
+            self.threshold_stop_y = self.parent.xpeak_DNA
+        else:
+            self.threshold_stop_y = -0.12
 
         # Track which method was used last
         self.last_method_used = None  # Will be "length" or "threshold"
@@ -77,21 +84,26 @@ class PreprocessingDialog(QDialog):
         """Set up the user interface."""
         main_layout = QVBoxLayout(self)
 
-        # First row - Length-based groupbox
-        self.length_group = QGroupBox("Length-based start/stop")
-        length_layout = QHBoxLayout(self.length_group)
+        # Create horizontal layout for the two main options to appear side by side
+        options_layout = QHBoxLayout()
 
-        length_layout.addWidget(QLabel("Number of points (start/end):"))
+        # First column - Length-based groupbox
+        self.length_group = QGroupBox("Length-based start/stop")
+        length_layout = QVBoxLayout(self.length_group)
+
+        length_row = QHBoxLayout()
+        length_row.addWidget(QLabel("Number of points (start/end):"))
         self.length_points_input = QLineEdit(str(self.length_based_points))
-        length_layout.addWidget(self.length_points_input)
+        length_row.addWidget(self.length_points_input)
+        length_layout.addLayout(length_row)
 
         self.length_trial_btn = QPushButton("Trial on current trace")
         self.length_trial_btn.clicked.connect(self.trial_length_based)
         length_layout.addWidget(self.length_trial_btn)
 
-        main_layout.addWidget(self.length_group)
+        options_layout.addWidget(self.length_group)
 
-        # Second row - Threshold-based groupbox (two rows inside)
+        # Second column - Threshold-based groupbox
         self.threshold_group = QGroupBox("Threshold-based start/stop")
         threshold_main_layout = QVBoxLayout(self.threshold_group)
 
@@ -118,7 +130,7 @@ class PreprocessingDialog(QDialog):
         self.threshold_start_y_input = QLineEdit(str(self.threshold_start_y))
         start_layout.addWidget(self.threshold_start_y_input)
 
-        start_layout.addWidget(QLabel("Minimum start (override):"))
+        start_layout.addWidget(QLabel("Minimum start value Xmin (override):"))
         self.threshold_start_xmin_input = QLineEdit("None")
         start_layout.addWidget(self.threshold_start_xmin_input)
 
@@ -143,12 +155,15 @@ class PreprocessingDialog(QDialog):
 
         threshold_main_layout.addLayout(threshold_row1_layout)
 
-        # Second row inside threshold group - trial button
+        # Trial button for threshold method
         self.threshold_trial_btn = QPushButton("Trial on current trace")
         self.threshold_trial_btn.clicked.connect(self.trial_threshold_based)
         threshold_main_layout.addWidget(self.threshold_trial_btn)
 
-        main_layout.addWidget(self.threshold_group)
+        options_layout.addWidget(self.threshold_group)
+
+        # Add the side-by-side options layout to main layout
+        main_layout.addLayout(options_layout)
 
         # Trace visualization
         self.trace_plot = pg.PlotWidget(title="Trace Preview")
@@ -697,7 +712,7 @@ class LoadAndHistPyQtGraph(QWidget):
 
         # Add default labels with black text
         self.duration_plot.getPlotItem().setTitle(
-            "Event duration Histogram (including padding)", color="k"
+            "Event duration (including padding) Histogram ", color="k"
         )
         self.allpoints_plot.getPlotItem().setTitle("All Points Histogram", color="k")
 
@@ -736,6 +751,14 @@ class LoadAndHistPyQtGraph(QWidget):
         # Progress tracking
         print(f"Loading {self.numfiles} files...")
 
+        # Create PyQt progress dialog
+        progress_dialog = QProgressDialog(
+            "Loading TDMS files...", "Cancel", 0, self.numfiles, self
+        )
+        progress_dialog.setWindowTitle("Loading Progress")
+        progress_dialog.setModal(True)
+        progress_dialog.show()
+
         # Load TDMS files
         for nf, fp in enumerate(filtered_files):
             try:
@@ -753,8 +776,23 @@ class LoadAndHistPyQtGraph(QWidget):
                 print(f"Error loading {fp}: {e}")
                 continue
 
+            # Update progress dialog
+            progress_dialog.setValue(nf + 1)
+            progress_dialog.setLabelText(
+                f"Loading file {nf + 1}/{self.numfiles}: {os.path.basename(fp)}"
+            )
+            QApplication.processEvents()  # Keep UI responsive
+
+            # Check if user cancelled
+            if progress_dialog.wasCanceled():
+                print("Loading cancelled by user")
+                break
+
             if (nf + 1) % 100 == 0 or (nf + 1) == self.numfiles:
                 print(f"Loaded {nf + 1}/{self.numfiles} files")
+
+        # Close progress dialog
+        progress_dialog.close()
 
         self.data_loaded = True
         print(f"Successfully loaded {len(self.raw_traces_mem)} traces.")
@@ -857,7 +895,7 @@ class LoadAndHistPyQtGraph(QWidget):
             hist_filtered[hist == 0] = min_nonzero / 100  # Much smaller than minimum
         else:
             hist_filtered[hist == 0] = 0.1
-        print(hist_filtered)
+        # print(hist_filtered)
         # Create bar plot with proper width
         bg = pg.BarGraphItem(
             x=x_centers,
@@ -957,7 +995,12 @@ class LoadAndHistPyQtGraph(QWidget):
             angle=90,
             pen=pg.mkPen("g", width=2, style=Qt.PenStyle.DashLine),
             label="baseline \n current",
-            labelOpts={"position": 0.85, "color": "k", "fill": (255, 255, 255, 150)},
+            labelOpts={
+                "position": 0.9,
+                "anchor": (0, 0.5),
+                "color": "k",
+                "fill": (255, 255, 255, 150),
+            },
         )
         self.allpoints_plot.addItem(self.i0_line)
 
@@ -1079,6 +1122,16 @@ class LoadAndHistPyQtGraph(QWidget):
             self, "processing_method", "Duration length"
         )  # Default event length type
 
+        print(f"Processing {self.numfiles} traces...")
+
+        # Create PyQt progress dialog for preprocessing
+        progress_dialog = QProgressDialog(
+            "Pre-processing traces...", "Cancel", 0, self.numfiles, self
+        )
+        progress_dialog.setWindowTitle("Pre-processing Progress")
+        progress_dialog.setModal(True)
+        progress_dialog.show()
+
         # Process each trace
         for i, arr in enumerate(self.raw_traces_mem):
             if len(arr) < th:
@@ -1150,6 +1203,23 @@ class LoadAndHistPyQtGraph(QWidget):
                 self.norm_mem[i] = np.NaN
                 self.stretch_mem[i] = np.NaN
                 self.metadata_df.loc[i, "category"] = 11
+
+            # Update progress dialog
+            progress_dialog.setValue(i + 1)
+            progress_dialog.setLabelText(f"Processing trace {i + 1}/{self.numfiles}")
+            QApplication.processEvents()  # Keep UI responsive
+
+            # Check if user cancelled
+            if progress_dialog.wasCanceled():
+                print("Pre-processing cancelled by user")
+                break
+
+            if (i + 1) % 100 == 0 or (i + 1) == self.numfiles:
+                print(f"Processed {i + 1}/{self.numfiles} traces")
+
+        # Close progress dialog
+        progress_dialog.close()
+        print("Pre-processing completed!")
 
     def find_cutoff_pos(self, trace, cutoff_perc=0.75):
         """Find cutoff positions in the trace."""
@@ -1375,6 +1445,7 @@ class LoadAndHistPyQtGraph(QWidget):
                         arr = node[:]
                         self.raw_traces_mem.append(arr)
                         self.rawfilelengths.append(len(arr))
+                    self.filtered_mem = np.zeros(1)
 
             # Read metadata
             store = pd.HDFStore(hf_path, mode="r")

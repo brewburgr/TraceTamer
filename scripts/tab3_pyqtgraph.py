@@ -298,12 +298,18 @@ class ClassVisualizer(QWidget):
             return
 
         # Re-setup categories
-        # Clear existing category buttons (PyQt buttons)
-        for i in reversed(range(self.category_layout.count())):
-            widget = self.category_layout.itemAt(i).widget()
-            if widget:
-                widget.deleteLater()
+        # Clear existing category buttons (PyQt buttons) and layout items
+        while self.category_layout.count():
+            child = self.category_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
         self.catbuttons = []
+
+        # Remove any previous rename button from qt_buttons list
+        if hasattr(self, "rename_button"):
+            if self.rename_button in self.qt_buttons:
+                self.qt_buttons.remove(self.rename_button)
+
         self.setup_category_buttons()
         # Re-display
         self.display_traces()
@@ -460,11 +466,12 @@ class ClassVisualizer(QWidget):
             self.warning("No categories found. Check your HDF file.")
             return
 
-        # Clear existing category buttons
-        for i in reversed(range(self.category_layout.count())):
-            widget = self.category_layout.itemAt(i).widget()
-            if widget:
-                widget.deleteLater()
+        # Clear existing category buttons and layout items (already done in re_init)
+        # But do it here too for safety in case this method is called independently
+        while self.category_layout.count():
+            child = self.category_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
         self.catbuttons = []
 
         # Create PyQt buttons for each category
@@ -484,6 +491,16 @@ class ClassVisualizer(QWidget):
         # Highlight the current category's button
         if len(self.catbuttons) > 0:
             self.catbuttons[cat_index].setStyleSheet("background-color: lightgrey;")
+
+        # Add stretch to push rename button to bottom
+        self.category_layout.addStretch()
+
+        # Add rename button at the bottom of the category panel
+        self.rename_button = QPushButton("Rename Current\nCategory")
+        self.rename_button.clicked.connect(self.rename_current_category)
+        self.rename_button.clicked.connect(self.return_focus_to_canvas)
+        self.qt_buttons.append(self.rename_button)
+        self.category_layout.addWidget(self.rename_button)
 
     def empty_category(self):
         self.clear_axes()
@@ -715,6 +732,72 @@ class ClassVisualizer(QWidget):
 
         # Ensure canvas gets focus after category change
         self.canvas.setFocus()
+
+    def rename_current_category(self):
+        """
+        Opens a dialog to rename the currently selected category.
+        Updates both the display and the HDF file.
+        """
+        if self.current_category is None:
+            self.warning("No category selected to rename.")
+            return
+
+        # Get current category info
+        cat_list = self.parent.get_categories()
+        current_cat_info = None
+        for cat_id, disp_name, is_active in cat_list:
+            if cat_id == self.current_category:
+                current_cat_info = (cat_id, disp_name, is_active)
+                break
+
+        if current_cat_info is None:
+            self.warning(f"Category {self.current_category} not found.")
+            return
+
+        cat_id, current_name, is_active = current_cat_info
+
+        # Extract just the label part (remove "id: " prefix if present)
+        if ": " in current_name:
+            current_label = current_name.split(": ", 1)[1]
+        else:
+            current_label = current_name
+
+        # Open input dialog
+        new_label, ok = QInputDialog.getText(
+            self,
+            "Rename Category",
+            f"Enter new name for category {cat_id}:",
+            text=current_label,
+        )
+
+        if not ok or not new_label.strip():
+            return
+
+        new_label = new_label.strip()
+
+        # Check if label already has the proper format "n: ..."
+        expected_prefix = f"{cat_id}: "
+        full_label = (
+            f"{cat_id}: {new_label}"
+            if not new_label.startswith(expected_prefix)
+            else new_label
+        )
+
+        # Update the HDF file
+        hf_path = self.parent.hdf_filepath
+        try:
+            with tb.open_file(hf_path, mode="r+") as f:
+                catgrp = f.root.program_attributes.active_categories
+                cat_subgroup = catgrp._f_get_child(f"cat_{cat_id}")
+                cat_subgroup._v_attrs.display_name = full_label
+
+            # Refresh the category buttons to show the new name
+            self.setup_category_buttons()
+
+            print(f"Category {cat_id} renamed to: {full_label}")
+
+        except Exception as e:
+            self.warning(f"Error renaming category: {e}")
 
     def on_denoisechoose_click(self, event):
         """
@@ -1060,6 +1143,9 @@ class ClassVisualizer(QWidget):
             leftindex = int(self.peak_df.at[p, "left_index"] + offset)
             rightindex = int(self.peak_df.at[p, "right_index"] + offset)
             # Get the values at the left and right indices
+            # check that values are within bounds
+            if leftindex < 0 or rightindex >= len(rawtrace):
+                continue
             y_left = rawtrace[leftindex]
             y_right = rawtrace[rightindex]
 

@@ -305,6 +305,9 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.markersize = 5
         self.scatterplots = []
 
+        # Mouse interaction modes: 0=Normal, 1=Lasso, 2=Click single points
+        self.interaction_mode = 0
+
         # Create the main layout
         self.main_layout = QVBoxLayout(self)
         self.setup_ui()
@@ -361,7 +364,7 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         # Create a splitter for left (scatter plot) and right (controls + trace)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setStretchFactor(0, 10)  # left side
+        self.splitter.setStretchFactor(0, 15)  # left side - make wider
         self.splitter.setStretchFactor(1, 0)  # right side
         self.main_layout.addWidget(self.splitter)
 
@@ -396,6 +399,13 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.scatter_plot_widget = pg.PlotWidget()
         self.scatter_plot_widget.setBackground("w")
         self.scatter_plot_item = self.scatter_plot_widget.getPlotItem()
+
+        # Configure axes for black text and inside ticks
+        self.scatter_plot_item.getAxis("left").setPen("k")
+        self.scatter_plot_item.getAxis("bottom").setPen("k")
+        self.scatter_plot_item.getAxis("left").setTextPen("k")
+        self.scatter_plot_item.getAxis("bottom").setTextPen("k")
+
         self.left_layout.addWidget(self.scatter_plot_widget)
 
         # Put the left widget in the splitter
@@ -432,35 +442,24 @@ class TraceVisualizerPyQtGraph(QWidget):
         controls_layout = QVBoxLayout(self.controls_group)
 
         # Selection mode label
-        self.lasso_mode_label = QLabel("Toggle Lasso/Click\n(press L):")
+        self.lasso_mode_label = QLabel(
+            "Cycle between Normal/\nLasso-multi-select/\nClick-single-select\n(press F):"
+        )
         self.lasso_mode_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         controls_layout.addWidget(self.lasso_mode_label)
 
-        # Lasso selection button
-        self.btn_lasso = QPushButton("Lasso")
-        self.btn_lasso.setCheckable(True)
-        self.btn_lasso.setChecked(True)  # Active by default
-        self.btn_lasso.setStyleSheet("background-color: lightgreen")
+        # Mode selection button (cycles through Normal/Lasso/Click)
+        self.btn_lasso = QPushButton("Normal")
+        self.btn_lasso.setCheckable(False)  # Not checkable anymore
+        self.btn_lasso.setStyleSheet(
+            "background-color: lightblue; color: black;"
+        )  # Different color for normal mode with black text
 
         # self.btn_lasso.setToolTip(
-        #    "Toggle between Lasso selection and Pan + Point selection modes"
+        #    "Toggle between Normal navigation, Lasso selection and Point selection modes"
         # )
-        self.btn_lasso.clicked.connect(self.toggle_lasso)
+        self.btn_lasso.clicked.connect(self.toggle_interaction_mode)
         controls_layout.addWidget(self.btn_lasso)
-
-        # Marker size controls
-        marker_size_layout = QHBoxLayout()
-        self.btn_marker_decrease = QPushButton("-")
-        self.btn_marker_decrease.clicked.connect(self.decrease_marker_size)
-        marker_size_layout.addWidget(self.btn_marker_decrease)
-
-        self.marker_size_label = QLabel(f"Marker\nSize")
-        marker_size_layout.addWidget(self.marker_size_label)
-
-        self.btn_marker_increase = QPushButton("+")
-        self.btn_marker_increase.clicked.connect(self.increase_marker_size)
-        marker_size_layout.addWidget(self.btn_marker_increase)
-        controls_layout.addLayout(marker_size_layout)
 
         # Zoom/Pan sub-group
         self.zoom_group = QGroupBox("Zoom/Pan")
@@ -506,6 +505,9 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.top_right_layout.addWidget(self.controls_group)
 
         # ~~~~~~ t-SNE Group ~~~~~~
+        # Create a box where both t-SNE and marker box can be added
+        self.col_3_layout = QVBoxLayout()
+
         self.tsne_group = QGroupBox("t-SNE")
         self.tsne_group.setMaximumWidth(160)
         tsne_layout = QVBoxLayout(self.tsne_group)
@@ -539,8 +541,21 @@ class TraceVisualizerPyQtGraph(QWidget):
         tsne_layout.addWidget(self.btn_run_tsne)
 
         self.tsne_group.setLayout(tsne_layout)
-        self.top_right_layout.addWidget(self.tsne_group)
+        self.col_3_layout.addWidget(self.tsne_group)
 
+        # Marker size controls
+        marker_size_box = QGroupBox("Marker Size")
+        marker_size_layout = QHBoxLayout(marker_size_box)
+        self.btn_marker_decrease = QPushButton("-")
+        self.btn_marker_decrease.clicked.connect(self.decrease_marker_size)
+        marker_size_layout.addWidget(self.btn_marker_decrease)
+
+        self.btn_marker_increase = QPushButton("+")
+        self.btn_marker_increase.clicked.connect(self.increase_marker_size)
+        marker_size_layout.addWidget(self.btn_marker_increase)
+        self.col_3_layout.addWidget(marker_size_box)
+
+        self.top_right_layout.addLayout(self.col_3_layout)
         # Add the top layout (Categories + Controls + t-SNE) to the right panel
         self.right_layout.addLayout(self.top_right_layout)
 
@@ -555,7 +570,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             "Number of maximum plotted traces\n(increasing slows selection):"
         )
         max_traces_layout.addWidget(self.max_traces_label)
-        self.max_traces_box = QLineEdit("50")
+        self.max_traces_box = QLineEdit("100")
         max_traces_layout.addWidget(self.max_traces_box)
         # Trace-speedup controls
         plot_speedup_layout = QHBoxLayout()
@@ -563,6 +578,25 @@ class TraceVisualizerPyQtGraph(QWidget):
         max_traces_layout.addWidget(self.plotspeeduptext_label)
         self.plotspeedupbox = QLineEdit("10")
         max_traces_layout.addWidget(self.plotspeedupbox)
+
+        # Trace type dropdown
+        self.trace_type_label = QLabel("Trace type:")
+        max_traces_layout.addWidget(self.trace_type_label)
+        self.trace_type_combo = QComboBox()
+        self.trace_type_combo.addItems(["length-filtered", "cut", "cut_stretched"])
+        self.trace_type_combo.setCurrentText("length-filtered")  # Default selection
+        self.trace_type_combo.currentTextChanged.connect(self.on_trace_type_changed)
+        max_traces_layout.addWidget(self.trace_type_combo)
+
+        # Length cutoff for trace plot
+        self.length_cutoff_label = QLabel("Length cutoff plot:")
+        max_traces_layout.addWidget(self.length_cutoff_label)
+        # Default to 0.5 * threshold (assume threshold around 1000, so default 500)
+        default_cutoff = int(getattr(self.parent.plot1, "threshold", 1500) * 0.6)
+        self.length_cutoff_box = QLineEdit(str(default_cutoff))
+        self.length_cutoff_box.textChanged.connect(self.on_length_cutoff_changed)
+        max_traces_layout.addWidget(self.length_cutoff_box)
+
         controls_layout.addLayout(plot_speedup_layout)
 
         bottom_layout.addLayout(max_traces_layout)
@@ -574,9 +608,17 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.trace_view_item = self.trace_view_widget.getPlotItem()
         self.trace_view_item.setTitle("Selected Traces")
 
-        self.trace_view_item.hideAxis("bottom")
-        self.trace_view_item.getAxis("right").setStyle(showValues=True)
-        self.trace_view_item.getAxis("left").setStyle(showValues=False)
+        # Configure trace plot axes for black text and inside ticks
+        self.trace_view_item.getAxis("left").setPen("k")
+        self.trace_view_item.getAxis("right").setPen("k")
+        self.trace_view_item.getAxis("bottom").setPen("k")
+        self.trace_view_item.getAxis("left").setTextPen("k")
+        self.trace_view_item.getAxis("right").setTextPen("k")
+        self.trace_view_item.getAxis("bottom").setTextPen("k")
+
+        # show tick labels inside the plot area instead of outside
+        self.trace_view_item.getAxis("left").setStyle(showValues=True)
+        self.trace_view_item.getAxis("bottom").setStyle(showValues=True)
 
         bottom_layout.addWidget(self.trace_view_widget, 1)
 
@@ -604,9 +646,12 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.scatter_plot_widget.mousePressEvent = self.on_press
         self.scatter_plot_widget.mouseReleaseEvent = self.on_release
 
-        # In lasso mode initially, disable panning to avoid conflicts
+        # Start in normal mode (not lasso mode), enable standard panning/zooming
         self.scatter_plot_item.getViewBox().setMouseMode(pg.ViewBox.PanMode)
-        self.scatter_plot_item.getViewBox().setMouseEnabled(x=False, y=False)
+        self.scatter_plot_item.getViewBox().setMouseEnabled(x=True, y=True)
+
+        # Initialize lasso as inactive
+        self.lasso.set_active(False)
 
         # Enable right-click context menu in scatter plot
         self.scatter_plot_widget.setContextMenuPolicy(
@@ -629,7 +674,9 @@ class TraceVisualizerPyQtGraph(QWidget):
         try:
             # 1) Load the DataFrame from HDF
             self.metadata_df = self.parent.load_metadata_df()
-            self.traces = self.parent.load_processed_traces()
+            self.traces = self.parent.load_processed_traces(
+                load_filtered=True
+            )  # Default to length-filtered
 
             # Exit early if no data
             if self.metadata_df is None or len(self.metadata_df) == 0:
@@ -700,7 +747,9 @@ class TraceVisualizerPyQtGraph(QWidget):
         if self.metadata_df is None:
             self.warning("No DF found in re_init.")
             return
-        self.traces = self.parent.load_processed_traces()
+        self.traces = self.parent.load_processed_traces(
+            load_filtered=True
+        )  # Default to length-filtered
         print(self.labeldim1, self.labeldim2)
         self.init_checkboxes()
         self.init_comboboxes()
@@ -922,37 +971,62 @@ class TraceVisualizerPyQtGraph(QWidget):
     def increase_marker_size(self):
         """Increase the marker size and update the plot"""
         self.markersize *= 1.2
-        self.marker_size_label.setText(f"Marker Size: {self.markersize:.1f}")
+        # self.marker_size_label.setText(f"Marker Size: {self.markersize:.1f}")
         self.update_scatterface()
 
     def decrease_marker_size(self):
         """Decrease the marker size and update the plot"""
         self.markersize = max(1.5, self.markersize / 1.2)  # Don't go below 3
-        self.marker_size_label.setText(f"Marker Size: {self.markersize:.1f}")
+        # self.marker_size_label.setText(f"Marker Size: {self.markersize:.1f}")
         self.update_scatterface()
 
-    def toggle_lasso(self, checked):
+    def toggle_interaction_mode(self):
         """
-        Toggle between lasso selection mode and pan+select points mode
+        Cycle through three interaction modes:
+        0 = Normal (pan/zoom/right-click menu)
+        1 = Lasso selection
+        2 = Click single points
         """
-        # Clear selected points
+        # Clear selected points and regions when switching modes
         self.parent.selected = []
         for point in self.point_highlights:
             self.scatter_plot_item.removeItem(point)
         self.point_highlights = []
-        # Clear any existing selection regions when activating lasso
+
+        # Clear any existing selection regions
         for region in self.selection_regions:
             try:
                 self.scatter_plot_item.removeItem(region)
             except:
                 pass
         self.selection_regions = []
-        if checked:
-            # Enable lasso selection mode
+
+        # Cycle to next mode
+        self.interaction_mode = (self.interaction_mode + 1) % 3
+
+        if self.interaction_mode == 0:
+            # Normal mode - standard navigation
+            self.lasso.set_active(False)
+            self.lasso.is_selecting = False
+            self.btn_lasso.setText("Normal")
+            self.btn_lasso.setStyleSheet("background-color: lightblue; color: black;")
+
+            # Restore default cursor
+            self.scatter_plot_widget.setCursor(Qt.CursorShape.ArrowCursor)
+
+            # Enable normal mouse interaction for panning/zooming
+            self.scatter_plot_item.getViewBox().setMouseEnabled(x=True, y=True)
+            self.scatter_plot_item.getViewBox().setMouseMode(pg.ViewBox.PanMode)
+
+            # Make scatterplots non-clickable to avoid conflicts with panning
+            for scatter in self.scatterplots:
+                scatter.opts["clickable"] = False
+
+        elif self.interaction_mode == 1:
+            # Lasso selection mode
             self.lasso.set_active(True)
             self.btn_lasso.setText("Lasso")
-            self.btn_lasso.setStyleSheet("background-color: lightgreen")
-            # remove highlighted points
+            self.btn_lasso.setStyleSheet("background-color: lightgreen; color: black;")
 
             # Change cursor to indicate drawing mode
             self.scatter_plot_widget.setCursor(Qt.CursorShape.CrossCursor)
@@ -960,19 +1034,22 @@ class TraceVisualizerPyQtGraph(QWidget):
             # Disable mouse interaction for ViewBox to avoid conflicts with lasso
             self.scatter_plot_item.getViewBox().setMouseEnabled(x=False, y=False)
 
-        else:
-            # Switch to pan+select points mode
+            # Make scatterplots non-clickable
+            for scatter in self.scatterplots:
+                scatter.opts["clickable"] = False
+
+        elif self.interaction_mode == 2:
+            # Click single points mode
             self.lasso.set_active(False)
             self.lasso.is_selecting = False
-            self.btn_lasso.setText("Click single points ")
-            self.btn_lasso.setStyleSheet("background-color: lightgreen")
+            self.btn_lasso.setText("Click single points")
+            self.btn_lasso.setStyleSheet("background-color: lightyellow; color: black;")
 
             # Restore default cursor
             self.scatter_plot_widget.setCursor(Qt.CursorShape.ArrowCursor)
 
-            # Re-enable normal mouse interaction for panning
-            self.scatter_plot_item.getViewBox().setMouseEnabled(x=True, y=True)
-            self.scatter_plot_item.getViewBox().setMouseMode(pg.ViewBox.PanMode)
+            # Enable mouse interaction but in click mode (not pan mode)
+            self.scatter_plot_item.getViewBox().setMouseEnabled(x=False, y=False)
 
             # Make sure all scatterplots are set to clickable
             for scatter in self.scatterplots:
@@ -1161,18 +1238,26 @@ class TraceVisualizerPyQtGraph(QWidget):
             try:
                 number_plotted_traces = int(self.max_traces_box.text())
             except:
-                number_plotted_traces = 50
-            # Dynamic speedup factor based on selection size
-            if number_plotted_traces < 100:
+                number_plotted_traces = 100
+            # Dynamic speedup factor based on selection size and if single-select is enabled
+            if len(self.parent.selected) < 101:
                 speedupfactor = 1
             else:
                 speedupfactor = base_speedup
+
             for idx in display_indices[:number_plotted_traces]:
                 trace_data = self.traces[idx]
                 x = np.arange(0, len(trace_data), speedupfactor)
                 y = trace_data[::speedupfactor]
                 trace_curve = pg.PlotCurveItem(x=x, y=y, pen=pen)
                 plot_items.append(trace_curve)
+            # set y limit to cutoff value
+            try:
+                length_cutoff = float(self.length_cutoff_box.text())
+            except ValueError:
+                length_cutoff = 1000
+            if len(plot_items) > 0:
+                self.trace_view_item.setXRange(0, length_cutoff)
 
             # Add all traces at once for better performance
             for item in plot_items:
@@ -1189,9 +1274,6 @@ class TraceVisualizerPyQtGraph(QWidget):
 
     def on_press(self, event):
         """Handle mouse press events for QMouseEvent"""
-        # Call the parent class implementation first
-        # super().mousePressEvent(event)
-
         # Get view position using the event position
         # Handle different Qt versions (position() in Qt6, pos() in Qt5)
         if hasattr(event, "position"):
@@ -1203,24 +1285,30 @@ class TraceVisualizerPyQtGraph(QWidget):
         view_pos = self.scatter_plot_item.vb.mapSceneToView(pos)
         self.start_point = view_pos
 
-        # In Lasso mode, start lasso selection
-        if self.btn_lasso.isChecked() and event.button() == Qt.MouseButton.LeftButton:
+        # Mode 0: Normal - let the default ViewBox handle everything
+        if self.interaction_mode == 0:
+            # Call the original widget's mouse press event for normal panning/zooming
+            pg.PlotWidget.mousePressEvent(self.scatter_plot_widget, event)
+            return
+
+        # Mode 1: Lasso selection mode
+        elif self.interaction_mode == 1 and event.button() == Qt.MouseButton.LeftButton:
             # Disable normal mouse interaction for the plot during lasso selection
             self.scatter_plot_item.getViewBox().setMouseEnabled(x=False, y=False)
             self.lasso.start_selection(view_pos)
             # Prevent event from propagating to avoid conflicts
             event.accept()
-        # In pan+select mode with left click, we're just panning or clicking on points
-        elif (
-            not self.btn_lasso.isChecked()
-            and event.button() == Qt.MouseButton.LeftButton
-        ):
+            return
+
+        # Mode 2: Click single points mode
+        elif self.interaction_mode == 2 and event.button() == Qt.MouseButton.LeftButton:
             # Let the event propagate for point selection via sigClicked
             # The actual point selection will be handled by on_scatter_clicked
             pass
-        # For other cases (like right clicks), let the event propagate
-        else:
-            pass
+
+        # For other cases (like right clicks), let the event propagate normally
+        if self.interaction_mode == 0:
+            pg.PlotWidget.mousePressEvent(self.scatter_plot_widget, event)
 
     def on_mouse_moved(self, pos):
         """Handle mouse move events"""
@@ -1232,9 +1320,6 @@ class TraceVisualizerPyQtGraph(QWidget):
 
     def on_release(self, event):
         """Handle mouse release events for QMouseEvent"""
-        # Call the parent class implementation first
-        # super().mouseReleaseEvent(event)
-
         # Get view position using the event position
         # Handle different Qt versions (position() in Qt6, pos() in Qt5)
         if hasattr(event, "position"):
@@ -1244,27 +1329,29 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         pos = self.scatter_plot_widget.mapToScene(pos_point)
         view_pos = self.scatter_plot_item.vb.mapSceneToView(pos)
-        # print(f"Mouse release at {view_pos}")
-        # End lasso selection on left button release
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self.lasso.is_active:
-                if self.lasso.is_selecting:
-                    self.lasso.end_selection()
 
-                    # Re-enable normal mouse interaction after selection is complete
-                    if not self.lasso.is_active:
-                        self.scatter_plot_item.getViewBox().setMouseEnabled(
-                            x=True, y=True
-                        )
-                    event.accept()  # Prevent event from propagating
-            else:
-                # check if movement has occured from the start point
-                if self.start_point is not None:
-                    x, y = view_pos.x(), view_pos.y()
-                    x_old, y_old = self.start_point.x(), self.start_point.y()
-                    if np.linalg.norm([x - x_old, y - y_old]) < 1e-3:
-                        self.handle_point_selection(view_pos)
-                        event.accept()
+        # Mode 0: Normal - let the default ViewBox handle everything
+        if self.interaction_mode == 0:
+            # Call the original widget's mouse release event for normal panning/zooming
+            pg.PlotWidget.mouseReleaseEvent(self.scatter_plot_widget, event)
+            return
+
+        # Mode 1: Lasso selection mode
+        elif self.interaction_mode == 1 and event.button() == Qt.MouseButton.LeftButton:
+            if self.lasso.is_active and self.lasso.is_selecting:
+                self.lasso.end_selection()
+                event.accept()  # Prevent event from propagating
+            return
+
+        # Mode 2: Click single points mode
+        elif self.interaction_mode == 2 and event.button() == Qt.MouseButton.LeftButton:
+            # check if movement has occurred from the start point
+            if self.start_point is not None:
+                x, y = view_pos.x(), view_pos.y()
+                x_old, y_old = self.start_point.x(), self.start_point.y()
+                if np.linalg.norm([x - x_old, y - y_old]) < 1e-3:
+                    self.handle_point_selection(view_pos)
+                    event.accept()
 
     def on_mouse_clicked(self, event):
         """
@@ -1551,15 +1638,13 @@ class TraceVisualizerPyQtGraph(QWidget):
                     self.scatter_plot_item.removeItem(label)
                 self.point_labels = []
 
-        # Toggle lasso selection with 'l' key (easier to reach than 't')
-        elif key == Qt.Key.Key_L:
-            self.btn_lasso.setChecked(not self.btn_lasso.isChecked())
-            self.toggle_lasso(self.btn_lasso.isChecked())
+        # Toggle interaction mode with 'f' key (cycles through Normal/Lasso/Click)
+        elif key == Qt.Key.Key_F:
+            self.toggle_interaction_mode()
 
-        # Keep 't' key for backward compatibility
+        # Keep 't' key for backward compatibility (cycles through modes)
         elif key == Qt.Key.Key_T:
-            self.btn_lasso.setChecked(not self.btn_lasso.isChecked())
-            self.toggle_lasso(self.btn_lasso.isChecked())
+            self.toggle_interaction_mode()
 
         # Zoom and pan controls
         elif key == Qt.Key.Key_R:
@@ -1589,9 +1674,6 @@ class TraceVisualizerPyQtGraph(QWidget):
         elif key == Qt.Key.Key_P:
             if hasattr(self.parent, "selected"):
                 print("Selected indices:", self.parent.selected)
-        elif key == Qt.Key.Key_L:
-            if hasattr(self.parent, "selected"):
-                print("Number of selected:", len(self.parent.selected))
 
         # Category assignment
         elif key >= Qt.Key.Key_0 and key <= Qt.Key.Key_9:
@@ -1888,3 +1970,45 @@ class TraceVisualizerPyQtGraph(QWidget):
         """Display a warning message"""
         print("Warning:", msg)
         QMessageBox.warning(self, "Warning", msg)
+
+    def on_trace_type_changed(self, trace_type):
+        """
+        Called when user changes the trace type dropdown.
+        Reloads traces with the appropriate parameters.
+        """
+        try:
+            if trace_type == "length-filtered":
+                self.traces = self.parent.load_processed_traces(load_filtered=True)
+                print("Loaded length-filtered traces")
+            elif trace_type == "cut":
+                self.traces = self.parent.load_processed_traces(load_cut=True)
+                print("Loaded cut traces")
+            elif trace_type == "cut_stretched":
+                self.traces = self.parent.load_processed_traces()
+                print("Loaded cut_stretched traces")
+            else:
+                self.warning(f"Unknown trace type: {trace_type}")
+                return
+
+            # Update the trace plot if there are selected points
+            self.update_trace()
+
+        except Exception as e:
+            self.warning(f"Error loading {trace_type} traces: {e}")
+            print(f"Error in on_trace_type_changed: {e}")
+
+    def on_length_cutoff_changed(self, text):
+        """
+        Called when user changes the length cutoff value.
+        Updates the trace plot to show traces only up to the specified length.
+        """
+        try:
+            cutoff_value = int(text)
+            if cutoff_value > 0:
+                # Update the trace plot with the new cutoff
+                self.update_trace()
+        except ValueError:
+            # Invalid input, ignore
+            pass
+
+    # ...existing code...

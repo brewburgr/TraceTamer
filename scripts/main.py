@@ -440,7 +440,10 @@ class App(QMainWindow):
             self.warning("Category code not provided. Please provide a category code.")
         if label is None:
             label = "str(n)"
-        full_label = f"{n}: {label}" if not label.startswith(str(n)) else label
+
+        # Check if label already has the proper format "n: ..."
+        expected_prefix = f"{n}: "
+        full_label = f"{n}: {label}" if not label.startswith(expected_prefix) else label
 
         # write to HDF as active category
         hf_path = self.hdf_filepath

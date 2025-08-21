@@ -17,8 +17,10 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QMainWindow,
     QCheckBox,
+    QProgressDialog,
 )
 from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication
 import tables as tb
 import scipy
 
@@ -224,10 +226,31 @@ class PeakAnalysisDialog(QDialog):
             traces = self.parent.parent.load_processed_traces()
         # create df to store peak data in easy append mode
         allpeaks_global = []
+
+        # Create and configure progress dialog
+        progress = QProgressDialog(
+            "Analyzing peaks...", "Cancel", 0, len(indices), self
+        )
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)  # Show immediately
+        progress.setValue(0)
+
+        # Track if user cancelled
+        cancelled = False
+
         for n, i in enumerate(indices):
-            # logging in status bar
-            # if n//10 == 0:
-            #   self.parent.statusBar().showMessage(f"Running on trace {n+1}/{len(indices)}")
+            # Update progress dialog
+            progress.setValue(n)
+            progress.setLabelText(f"Processing trace {n+1} of {len(indices)} (ID: {i})")
+
+            # Process events to update the dialog and check for cancellation
+            QApplication.processEvents()
+
+            # Check if user cancelled
+            if progress.wasCanceled():
+                cancelled = True
+                break
+
             # run algorithm
             if dataset == "Raw":
                 trace = traces[f"trace_{i}"]
@@ -259,6 +282,15 @@ class PeakAnalysisDialog(QDialog):
                             data[nn][5] = left
                             data[nn][6] = right
             allpeaks_global.extend(data)
+
+        # Close progress dialog
+        progress.setValue(len(indices))
+        progress.close()
+
+        # If user cancelled, don't proceed with saving
+        if cancelled:
+            print("Peak analysis cancelled by user.")
+            return
         # create df from allpeaks_globals with labels
         df = pd.DataFrame(allpeaks_global, columns=labels)
         if hasattr(self.parent, "peak_df"):
@@ -644,11 +676,12 @@ class LoadPeaksDialog(QDialog):
     def run(self, peakbutton=False):
         with tb.open_file(self.path, mode="r") as f:
             if not hasattr(f.root, "peak_data"):
-                QMessageBox.warning(
-                    self,
-                    "No Peak Data",
-                    "No peak_data group found in HDF5. The file is probably corrupt.",
-                )
+                if peakbutton:
+                    QMessageBox.warning(
+                        self,
+                        "No Peak Data",
+                        "No peak_data group found in HDF5. The file is probably corrupt.",
+                    )
                 # don't open dialog
                 self.close()
                 return "Load0"
@@ -656,10 +689,11 @@ class LoadPeaksDialog(QDialog):
             peak_data_group = f.root.peak_data
             subgroups = list(peak_data_group._v_children.keys())
 
-            if len(subgroups) == 0 and peakbutton:
-                QMessageBox.warning(
-                    self, "No DataFrames", "No DataFrames found in peak_data."
-                )
+            if len(subgroups) == 0:
+                if peakbutton:
+                    QMessageBox.warning(
+                        self, "No DataFrames", "No DataFrames found in peak_data."
+                    )
                 return "Load0"
             elif len(subgroups) == 1:
                 # Only one DataFrame, load it automatically

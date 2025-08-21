@@ -25,6 +25,7 @@ from PyQt6.QtGui import QAction
 from PyQt6.QtCore import Qt
 import time
 import misc
+import peaks
 
 import pyqtgraph as pg
 import pyqtgraph.exporters
@@ -192,7 +193,7 @@ class SingleEventViewer(QWidget):
         self.layout.addLayout(bottom_row)
 
         # 1) "Reset positions" button
-        self.btn_reset_positions = QPushButton("Reset positions (R)")
+        self.btn_reset_positions = QPushButton("Reset positions")
         self.btn_reset_positions.clicked.connect(self.on_reset_positions)
         bottom_row.addWidget(self.btn_reset_positions)
 
@@ -243,26 +244,64 @@ class SingleEventViewer(QWidget):
         """Load peak DataFrame"""
         self.peak_df_name = self.parent.plot3.peak_df_name
         if self.peak_df_name == "":
-            self.peak_df = pd.DataFrame(
-                columns=[
-                    "trace_id",
-                    "peak_id",
-                    "peak_position",
-                    "peak_heights",
-                    "left_index",
-                    "right_index",
-                    "modified_tab4",
-                ],
-                dtype=object,
-            )
-            # dummy entry to avoid error
-            self.peak_df.loc[0] = [-1, 0, 0, 0, 0, 0, "Dummy"]
-            self.parent.save_peak_df()
+            # Try to automatically load peak data if available
+            try:
+                dialog = peaks.LoadPeaksDialog(self.parent.plot3)
+                x = dialog.run(
+                    peakbutton=False
+                )  # Don't show button warning for missing peaks
+                if x == "Load2":
+                    # Multiple peak datasets available - show dialog
+                    if dialog.exec():
+                        self.peak_df_name = self.parent.plot3.peak_df_name
+                        self.peak_df = self.parent.plot3.peak_df
+                        print(f"Auto-loaded peak DataFrame: {self.peak_df_name}")
+                    else:
+                        # User cancelled or no selection made - create dummy
+                        self._create_dummy_peak_df()
+                elif x == "Load1":
+                    # Single peak dataset automatically loaded
+                    self.peak_df_name = self.parent.plot3.peak_df_name
+                    self.peak_df = self.parent.plot3.peak_df
+                    print(f"Auto-loaded peak DataFrame: {self.peak_df_name}")
+                elif x == "Load0":
+                    # No peak data available - create dummy
+                    self._create_dummy_peak_df()
+                else:
+                    # Any other case or None - create dummy
+                    self._create_dummy_peak_df()
+            except Exception as e:
+                print(f"Error auto-loading peak data: {e}")
+                self._create_dummy_peak_df()
         else:
             with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
                 df = store[f"/peak_data/{self.peak_df_name}"]
                 self.peak_df = df
                 print(f"Loaded peak DataFrame: {self.peak_df_name}")
+
+    def _create_dummy_peak_df(self):
+        """Create a dummy peak dataframe when no peak data is available"""
+        self.peak_df = pd.DataFrame(
+            columns=[
+                "trace_id",
+                "peak_id",
+                "peak_position",
+                "peak_heights",
+                "left_index",
+                "right_index",
+                "modified_tab4",
+            ],
+            dtype=object,
+        )
+        # dummy entry to avoid error
+        self.peak_df.loc[0] = [-1, 0, 0, 0, 0, 0, "Dummy"]
+        # Set the peak_df_name and save with specific name for tab4
+        self.peak_df_name = "peak_df_tab4"
+        self.parent.plot3.peak_df_name = "peak_df_tab4"
+        self.parent.plot3.peak_df = self.peak_df
+        self.parent.save_peak_df(name="peak_df_tab4")
+        print("Created dummy peak DataFrame: peak_df_tab4")
+        self.warning("No peak data available. Created peak DataFrame: peak_df_tab4")
 
     def load_data(self):
         self.trace = self.parent.plot3.traces[f"trace_{self.trace_idx}"]
@@ -332,7 +371,13 @@ class SingleEventViewer(QWidget):
         self.metadata_df.at[self.trace_idx, "start"] = start
         self.metadata_df.at[self.trace_idx, "stop"] = end
         self.metadata_df.at[self.trace_idx, "Event duration (us)"] = end - start
-
+        cut_trace = self.trace[start:end]
+        mean_ = cut_trace.mean()
+        peak_ = cut_trace.min()
+        ECD = -(end - start) * mean_
+        self.metadata_df.at[self.trace_idx, "Mean event current (nA)"] = mean_
+        self.metadata_df.at[self.trace_idx, "Peak current value (nA)"] = peak_
+        self.metadata_df.at[self.trace_idx, "Event charge deficit (fC)"] = ECD
         if metadata_only:
             return
         if len(self.data_list) > 2:
