@@ -28,7 +28,7 @@ import matplotlib.cm as cm
 import sys
 from math import ceil
 import string
-
+import os
 
 sys.path.append("../")
 import peaks
@@ -366,6 +366,13 @@ class ClassVisualizer(QWidget):
         self.same_scale_checkbox.stateChanged.connect(self.display_traces)
         self.qt_checkboxes.append(self.same_scale_checkbox)
         self.top_controls_layout.addWidget(self.same_scale_checkbox)
+
+        # Add DNA level checkbox
+        self.dna_level_checkbox = QCheckBox("Show DNA Level")
+        self.dna_level_checkbox.setChecked(False)
+        self.dna_level_checkbox.stateChanged.connect(self.display_traces)
+        self.qt_checkboxes.append(self.dna_level_checkbox)
+        self.top_controls_layout.addWidget(self.dna_level_checkbox)
 
         # Padding text box
         padding_label = QLabel("Padding (#points):")
@@ -1046,6 +1053,25 @@ class ClassVisualizer(QWidget):
         """
         ns = self.sqrtnum_traces_to_show
         counter = 0
+
+        # check if DNA_level checkbox is active
+        if self.dna_level_checkbox.isChecked():
+            dna_level = True
+            # load DNA level
+            hf_path = self.parent.hdf_filepath
+            try:
+                if hf_path and os.path.exists(hf_path):
+                    # Read program attributes
+                    with tb.open_file(hf_path, mode="r") as f:
+                        if hasattr(f.root, "program_attributes"):
+                            pa = f.root.program_attributes._v_attrs
+                            if hasattr(pa, "xpeak_DNA"):
+                                self.xpeak_DNA = pa.xpeak_DNA
+            except Exception as e:
+                print(f"Error loading DNA level: {e}")
+        else:
+            dna_level = False
+
         for ny in range(ns):
             for nx in range(ns):
                 if counter < self.countcap:
@@ -1098,6 +1124,14 @@ class ClassVisualizer(QWidget):
                             self.color_peaks(rawtrace, trace_idx, ax)
                         if self.shade_duration_checkbox.isChecked():
                             self.shade_duration(rawtrace, trace_idx, ax)
+                    if dna_level:
+                        # plot a horizontal line at the DNA level
+                        ax.axhline(
+                            y=self.xpeak_DNA,
+                            color="grey",
+                            linestyle="--",
+                            linewidth=1,
+                        )
                     counter += 1
 
     def shade_duration(self, rawtrace, trace_idx, ax):
