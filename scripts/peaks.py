@@ -745,4 +745,5 @@ class LoadPeaksDialog(QDialog):
             print(f"Loaded peak DataFrame: {df_name}")
             QMessageBox.information(self, "Loaded", f"Loaded peak DataFrame: {df_name}")
             self.parent.peak_df_name = df_name
-        # close qdialog
+            # close qdialog
+            self.accept()

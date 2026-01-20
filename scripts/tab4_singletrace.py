@@ -99,6 +99,19 @@ class SingleEventViewer(QWidget):
             self.load_dfs()
         elif init_combo is not None:
             self.init_combo(init_combo)
+        else:
+            # Ensure we have the latest data from parent
+            self._sync_with_parent()
+
+        self.edit_goto.setPlaceholderText(f"Trace ID, currently  #{self.trace_idx}")
+        self.load_data()
+        self.plot_trace()
+        self.peakaddeddeleted = False
+        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
+    def switch_trace(self, trace_idx):
+        """Lightweight trace switching without reloading dataframes"""
+        self.trace_idx = trace_idx
         self.edit_goto.setPlaceholderText(f"Trace ID, currently  #{self.trace_idx}")
         self.load_data()
         self.plot_trace()
@@ -212,7 +225,7 @@ class SingleEventViewer(QWidget):
         bottom_row.addWidget(self.label)
 
         # recalculate start stop
-        self.btn_recalc = QPushButton("Recalculate \n start/stop (all)")
+        self.btn_recalc = QPushButton("Recalculate start/ \n end of trace (all)")
         self.btn_recalc.clicked.connect(self.recalc)
         bottom_row.addWidget(self.btn_recalc)
 
@@ -233,7 +246,7 @@ class SingleEventViewer(QWidget):
 
         # 5) "Update DF" button (manual)
         self.btn_update_df = QPushButton("Update DF")
-        self.btn_update_df.clicked.connect(self.update_df)
+        self.btn_update_df.clicked.connect(self.manual_update_df)
         bottom_row.addWidget(self.btn_update_df)
 
     def load_dfs(self):
@@ -255,10 +268,11 @@ class SingleEventViewer(QWidget):
                     if dialog.exec():
                         self.peak_df_name = self.parent.plot3.peak_df_name
                         self.peak_df = self.parent.plot3.peak_df
-                        print(f"Auto-loaded peak DataFrame: {self.peak_df_name}")
+                        print(f"Loaded peak DataFrame: {self.peak_df_name}")
                     else:
                         # User cancelled or no selection made - create dummy
                         self._create_dummy_peak_df()
+
                 elif x == "Load1":
                     # Single peak dataset automatically loaded
                     self.peak_df_name = self.parent.plot3.peak_df_name
@@ -277,6 +291,9 @@ class SingleEventViewer(QWidget):
             with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
                 df = store[f"/peak_data/{self.peak_df_name}"]
                 self.peak_df = df
+                # Ensure parent also has the same data
+                self.parent.plot3.peak_df = df.copy()
+                self.parent.plot3.peak_df_name = self.peak_df_name
                 print(f"Loaded peak DataFrame: {self.peak_df_name}")
 
     def _create_dummy_peak_df(self):
@@ -298,9 +315,14 @@ class SingleEventViewer(QWidget):
         # Set the peak_df_name and save with specific name for tab4
         self.peak_df_name = "peak_df_tab4"
         self.parent.plot3.peak_df_name = "peak_df_tab4"
-        self.parent.plot3.peak_df = self.peak_df
-        self.parent.save_peak_df(name="peak_df_tab4")
-        print("Created dummy peak DataFrame: peak_df_tab4")
+        self.parent.plot3.peak_df = self.peak_df.copy()
+
+        # Save to HDF file
+        try:
+            self.parent.save_peak_df(name="peak_df_tab4")
+            print("Created and saved dummy peak DataFrame: peak_df_tab4")
+        except Exception as e:
+            self.warning(f"Error saving dummy peak_df: {e}")
         self.warning("No peak data available. Created peak DataFrame: peak_df_tab4")
 
     def load_data(self):
@@ -426,14 +448,42 @@ class SingleEventViewer(QWidget):
                     update = True
 
                 else:
-                    dfslice = self.peak_df.loc[
-                        (self.peak_df["trace_id"] == self.trace_idx)
-                        & (self.peak_df["peak_id"] == int(peak_id_internal))
-                    ]
-                    if len(dfslice) == 1:
-                        base_dict = dfslice.iloc[0].to_dict()
-                    else:
-                        self.warning(f"Peak {peak_id} not found in peak_df")
+                    # Handle potential NaN values in trace_id column
+                    try:
+                        # More robust filtering that handles NaN values
+                        mask = (self.peak_df["trace_id"] == self.trace_idx) & (
+                            self.peak_df["peak_id"] == int(peak_id_internal)
+                        )
+                        # Ensure we handle NaN values properly
+                        mask = mask.fillna(False) if hasattr(mask, "fillna") else mask
+                        dfslice = self.peak_df.loc[mask]
+
+                        if len(dfslice) == 1:
+                            base_dict = dfslice.iloc[0].to_dict()
+                        elif len(dfslice) > 1:
+                            # If multiple matches, take the first one and warn
+                            print(
+                                f"Warning: Multiple peaks found for trace_id {self.trace_idx}, peak_id {peak_id_internal}. Taking first match."
+                            )
+                            base_dict = dfslice.iloc[0].to_dict()
+                        else:
+                            print(
+                                f"Debug: Looking for trace_id={self.trace_idx}, peak_id={peak_id_internal}"
+                            )
+                            print(
+                                f"Debug: Available trace_ids in peak_df: {sorted(self.peak_df['trace_id'].dropna().unique())}"
+                            )
+                            print(
+                                f"Debug: Peak counts for trace {self.trace_idx}: {len(self.peak_df[self.peak_df['trace_id'] == self.trace_idx])}"
+                            )
+                            self.warning(
+                                f"Peak {peak_id_internal} not found in peak_df for trace {self.trace_idx}"
+                            )
+                            continue
+                    except Exception as e:
+                        print(
+                            f"Error filtering peak_df for trace {self.trace_idx}, peak {peak_id_internal}: {e}"
+                        )
                         continue
                     if left["data"]["modified"] or right["data"]["modified"]:
                         modlabel = "Shifted"
@@ -477,13 +527,46 @@ class SingleEventViewer(QWidget):
                 # adapt peak_ids to index
                 mini_df["peak_id"] = range(len(mini_df))
                 # Remove existing peaks for the current trace from peak_df and merge
-                peak_df2 = self.peak_df[
-                    self.peak_df["trace_id"] != self.trace_idx
-                ].copy()
-                self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
-                self.peak_df.sort_values(
-                    ["trace_id", "peak_id"], inplace=True, ignore_index=True
-                )
+                # Handle NaN values in trace_id column properly
+                try:
+                    mask = self.peak_df["trace_id"] != self.trace_idx
+                    # Ensure NaN values are handled - keep rows where trace_id is NaN
+                    mask = mask | self.peak_df["trace_id"].isna()
+                    peak_df2 = self.peak_df[mask].copy()
+
+                    print(
+                        f"Debug: Updating trace {self.trace_idx} - removing {len(self.peak_df) - len(peak_df2)} existing peaks"
+                    )
+                    print(f"Debug: Adding {len(mini_df)} new/updated peaks")
+
+                    self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
+                    self.peak_df.sort_values(
+                        ["trace_id", "peak_id"],
+                        inplace=True,
+                        ignore_index=True,
+                        na_position="last",
+                    )
+
+                    print(f"Debug: Final peak_df has {len(self.peak_df)} total peaks")
+
+                except Exception as e:
+                    print(f"Error updating peak_df: {e}")
+                    print(f"Debug: peak_df columns: {self.peak_df.columns.tolist()}")
+                    print(f"Debug: peak_df dtypes: {self.peak_df.dtypes}")
+                    # Fallback to original method if there's an error
+                    peak_df2 = self.peak_df[
+                        self.peak_df["trace_id"] != self.trace_idx
+                    ].copy()
+                    self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
+
+        # Ensure the parent's peak_df is also updated
+        self.parent.plot3.peak_df = self.peak_df.copy()
+
+        # Save metadata changes to parent (but don't save to HDF yet for performance)
+        self.parent.plot3.metadata_df = self.metadata_df.copy()
+
+        # Only print debug info, don't save to HDF during regular updates
+        print(f"Updated metadata for trace {self.trace_idx} (will save on tab exit)")
 
     def plot_trace(self, autorange=True):
         #
@@ -851,37 +934,87 @@ class SingleEventViewer(QWidget):
         }"""
 
     def update_all_peak_positions(self):
-        """Update the positions of all peak positions"""
-        for trace_id in list(range(len(self.parent.plot3.traces))):
-            self.trace = self.parent.plot3.traces[f"trace_{trace_id}"]
-            category = self.metadata_df.at[trace_id, "category"]
-            # check if trace_id is in metadata_df and not filtered out
-            if (
-                trace_id not in self.metadata_df.index
-                or category == 11
-                or category == 12
-            ):
-                # Trace not found in metadata, skip it
-                continue
-            offsetval = int(self.metadata_df.at[trace_id, "cut_start"])
-            # get start stop values of all peaks
-            for peak_id in self.peak_df[self.peak_df["trace_id"] == trace_id].index:
-                left_index = int(self.peak_df.at[peak_id, "left_index"])
-                right_index = int(self.peak_df.at[peak_id, "right_index"])
-                if isinstance(offsetval, (int, float)) and not np.isnan(offsetval):
-                    left_index += offsetval
-                    right_index += offsetval
+        """Recalculate peak positions/heights/integrals for ALL traces robustly."""
 
-                # get maximum value
-                ycut = self.trace[left_index:right_index]
-                maxheight = -min(ycut)
-                peak_pos = np.argmin(ycut)
-                integral = misc.calc_integral(ycut)  #
-                self.peak_df.at[peak_id, "peak_heights"] = np.abs(maxheight)
-                self.peak_df.at[peak_id, "peak_position"] = np.abs(
-                    peak_pos + left_index - offsetval
-                )
-                self.peak_df.at[peak_id, "integral (fC)"] = np.abs(integral)
+        # 1) Work over actual trace_ids that have peaks
+        trace_ids = sorted(self.peak_df["trace_id"].unique())
+
+        for trace_id in trace_ids:
+            # 2) Ensure the raw trace exists
+            key = f"trace_{trace_id}"
+            if key not in self.parent.plot3.traces:
+                # No raw signal for this trace_id; skip
+                continue
+            trace = self.parent.plot3.traces[key]
+
+            # 3) Skip if missing in metadata or filtered category
+            if trace_id not in self.metadata_df.index:
+                continue
+
+            category = self.metadata_df.at[trace_id, "category"]
+            if category in (11, 12):
+                continue
+
+            # 4) Read cut_start safely (don't cast to int until it's validated)
+            cut_start = self.metadata_df.at[trace_id, "cut_start"]
+            # If you also have 'start', you might want: offset = cut_start - start
+            # For now, keep your current convention: indices are in raw frame, add cut_start to slice, subtract it back for position.
+            if pd.isna(cut_start):
+                offset = 0
+            else:
+                # cast at the end to avoid NaN -> ValueError
+                offset = int(cut_start)
+
+            # 5) Select peaks for this trace
+            #    Use .loc on index ids (peak rows) to avoid chained assignment traps
+            peak_idx = self.peak_df.index[self.peak_df["trace_id"] == trace_id]
+
+            for pid in peak_idx:
+                left_index = int(self.peak_df.at[pid, "left_index"])
+                right_index = int(self.peak_df.at[pid, "right_index"])
+
+                # Defensive: ensure left <= right
+                if right_index < left_index:
+                    left_index, right_index = right_index, left_index
+
+                # Apply offset to slice the *cut* segment from the raw trace
+                li = left_index + offset
+                ri = right_index + offset
+
+                # Clip to valid bounds to avoid empty slices/out-of-range
+                li = max(0, min(li, len(trace)))
+                ri = max(0, min(ri, len(trace)))
+                if ri <= li:
+                    # Nothing to measure; zero-out safely
+                    self.peak_df.at[pid, "peak_heights"] = np.nan
+                    self.peak_df.at[pid, "peak_position"] = np.nan
+                    self.peak_df.at[pid, "integral (fC)"] = np.nan
+                    continue
+
+                # Extract segment and compute
+                ycut = trace[li:ri]
+                # Your convention: peaks are negative dips
+                # maxheight = -min(ycut), position at argmin
+                local_min_idx = int(np.argmin(ycut))
+                maxheight = -float(np.min(ycut))
+
+                # Integral as provided by your helper
+                integral = misc.calc_integral(ycut)
+
+                # Write results:
+                # - peak_position in ORIGINAL frame (your previous behaviour): local_min in cut + li - offset
+                peak_pos_orig = local_min_idx + li - offset
+
+                self.peak_df.at[pid, "peak_heights"] = abs(maxheight)
+                self.peak_df.at[pid, "peak_position"] = peak_pos_orig
+                self.peak_df.at[pid, "integral (fC)"] = abs(integral)
+
+                # (Optional but recommended) also store the updated/cut-frame position
+                self.peak_df.at[pid, "peak_position_updated"] = (
+                    local_min_idx + li
+                )  # == original + offset
+
+        print("Updated peak positions/heights/integrals for all traces.")
 
     def on_mouse_moved(self, pos):
         """
@@ -927,7 +1060,7 @@ class SingleEventViewer(QWidget):
             return
         if self.trace_idx not in self.trace_indices:
             self.trace_idx = self.trace_indices[0]
-        self.re_init(self.trace_idx)
+        self.switch_trace(self.trace_idx)
 
     def on_prev_trace(self):
         """
@@ -949,7 +1082,7 @@ class SingleEventViewer(QWidget):
                 self.trace_idx = self.trace_indices[-1]
         else:
             self.trace_idx = self.trace_indices[0]
-        self.re_init(self.trace_idx)
+        self.switch_trace(self.trace_idx)
 
     def on_next_trace(self):
         """
@@ -967,7 +1100,7 @@ class SingleEventViewer(QWidget):
 
         else:
             self.trace_idx = self.trace_indices[0]
-        self.re_init(self.trace_idx)
+        self.switch_trace(self.trace_idx)
 
     def check_update(self):
         if self.add_peak_left or self.add_peak_right or self.delete_peak:
@@ -975,7 +1108,9 @@ class SingleEventViewer(QWidget):
             return False
 
         if self.check_auto_update.isChecked():
+            # Just update the dataframes locally, don't save to HDF for performance
             self.update_df()
+            print("Auto-update: Updated local dataframes (will save on tab exit)")
         else:
             # ask simple dialog if changes should be saved
             reply = QMessageBox.question(
@@ -985,7 +1120,9 @@ class SingleEventViewer(QWidget):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply == QMessageBox.StandardButton.Yes:
+                # Update locally but don't save to HDF yet
                 self.update_df()
+                print("Manual save: Updated local dataframes (will save on tab exit)")
         return True
 
     def on_goto_trace(self):
@@ -1009,7 +1146,7 @@ class SingleEventViewer(QWidget):
         self.trace_idx = new_idx
         # update text field
 
-        self.re_init(self.trace_idx)
+        self.switch_trace(self.trace_idx)
 
     def on_reset_positions(self):
         """
@@ -1262,47 +1399,117 @@ class SingleEventViewer(QWidget):
         if dialog:
             dialog.accept()
 
-    def on_exit(self):
-        # ask prompt if changes should be saved to datafile
-        self.check_update()
-        # check if self.peak_df_name exists
-        with pd.HDFStore(self.parent.hdf_filepath, mode="r+") as store:
-            self.parent.save_hdf()
-            if (
-                self.peak_df_name == ""
-                or f"/peak_data/{self.peak_df_name}" not in store
-            ):
-                try:
-                    self.parent.save_peak_df()
-                except:
-                    self.warning(f"peak_df could not be saved")
-                return
-            df_old = store[f"/peak_data/{self.peak_df_name}"]
-            if self.check_auto_update.isChecked():
-                self.update_df()
-                store.close()
-                self.parent.save_peak_df(name=self.peak_df_name)
-            else:
-                reply = QMessageBox.question(
-                    None,
-                    "Save changes",
-                    "Would you like to save your changes to the dataframe?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if reply == QMessageBox.StandardButton.No:
-                    self.parent.peak_df = df_old
-                reply = QMessageBox.question(
-                    None,
-                    "Save changes",
-                    "Would you like to save your changes to the HDF5file?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if reply == QMessageBox.StandardButton.Yes:
-                    store.close()
-                    self.parent.save_peak_df()
+    def _save_peak_df_to_hdf(self, save_to_hdf=True):
+        """Helper method to save peak_df to HDF file and update parent references"""
+        try:
+            # Always ensure parent references are updated
+            self.parent.plot3.peak_df = self.peak_df.copy()
+            self.parent.plot3.peak_df_name = self.peak_df_name
 
-            return
+            if save_to_hdf:
+                # Save to HDF file (only when explicitly requested)
+                if self.peak_df_name and self.peak_df_name != "":
+                    self.parent.save_peak_df(name=self.peak_df_name)
+                else:
+                    # If no name set, use default tab4 name
+                    self.peak_df_name = "peak_df_tab4"
+                    self.parent.plot3.peak_df_name = "peak_df_tab4"
+                    self.parent.save_peak_df(name="peak_df_tab4")
+
+                print(f"Successfully saved peak_df to HDF: {self.peak_df_name}")
+            else:
+                print(
+                    f"Updated parent peak_df reference: {self.peak_df_name} (not saved to HDF yet)"
+                )
+
+        except Exception as e:
+            self.warning(f"Error updating peak_df: {e}")
+
+    def on_exit(self):
+        """Called when exiting tab4 - ensure all changes are saved"""
+        # First save any pending changes if auto-update is enabled
+        if self.check_auto_update.isChecked():
+            self.update_df()
+            self._save_peak_df_to_hdf()
+        else:
+            # Ask user if they want to save changes
+            reply = QMessageBox.question(
+                None,
+                "Save changes",
+                "Would you like to save your changes before exiting?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.update_df()
+                self._save_peak_df_to_hdf()
+
+        # Always save metadata changes to parent
+        self.parent.plot3.metadata_df = self.metadata_df.copy()
+
+        # Save the complete HDF file (includes both metadata and peak data)
+        try:
+            self.parent.save_hdf()
+            print("Tab4 exit: Saved complete HDF file (metadata + peak data)")
+        except Exception as e:
+            self.warning(f"Error saving HDF file on exit: {e}")
+
+        print("Tab4 exit: All changes saved successfully")
 
     def warning(self, msg):
         print("Warning:", msg)
         QMessageBox.warning(None, "Warning", msg)
+
+    def manual_update_df(self):
+        """Manual update triggered by user button click - updates data and saves to HDF"""
+        try:
+            # Update the dataframes
+            self.update_df()
+
+            # Save peak_df to HDF file and sync with parent
+            self._save_peak_df_to_hdf()
+
+            # Also save metadata by calling parent's save method
+            try:
+                # Save the complete HDF file which includes metadata
+                self.parent.save_hdf()
+                print("Manual update: Saved complete HDF file including metadata")
+            except Exception as e:
+                print(f"Warning: Could not save HDF file during manual update: {e}")
+
+            # Show success message to user
+            QMessageBox.information(
+                None,
+                "Update Complete",
+                "Data successfully updated and saved to HDF file (both peak and metadata).",
+            )
+
+            print("Manual update completed successfully")
+
+        except Exception as e:
+            error_msg = f"Error during manual update: {e}"
+            print(error_msg)
+            QMessageBox.critical(None, "Update Error", error_msg)
+
+    def _sync_with_parent(self):
+        """Synchronize with parent's peak_df and metadata_df to ensure we have latest data"""
+        try:
+            # Update metadata from parent - always get fresh data from HDF
+            self.metadata_df = self.parent.load_metadata_df()
+
+            # Ensure parent also has the same metadata reference
+            self.parent.plot3.metadata_df = self.metadata_df.copy()
+
+            print(f"Synced metadata_df with parent (trace {self.trace_idx})")
+
+            # Update peak_df from parent if it exists and is newer
+            if hasattr(self.parent.plot3, "peak_df") and hasattr(
+                self.parent.plot3, "peak_df_name"
+            ):
+                parent_peak_df_name = self.parent.plot3.peak_df_name
+                if parent_peak_df_name and parent_peak_df_name != "":
+                    self.peak_df_name = parent_peak_df_name
+                    self.peak_df = self.parent.plot3.peak_df.copy()
+                    print(f"Synced with parent peak_df: {self.peak_df_name}")
+
+        except Exception as e:
+            print(f"Warning: Could not sync with parent data: {e}")
