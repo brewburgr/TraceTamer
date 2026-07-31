@@ -1,6 +1,7 @@
 import sys
 import os
 import datetime
+import importlib.util
 import numpy as np
 import pandas as pd
 import tables as tb
@@ -41,6 +42,14 @@ import pyqtgraph as pg
 import misc
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import Point
+
+
+def available_embedding_methods():
+    """Return embedding methods in preferred order for installed packages."""
+    methods = ["t-SNE", "PCA"]
+    if importlib.util.find_spec("phate") is not None:
+        methods.insert(0, "PHATE")
+    return methods
 
 
 class EmbeddingWorker(QObject):
@@ -546,7 +555,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         tsne_layout = QVBoxLayout(self.tsne_group)
 
         self.embedding_method_combo = QComboBox()
-        self.embedding_method_combo.addItems(["PHATE", "t-SNE", "PCA"])
+        self.embedding_method_combo.addItems(available_embedding_methods())
         tsne_layout.addWidget(self.embedding_method_combo)
 
         dimensions_layout = QHBoxLayout()

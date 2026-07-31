@@ -1,5 +1,6 @@
 # Standard Library Imports
 import inspect
+import importlib.util
 import numpy as np
 import pandas as pd
 import tables as tb
@@ -34,6 +35,14 @@ from scipy.signal import butter, bessel, lfilter
 import pyqtgraph as pg
 
 import pyqtgraph.exporters
+
+
+def available_filter_methods():
+    """Return denoisers in preferred order, omitting unavailable optional ones."""
+    methods = ["Bessel", "Butterworth"]
+    if importlib.util.find_spec("pywt") is not None:
+        methods.insert(0, "Stationary wavelet")
+    return methods
 
 
 def stationary_wavelet_denoise(
@@ -204,7 +213,7 @@ class DenoisingDialog(QDialog):
 
         # 1) Dropdown: Select filter
         self.filter_dropdown = QComboBox()
-        self.filter_dropdown.addItems(["Stationary wavelet", "Bessel", "Butterworth"])
+        self.filter_dropdown.addItems(available_filter_methods())
         self.filter_dropdown.currentIndexChanged.connect(self.on_type_change)
         top_row.addWidget(self.filter_dropdown)
 
