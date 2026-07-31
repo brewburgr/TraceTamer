@@ -57,7 +57,25 @@ class PreprocessingDialog(QDialog):
         super().__init__(parent)
         self.parent = parent
         self.current_trace_idx = 0
-        self.total_traces = len(self.parent.raw_traces_mem)
+
+        # Check if preprocessing has already been done
+        if self._check_preprocessing_already_done():
+            # Show warning dialog and ask if user wants to proceed
+            if not self._ask_reprocessing_confirmation():
+                # User cancelled, close dialog
+                self.reject()
+                return
+
+        # Load raw traces only after confirmation or first time
+        if not hasattr(self.parent, "raw_traces_mem") or not self.parent.raw_traces_mem:
+            dict_traces = self.parent.parent.load_raw_traces()
+            # turn dict into list
+            self.parent.raw_traces_mem = list(dict_traces.values())
+        self.total_traces = (
+            len(self.parent.raw_traces_mem)
+            if hasattr(self.parent, "raw_traces_mem")
+            else self.parent.numfiles
+        )
 
         # Initialize parameters with defaults
         self.length_based_points = self.parent.numpoints_start_end
@@ -67,7 +85,7 @@ class PreprocessingDialog(QDialog):
         self.threshold_stop_x = 0
         # if available use DNA level treshold
         if self.parent.xpeak_DNA is not None:
-            self.threshold_stop_y = self.parent.xpeak_DNA
+            self.threshold_stop_y = self.parent.xpeak_DNA * 0.85
         else:
             self.threshold_stop_y = -0.12
 
@@ -80,6 +98,43 @@ class PreprocessingDialog(QDialog):
         self.setup_ui()
         self.update_trace_display()
 
+    def _check_preprocessing_already_done(self):
+        """Check if preprocessing has already been done in the HDF5 file."""
+        hf_path = self.parent.parent.hdf_filepath
+        if not hf_path or not os.path.exists(hf_path):
+            return False
+
+        try:
+            with tb.open_file(hf_path, mode="r") as f:
+                if hasattr(f.root, "program_attributes"):
+                    pa = f.root.program_attributes._v_attrs
+                    return hasattr(pa, "processed") and pa.processed
+        except Exception as e:
+            print(f"Error checking preprocessing status: {e}")
+        return False
+
+    def _ask_reprocessing_confirmation(self):
+        """Ask user if they want to re-process data that has already been preprocessed."""
+        msg_box = QMessageBox(self)
+        msg_box.setWindowTitle("Preprocessing Already Done")
+        msg_box.setText(
+            "This data has already been preprocessed.\n\n"
+            "Re-processing may overwrite existing peak structures and annotations.\n\n"
+            "Do you want to continue?"
+        )
+        msg_box.setIcon(QMessageBox.Icon.Warning)
+        msg_box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        msg_box.setDefaultButton(QMessageBox.StandardButton.No)
+
+        return msg_box.exec() == QMessageBox.StandardButton.Yes
+
+    def warning(self, msg):
+        """Display warning message."""
+        print("Warning:", msg)
+        QMessageBox.warning(self, "Warning", msg)
+
     def setup_ui(self):
         """Set up the user interface."""
         main_layout = QVBoxLayout(self)
@@ -90,6 +145,13 @@ class PreprocessingDialog(QDialog):
         # First column - Length-based groupbox
         self.length_group = QGroupBox("Length-based start/stop")
         length_layout = QVBoxLayout(self.length_group)
+
+        # ADd text line
+        length_explanation = QLabel(
+            "RECOMMENDED FOR NOISY MEASUREMENTS. \n"
+            "This method calculates start and stop points based on a fixed number of points from the start and end of the trace."
+        )
+        length_layout.addWidget(length_explanation)
 
         length_row = QHBoxLayout()
         length_row.addWidget(QLabel("Number of points (start/end):"))
@@ -291,9 +353,9 @@ class PreprocessingDialog(QDialog):
         """
 
     def add_threshold_visualization(
-        self, trace, start_idx, stop_idx, walking_start, walking_stop
+        self, trace, start_idx, stop_idx, search_start, search_stop
     ):
-        """Add visualization for threshold-based calculation including walking paths."""
+        """Add visualization for threshold-based calculation including search paths."""
         # Get parameters
         start_thresh_y = float(self.threshold_start_y_input.text())
         stop_thresh_y = float(self.threshold_stop_y_input.text())
@@ -375,10 +437,9 @@ class PreprocessingDialog(QDialog):
             self.trace_plot.setXRange(x_range[0], extended_x_max)
 
         # Color the walking paths
-        if walking_start is not None:
-            start_x = int(self.threshold_start_x_input.text())
-            start_path_x = np.arange(walking_start, start_x + 1)
-            start_path_y = trace[walking_start : start_x + 1]
+        if search_start is not None:
+            start_path_x = np.arange(start_idx, search_start + 1)
+            start_path_y = trace[start_idx : search_start + 1]
             self.trace_plot.plot(
                 start_path_x,
                 start_path_y,
@@ -386,12 +447,9 @@ class PreprocessingDialog(QDialog):
                 name="Start walking path",
             )
 
-        if walking_stop is not None:
-            stop_x = int(self.threshold_stop_x_input.text())
-            stop_start_idx = len(trace) - stop_x - 1  # Starting position for walking
-            # Show the walking path from the found stop position to the end
-            stop_path_x = np.arange(walking_stop, len(trace))
-            stop_path_y = trace[walking_stop : len(trace)]
+        if search_stop is not None:
+            stop_path_x = np.arange(stop_idx, search_stop + 1)
+            stop_path_y = trace[stop_idx : search_stop + 1]
             self.trace_plot.plot(
                 stop_path_x,
                 stop_path_y,
@@ -443,16 +501,16 @@ class PreprocessingDialog(QDialog):
             current_trace = self.parent.raw_traces_mem[self.current_trace_idx]
 
             # Calculate start/stop using threshold-based method (similar to tab4)
-            start_idx, walking_start = self.calculate_threshold_start(
+            start_idx, search_start = self.parent.calculate_threshold_start(
                 current_trace, x_start, y_thresh_start, x_min
             )
-            stop_idx, walking_stop = self.calculate_threshold_stop(
+            stop_idx, search_stop = self.parent.calculate_threshold_stop(
                 current_trace, x_stop, y_thresh_stop
             )
 
             self.add_start_stop_visualization(start_idx, stop_idx, "Threshold")
             self.add_threshold_visualization(
-                current_trace, start_idx, stop_idx, walking_start, walking_stop
+                current_trace, start_idx, stop_idx, search_start, search_stop
             )
 
             # Track that threshold-based method was used last and enable apply button
@@ -462,32 +520,6 @@ class PreprocessingDialog(QDialog):
 
         except ValueError:
             self.parent.warning("Invalid numeric input.")
-
-    def calculate_threshold_start(self, trace, x_start, y_thresh, x_min):
-        """Calculate start index using threshold method."""
-        # START: walk backward from x_start to 0 (same as tab4)
-        i = x_start
-        while i >= 0 and i < len(trace):
-            if trace[i] > y_thresh:
-                if x_min is not None and i < x_min:
-                    i = x_min
-                break
-            i -= 1
-        walking_idx = max(i, 0)
-
-        return walking_idx, walking_idx
-
-    def calculate_threshold_stop(self, trace, x_stop, y_thresh):
-        """Calculate stop index using threshold method."""
-        # STOP: walk backward from len - x_stop - 1 (same as tab4)
-        i = len(trace) - x_stop - 1
-        while i >= 0:
-            if trace[i] < y_thresh:
-                break
-            i -= 1
-        walking_idx = max(i, 0)
-
-        return walking_idx, walking_idx
 
     def prev_trace(self):
         """Navigate to previous trace."""
@@ -555,9 +587,11 @@ class PreprocessingDialog(QDialog):
         self.parent.metadata_df = pd.DataFrame()
 
         # Run processing pipeline
-        self.parent.filter_cut_normalize_stretch()
+        if not self.parent.filter_cut_normalize_stretch():
+            return
         self.parent.get_event_metadata()
-        self.parent.write_data_to_hdf()
+        if not self.parent.write_data_to_hdf():
+            return
 
         # Close dialog
         self.accept()
@@ -581,7 +615,7 @@ class LoadAndHistPyQtGraph(QWidget):
         self.parent = parent
 
         # In-memory data
-        self.raw_traces_mem = deque()
+        self.raw_traces_mem = []
         self.rawfilelengths = []
         self.numfiles = 0
         self.file_names = []
@@ -598,8 +632,6 @@ class LoadAndHistPyQtGraph(QWidget):
 
         # Processed data arrays
         self.filtered_mem = None
-        self.cut_mem = None
-        self.norm_mem = None
         self.stretch_mem = None
 
         # UI components
@@ -622,8 +654,17 @@ class LoadAndHistPyQtGraph(QWidget):
 
         # Main controls in one row
         self.btn_load_data = QPushButton("Load Data")
-        self.btn_load_data.clicked.connect(self.on_load_data_clicked)
+        self.btn_load_data.clicked.connect(lambda: self.on_load_data_clicked(tdms=True))
         controls_layout.addWidget(self.btn_load_data)
+
+        """
+        # hdf5 loading button for max custom hdf5 loading 
+        self.btn_load_data_hdf5 = QPushButton("Load Data (hdf5)")
+        self.btn_load_data_hdf5.clicked.connect(
+            lambda: self.on_load_data_clicked(tdms=False)
+        )
+        controls_layout.addWidget(self.btn_load_data_hdf5)
+        """
 
         self.btn_threshold = QPushButton(
             f"Event duration limit: {self.threshold}\n(click to change)"
@@ -720,79 +761,37 @@ class LoadAndHistPyQtGraph(QWidget):
         """Connect additional events if needed."""
         pass
 
-    def on_load_data_clicked(self):
-        """Load .tdms files from a folder and create histograms."""
-        folder = QFileDialog.getExistingDirectory(None, "Open TDMS Folder")
-        if not folder:
-            return
-
-        self.datapath = folder
-        self.parent.datapath = folder
-        tdms_files = glob.glob(os.path.join(folder, "*.tdms"))
-
-        if not tdms_files:
-            self.warning("No TDMS files found in the selected folder.")
-            return
-
-        # Filter out unwanted files
-        filtered_files = [
-            f
-            for f in tdms_files
-            if "Timed events.tdms" not in f and "Multicolumn.tdms" not in f
-        ]
-
-        self.file_names = filtered_files
-        self.numfiles = len(filtered_files)
-
-        # Initialize data containers
-        self.raw_traces_mem = deque(maxlen=self.numfiles)
-        self.rawfilelengths.clear()
-
-        # Progress tracking
-        print(f"Loading {self.numfiles} files...")
-
-        # Create PyQt progress dialog
-        progress_dialog = QProgressDialog(
-            "Loading TDMS files...", "Cancel", 0, self.numfiles, self
+    def on_load_data_clicked(self, tdms=True):
+        loaded = (
+            self.on_load_data_tdms_clicked()
+            if tdms
+            else self.on_load_data_hdf_clicked()
         )
-        progress_dialog.setWindowTitle("Loading Progress")
-        progress_dialog.setModal(True)
-        progress_dialog.show()
+        if not loaded:
+            return
 
-        # Load TDMS files
-        for nf, fp in enumerate(filtered_files):
-            try:
-                td = TdmsFile.read(fp)
-                for group in td.groups():
-                    for channel in group.channels():
-                        arr = channel[:]
-                        mean = np.mean(arr[:100])
-                        arr -= mean
-                        self.raw_traces_mem.append(arr)
-                        self.rawfilelengths.append(len(arr))
-                        break
-                    break
-            except Exception as e:
-                print(f"Error loading {fp}: {e}")
-                continue
-
-            # Update progress dialog
-            progress_dialog.setValue(nf + 1)
-            progress_dialog.setLabelText(
-                f"Loading file {nf + 1}/{self.numfiles}: {os.path.basename(fp)}"
+        valid_pairs = [
+            (arr, length)
+            for arr, length in zip(self.raw_traces_mem, self.rawfilelengths)
+            if (
+                isinstance(arr, np.ndarray)
+                and arr.ndim == 1
+                and length is not None
+                and not np.isnan(length)
+                and length > 0
             )
-            QApplication.processEvents()  # Keep UI responsive
+        ]
+        if not valid_pairs:
+            self.raw_traces_mem = []
+            self.rawfilelengths = []
+            self.numfiles = 0
+            self.data_loaded = False
+            self.warning("No valid one-dimensional traces were loaded.")
+            return
 
-            # Check if user cancelled
-            if progress_dialog.wasCanceled():
-                print("Loading cancelled by user")
-                break
-
-            if (nf + 1) % 100 == 0 or (nf + 1) == self.numfiles:
-                print(f"Loaded {nf + 1}/{self.numfiles} files")
-
-        # Close progress dialog
-        progress_dialog.close()
+        self.raw_traces_mem = [arr for arr, _ in valid_pairs]
+        self.rawfilelengths = [length for _, length in valid_pairs]
+        self.numfiles = len(self.raw_traces_mem)
 
         self.data_loaded = True
         print(f"Successfully loaded {len(self.raw_traces_mem)} traces.")
@@ -810,9 +809,133 @@ class LoadAndHistPyQtGraph(QWidget):
         self.plot_duration_histogram()
         self.plot_allpoints_histogram()
 
+    def on_load_data_tdms_clicked(self):
+        """Load .tdms files from a folder and create histograms."""
+        folder = QFileDialog.getExistingDirectory(None, "Open TDMS Folder")
+        if not folder:
+            return False
+
+        self.datapath = folder
+        self.parent.datapath = folder
+        tdms_files = glob.glob(os.path.join(folder, "*.tdms"))
+
+        if not tdms_files:
+            self.warning("No TDMS files found in the selected folder.")
+            return False
+
+        # Filter out unwanted files
+        filtered_files = [
+            f
+            for f in tdms_files
+            if "Timed events.tdms" not in f and "Multicolumn.tdms" not in f
+        ]
+
+        self.file_names = filtered_files
+        self.numfiles = len(filtered_files)
+
+        # Initialize data containers without repeated list growth.
+        self.raw_traces_mem = [None] * self.numfiles
+        self.rawfilelengths = [0] * self.numfiles
+
+        # Progress tracking
+        print(f"Loading {self.numfiles} files...")
+
+        # Create PyQt progress dialog
+        progress_dialog = QProgressDialog(
+            "Loading TDMS files...", "Cancel", 0, self.numfiles, self
+        )
+        progress_dialog.setWindowTitle("Loading Progress")
+        progress_dialog.setModal(True)
+        progress_dialog.show()
+
+        # Load TDMS files
+        cancelled = False
+        for nf, fp in enumerate(filtered_files):
+            try:
+                td = TdmsFile.read(fp)
+                for group in td.groups():
+                    for channel in group.channels():
+                        arr = channel[:]
+                        median = np.median(arr[:50])
+                        if median > -0.05:
+                            arr -= median
+                        self.raw_traces_mem[nf] = arr
+                        self.rawfilelengths[nf] = len(arr)
+                        break
+                    break
+            except Exception as e:
+                print(f"Error loading {fp}: {e}")
+                continue
+
+            # Update progress dialog
+            progress_dialog.setValue(nf + 1)
+            progress_dialog.setLabelText(
+                f"Loading file {nf + 1}/{self.numfiles}: {os.path.basename(fp)}"
+            )
+            QApplication.processEvents()  # Keep UI responsive
+
+            # Check if user cancelled
+            if progress_dialog.wasCanceled():
+                print("Loading cancelled by user")
+                cancelled = True
+                break
+
+            if (nf + 1) % 100 == 0 or (nf + 1) == self.numfiles:
+                print(f"Loaded {nf + 1}/{self.numfiles} files")
+
+        # Close progress dialog
+        progress_dialog.close()
+        if cancelled:
+            self.raw_traces_mem = []
+            self.rawfilelengths = []
+            self.numfiles = 0
+            return False
+        return True
+
+    def on_load_data_hdf_clicked(self):
+        """Load data from Max custom HDF5 file format and create histograms."""
+        hdf_file, _ = QFileDialog.getOpenFileName(
+            None, "Open HDF5 File", "", "HDF5 Files (*.h5 *.hdf5)"
+        )
+        if not hdf_file:
+            return False
+        folder = os.path.dirname(hdf_file)
+        self.datapath = folder
+        self.parent.datapath = folder
+        # load the inidvidual traces which are stored in  current_data group
+        try:
+            with tb.open_file(hdf_file, mode="r") as f:
+                if hasattr(f.root, "current_data"):  #
+                    trace_names = []
+                    trace_ids = []
+                    for node in f.root.current_data._f_list_nodes():
+                        match = re.search(r"_(\d+)$", node._v_name)
+                        if match and getattr(node, "ndim", None) == 1:
+                            trace_names.append(node._v_name)
+                            trace_ids.append(int(match.group(1)))
+                    # sort the trace names based on the extracted IDs
+                    trace_names = [
+                        name for _, name in sorted(zip(trace_ids, trace_names))
+                    ]
+                    self.raw_traces_mem = [
+                        f.root.current_data._f_get_child(name)[:]
+                        for name in trace_names
+                    ]
+                    self.rawfilelengths = [len(arr) for arr in self.raw_traces_mem]
+                    self.numfiles = len(self.raw_traces_mem)
+                    print(f"Successfully loaded {self.numfiles} traces from HDF5.")
+                else:
+                    self.warning("No 'current_data' group found in the HDF5 file.")
+                    return False
+        except Exception as e:
+            self.warning(f"Error loading HDF5 file: {e}")
+            return False
+        return bool(self.raw_traces_mem)
+
     def plot_duration_histogram(self):
         """Plot the event duration histogram."""
-        if not self.rawfilelengths:
+        if not hasattr(self, "rawfilelengths") or len(self.rawfilelengths) == 0:
+            print("No file length data available for histogram.")
             return
 
         self.duration_plot.clear()
@@ -845,58 +968,86 @@ class LoadAndHistPyQtGraph(QWidget):
         self.duration_plot.addItem(self.threshold_line)
 
         # Set axis range
-        self.duration_plot.setXRange(0.5 * min(self.rawfilelengths), 5000)
+        self.duration_plot.setXRange(
+            0.5 * min(self.rawfilelengths), 1.5 * self.threshold
+        )
         self.duration_plot.getPlotItem().setTitle(
             "Event duration Histogram (including padding)"
         )
+        # save histogram data to hdf5 file for faster replotting if hdf5 file is written already
+        if hasattr(self.parent, "hdf_filepath") and self.parent.hdf_filepath:
+            self.write_duration_data_to_hdf()
 
-    def plot_allpoints_histogram(self):
+    def plot_allpoints_histogram(self, use_existing_data=False):
         """Plot the all points histogram."""
-        if not self.raw_traces_mem:
-            return
-        self.allpoints_plot.clear()
-        # Concatenate all data points
-        allpoints = np.concatenate(self.raw_traces_mem)
-
-        # Create histogram
-        bins = np.linspace(-1, 0.1, 100)
-        hist, bin_edges = np.histogram(allpoints, bins=bins)
-
-        # Find DNA peak automatically (maximum bin value for data < -0.08)
-        if not hasattr(self, "dna_line") or self.xpeak_DNA is None:
-            # Find bins that correspond to values < -0.08
-            bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-            mask_dna_region = bin_centers < -0.08
-
-            if np.any(mask_dna_region):
-                # Find the bin with maximum count in the DNA region
-                hist_dna_region = hist[mask_dna_region]
-                bin_centers_dna = bin_centers[mask_dna_region]
-
-                if len(hist_dna_region) > 0 and np.max(hist_dna_region) > 0:
-                    max_idx = np.argmax(hist_dna_region)
-                    self.xpeak_DNA = bin_centers_dna[max_idx]
-
-                    # Update button text
-                    self.btn_dna_level.setText(
-                        f"DNA Level (I0): {self.xpeak_DNA:.4f}\n(click to change)"
-                    )
-                    print(f"Automatic DNA level set to: {self.xpeak_DNA:.4f}")
-
-        # Filter out zero values for log scale
-        nonzero_mask = hist > 0
-        x_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-        bin_width = bin_edges[1] - bin_edges[0]  # Uniform bin width
-
-        # Handle log scale properly - replace zeros with small values
-        hist_filtered = hist.copy().astype(float)
-        if np.any(nonzero_mask):
-            min_nonzero = np.min(hist[nonzero_mask])
-            hist_filtered[hist == 0] = min_nonzero / 100  # Much smaller than minimum
+        if (
+            use_existing_data
+            and hasattr(self, "hist_filtered")
+            and hasattr(self, "x_centers")
+            and hasattr(self, "bin_width")
+        ):
+            # Use existing data
+            hist_filtered = self.hist_filtered
+            x_centers = self.x_centers
+            bin_width = np.float64(self.bin_width)
         else:
-            hist_filtered[hist == 0] = 0.1
-        # print(hist_filtered)
-        # Create bar plot with proper width
+            if not hasattr(self, "raw_traces_mem") or len(self.raw_traces_mem) == 0:
+                # raise warning if no data is loaded
+                self.warning("No data loaded. Please load TDMS files first.")
+                return
+            self.allpoints_plot.clear()
+            # Concatenate all data points
+            allpoints = np.concatenate(self.raw_traces_mem)
+
+            # Create histogram
+            bins = np.linspace(-1, 0.1, 100)
+            hist, bin_edges = np.histogram(allpoints, bins=bins)
+
+            # Find DNA peak automatically (maximum bin value for data < -0.08)
+            if not hasattr(self, "dna_line") or self.xpeak_DNA is None:
+                # Find bins that correspond to values < -0.08
+                bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+                mask_dna_region = bin_centers < -0.08
+
+                if np.any(mask_dna_region):
+                    # Find the bin with maximum count in the DNA region
+                    hist_dna_region = hist[mask_dna_region]
+                    bin_centers_dna = bin_centers[mask_dna_region]
+
+                    if len(hist_dna_region) > 0 and np.max(hist_dna_region) > 0:
+                        max_idx = np.argmax(hist_dna_region)
+                        self.xpeak_DNA = bin_centers_dna[max_idx]
+
+                        # Update button text
+                        self.btn_dna_level.setText(
+                            f"DNA Level (I0): {self.xpeak_DNA:.4f}\n(click to change)"
+                        )
+                        print(f"Automatic DNA level set to: {self.xpeak_DNA:.4f}")
+
+            # Filter out zero values for log scale
+            nonzero_mask = hist > 0
+            x_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+            bin_width = np.float64(bin_edges[1] - bin_edges[0])  # Uniform bin width
+
+            # Handle log scale properly - replace zeros with small values
+            hist_filtered = hist.copy().astype(float)
+            if np.any(nonzero_mask):
+                min_nonzero = np.min(hist[nonzero_mask])
+                hist_filtered[hist == 0] = (
+                    min_nonzero / 100
+                )  # Much smaller than minimum
+            else:
+                hist_filtered[hist == 0] = 0.1
+
+            self.hist_filtered = hist_filtered  # Store for potential future use
+            self.x_centers = x_centers  # Store for potential future use
+            self.bin_width = bin_width  # Store for potential future use
+            # check if hdf5 file is written already, if not skip
+            if hasattr(self.parent, "hdf_filepath") and self.parent.hdf_filepath:
+                self.write_histogram_data_to_hdf(
+                    overwrite=True
+                )  # Save to HDF5 for faster replotting
+
         bg = pg.BarGraphItem(
             x=x_centers,
             height=hist_filtered,
@@ -905,7 +1056,7 @@ class LoadAndHistPyQtGraph(QWidget):
             brush="lightgreen",
         )
         self.allpoints_plot.addItem(bg)
-
+        print("finished plotting all points histogram")
         # Set axis properties and title
         self.allpoints_plot.getPlotItem().setTitle("All Points Histogram", color="k")
         # Set log scale using the ViewBox method
@@ -921,6 +1072,9 @@ class LoadAndHistPyQtGraph(QWidget):
 
         # Set x-axis range
         self.allpoints_plot.setXRange(-0.5, 0.1)
+
+        # save x_centers, hist_filtered, and bin_width for faster replotting into hdf5 file
+        # create histogram_data in program attributes if it doesn't exist
 
         # Add DNA level line if automatically detected
         if self.xpeak_DNA is not None and not hasattr(self, "dna_line_added"):
@@ -968,6 +1122,7 @@ class LoadAndHistPyQtGraph(QWidget):
     def detect_dna_peak(self, xval):
         """Set DNA peak to clicked value and add visual indicator."""
         self.xpeak_DNA = xval
+        self.persist_dna_level()
         self.dna_line_added = True  # Mark that DNA line has been added
 
         # Remove existing DNA and I0 lines
@@ -1031,6 +1186,7 @@ class LoadAndHistPyQtGraph(QWidget):
         )
         if ok:
             self.xpeak_DNA = val
+            self.persist_dna_level()
             self.btn_dna_level.setText(
                 f"DNA Level (I0): {self.xpeak_DNA:.4f}\n(click to change)"
             )
@@ -1040,6 +1196,36 @@ class LoadAndHistPyQtGraph(QWidget):
                 self.dna_line.setValue(self.xpeak_DNA)
             else:
                 self.detect_dna_peak(self.xpeak_DNA)
+
+    def persist_dna_level(self):
+        """
+        Preserve the originally saved DNA level and write the current DNA level.
+
+        Existing files with only ``xpeak_DNA`` are migrated on first use:
+        that value becomes ``initial_xpeak_DNA`` before ``xpeak_DNA`` is updated.
+        """
+        hf_path = getattr(self.parent, "hdf_filepath", None)
+        if not hf_path or not os.path.exists(hf_path) or self.xpeak_DNA is None:
+            return
+
+        try:
+            with tb.open_file(hf_path, mode="a") as f:
+                if not hasattr(f.root, "program_attributes"):
+                    prog_grp = f.create_group(
+                        "/", "program_attributes", "Program Metadata"
+                    )
+                else:
+                    prog_grp = f.root.program_attributes
+
+                attributes = prog_grp._v_attrs
+                if not hasattr(attributes, "initial_xpeak_DNA"):
+                    if hasattr(attributes, "xpeak_DNA"):
+                        attributes.initial_xpeak_DNA = attributes.xpeak_DNA
+                    else:
+                        attributes.initial_xpeak_DNA = self.xpeak_DNA
+                attributes.xpeak_DNA = self.xpeak_DNA
+        except Exception as exc:
+            self.warning(f"Failed to save the DNA level: {exc}")
 
     def open_num_points_dialog(self):
         """Open dialog to manually set number of points for start/end."""
@@ -1085,23 +1271,11 @@ class LoadAndHistPyQtGraph(QWidget):
         self.preprocessing_dialog.exec()
 
     def filter_cut_normalize_stretch(self, offsetlength=250):
-        """
-        Create 4 processed arrays:
-        - filtered_mem: traces filtered by length threshold
-        - cut_mem: traces with event regions isolated
-        - norm_mem: normalized traces
-        - stretch_mem: traces resampled to uniform length
-        """
+        """Build stretched traces and metadata in one pass."""
         N = self.numfiles
         th = self.threshold
+        self.stretch_mem = np.full((N, th), np.nan, dtype=np.float32)
 
-        # Initialize arrays
-        self.filtered_mem = np.zeros((N, th), dtype=np.float32)
-        self.cut_mem = np.zeros((N, th), dtype=np.float32)
-        self.norm_mem = np.zeros((N, th), dtype=np.float32)
-        self.stretch_mem = np.zeros((N, th), dtype=np.float32)
-
-        # Initialize metadata
         columns = [
             "category",
             "Event duration (us)",
@@ -1113,18 +1287,15 @@ class LoadAndHistPyQtGraph(QWidget):
             "stop",
             "cut_start",
         ]
-
         self.metadata_df = pd.DataFrame(
             data=np.nan, index=range(self.numfiles), columns=columns
         )
 
-        eventlength = getattr(
-            self, "processing_method", "Duration length"
-        )  # Default event length type
+        eventlength = getattr(self, "processing_method", "Duration length")
+        self.processing_method = eventlength
+        self.filtered_mem = np.full((N, th), np.nan, dtype=np.float32)
 
         print(f"Processing {self.numfiles} traces...")
-
-        # Create PyQt progress dialog for preprocessing
         progress_dialog = QProgressDialog(
             "Pre-processing traces...", "Cancel", 0, self.numfiles, self
         )
@@ -1132,94 +1303,142 @@ class LoadAndHistPyQtGraph(QWidget):
         progress_dialog.setModal(True)
         progress_dialog.show()
 
-        # Process each trace
         for i, arr in enumerate(self.raw_traces_mem):
             if len(arr) < th:
-                copy_len = len(arr)
-                self.filtered_mem[i, :copy_len] = arr[:copy_len]
-                self.metadata_df.loc[i, "category"] = 0
-                if eventlength == "Duration length":
-                    firstpoint = self.numpoints_start_end
-                    lastpoint = copy_len - self.numpoints_start_end
-                elif eventlength == "Threshold":
-                    firstpoint, lastpoint = self.calculate_threshold_cutoff(arr)
-                elif eventlength == "DNA level":
-                    firstpoint, lastpoint, cutoff = self.find_cutoff_pos(arr)
-                elif eventlength == "convolution":
-                    firstpoint, lastpoint = misc.find_local_extrema_indices(arr)
-
-                # Ensure valid cut region
-                if (
-                    lastpoint is None
-                    or firstpoint is None
-                    or lastpoint <= firstpoint
-                    or eventlength == "eventfinder"
-                ):
-                    lastpoint = copy_len - offsetlength
-                    firstpoint = offsetlength
-
-                length = lastpoint - firstpoint
-
-                if length > 30:
-                    # Extract and process trace segment
-                    trace = arr[firstpoint:lastpoint]
-
-                    # Store metadata
-                    self.metadata_df.loc[i, "start"] = firstpoint
-                    self.metadata_df.loc[i, "cut_start"] = firstpoint
-                    self.metadata_df.loc[i, "stop"] = lastpoint
-                    self.metadata_df.loc[i, "fulllength"] = copy_len
-                    self.metadata_df.loc[i, "Event duration (us)"] = length
-
-                    # Pad trace to threshold length
-                    trace_pad = np.pad(trace, (0, th - len(trace)))
-                    self.cut_mem[i] = trace_pad
-
-                    # Stretch trace to uniform length
-                    x = np.linspace(0, 1, len(trace))
-                    xnew = np.linspace(0, 1, th)
-                    trace_stretch = np.interp(xnew, x, trace)
-                    self.stretch_mem[i] = trace_stretch
-
-                    # Normalize by DNA level
-                    if self.xpeak_DNA and self.xpeak_DNA != 0:
-                        self.norm_mem[i] = trace_stretch / (-self.xpeak_DNA)
-                    else:
-                        self.norm_mem[i] = trace_stretch
-
-                    self.metadata_df.loc[i, "category"] = 0
+                self.filtered_mem[i, : len(arr)] = arr
+                self.filtered_mem[i, len(arr) :] = np.zeros(th - len(arr))
+                start_idx, stop_idx = self.calculate_event_bounds(arr, eventlength)
+                if self._is_valid_event_bounds(start_idx, stop_idx, len(arr)):
+                    self._store_processed_event(i, arr, start_idx, stop_idx)
                 else:
-                    # Mark as preprocessing problem
-                    self.filtered_mem[i] = np.NaN
-                    self.cut_mem[i] = np.NaN
-                    self.norm_mem[i] = np.NaN
-                    self.stretch_mem[i] = np.NaN
                     self.metadata_df.loc[i, "category"] = 12
-                    self.cat12_flag = True
+                    self._mark_processing_problem(i)
             else:
-                # Mark as filtered out
-                self.filtered_mem[i] = np.NaN
-                self.cut_mem[i] = np.NaN
-                self.norm_mem[i] = np.NaN
-                self.stretch_mem[i] = np.NaN
                 self.metadata_df.loc[i, "category"] = 11
+                self._mark_filtered_event(i)
 
-            # Update progress dialog
             progress_dialog.setValue(i + 1)
             progress_dialog.setLabelText(f"Processing trace {i + 1}/{self.numfiles}")
-            QApplication.processEvents()  # Keep UI responsive
+            QApplication.processEvents()
 
-            # Check if user cancelled
             if progress_dialog.wasCanceled():
                 print("Pre-processing cancelled by user")
-                break
+                progress_dialog.close()
+                return False
 
             if (i + 1) % 100 == 0 or (i + 1) == self.numfiles:
                 print(f"Processed {i + 1}/{self.numfiles} traces")
 
-        # Close progress dialog
         progress_dialog.close()
         print("Pre-processing completed!")
+        return True
+
+    def calculate_threshold_start(self, trace, x_start, y_thresh, x_min):
+        """Calculate start index using threshold method."""
+        # START: walk backward from the requested index until the cutoff is crossed.
+        search_start = min(max(x_start, 0), len(trace) - 1)
+        i = search_start
+        while i >= 0 and i < len(trace):
+            try:
+                if trace[i] > y_thresh:
+                    if x_min is not None and i < x_min:
+                        i = x_min
+                    break
+                i -= 1
+            except IndexError:
+                break
+        start_idx = max(i, 0)
+
+        return start_idx, search_start
+
+    def calculate_threshold_stop(self, trace, x_stop, y_thresh):
+        """Calculate stop index using threshold method."""
+        # STOP: walk backward from the requested position until the cutoff is crossed.
+        search_start = max(len(trace) - x_stop - 1, 0)
+        i = search_start
+        while i >= 0:
+            try:
+                if trace[i] < y_thresh:
+                    break
+                i -= 1
+            except IndexError:
+                break
+        stop_idx = max(i, 0)
+
+        return stop_idx, search_start
+
+    def calculate_event_bounds(self, trace, eventlength=None):
+        """Return the selected start/stop indices for a trace."""
+        method = eventlength or getattr(self, "processing_method", "Duration length")
+
+        if method == "Threshold":
+            x_start = getattr(self, "threshold_start_x", 275)
+            y_thresh_start = getattr(self, "threshold_start_y", -0.005)
+            x_min = getattr(self, "threshold_start_xmin", None)
+            x_stop = getattr(self, "threshold_stop_x", 0)
+            y_thresh_stop = getattr(self, "threshold_stop_y", -0.12)
+            start_idx, _ = self.calculate_threshold_start(
+                trace, x_start, y_thresh_start, x_min
+            )
+            stop_idx, _ = self.calculate_threshold_stop(trace, x_stop, y_thresh_stop)
+            return start_idx, stop_idx
+
+        if method == "Duration length":
+            points = int(getattr(self, "numpoints_start_end", 250))
+            return points, len(trace) - points
+
+        if method == "DNA level":
+            start_idx, stop_idx, *_ = self.find_cutoff_pos(trace)
+            return start_idx, stop_idx
+
+        if method == "convolution":
+            start_idx, stop_idx = misc.find_local_extrema_indices(trace)
+            return start_idx, stop_idx
+
+        points = int(getattr(self, "numpoints_start_end", 250))
+        return points, len(trace) - points
+
+    def _is_valid_event_bounds(self, start_idx, stop_idx, trace_len):
+        return (
+            start_idx is not None
+            and stop_idx is not None
+            and 0 <= start_idx < stop_idx <= trace_len
+        )
+
+    def _store_processed_event(self, row_idx, trace, start_idx, stop_idx):
+        event_trace = trace[start_idx:stop_idx]
+        stretched = np.interp(
+            np.linspace(0, 1, self.threshold),
+            np.linspace(0, 1, len(trace)),
+            trace,
+        ).astype(np.float32)
+        # fill the filtered memory arrays with zero at the end to
+        # ensure t-SNE works
+        self.stretch_mem[row_idx] = stretched
+        self.metadata_df.loc[row_idx, "category"] = 0
+        self.metadata_df.loc[row_idx, "start"] = start_idx
+        self.metadata_df.loc[row_idx, "cut_start"] = start_idx
+        self.metadata_df.loc[row_idx, "stop"] = stop_idx
+        self.metadata_df.loc[row_idx, "fulllength"] = len(trace)
+        self.metadata_df.loc[row_idx, "Event duration (us)"] = stop_idx - start_idx
+        self.metadata_df.loc[row_idx, "Mean event current (nA)"] = float(
+            event_trace.mean()
+        )
+        self.metadata_df.loc[row_idx, "Peak current value (nA)"] = float(
+            event_trace.min()
+        )
+        self.metadata_df.loc[row_idx, "Event charge deficit (fC)"] = float(
+            -(stop_idx - start_idx) * event_trace.mean()
+        )
+
+    def _mark_filtered_event(self, row_idx):
+        self.filtered_mem[row_idx] = np.nan
+        self.stretch_mem[row_idx] = np.nan
+
+    def _mark_processing_problem(self, row_idx):
+        self.filtered_mem[row_idx] = np.nan
+        self.stretch_mem[row_idx] = np.nan
+        self.cat12_flag = True
 
     def find_cutoff_pos(self, trace, cutoff_perc=0.75):
         """Find cutoff positions in the trace."""
@@ -1269,148 +1488,296 @@ class LoadAndHistPyQtGraph(QWidget):
         return start_idx, stop_idx
 
     def get_event_metadata(self):
-        """Compute statistics for each trace and store in metadata."""
-        self.build_event_statistics()
+        """Metadata is generated during preprocessing; keep compatibility."""
+        return self.metadata_df
 
     def build_event_statistics(self):
-        """Build event statistics from processed traces."""
-        category_array = self.metadata_df["category"]
-
-        for i, cat in enumerate(category_array):
-            if cat not in [11, 12]:  # Skip filtered and problem traces
-                if pd.isna(self.metadata_df.loc[i, "Event duration (us)"]):
-                    continue
-
-                length = int(self.metadata_df.loc[i, "Event duration (us)"])
-                cut_trace = self.cut_mem[i, :length]
-
-                if np.isnan(cut_trace).any():
-                    continue
-
-                mean_current = cut_trace.mean()
-                peak_current = cut_trace.min()
-                ecd = -length * mean_current
-
-                self.metadata_df.loc[i, "Mean event current (nA)"] = mean_current
-                self.metadata_df.loc[i, "Peak current value (nA)"] = peak_current
-                self.metadata_df.loc[i, "Event charge deficit (fC)"] = ecd
+        """Compatibility shim; statistics are already computed in preprocessing."""
+        return self.metadata_df
 
     def write_data_to_hdf(self):
-        """Write all processed data to HDF5 file."""
+        """Write raw traces, filtered traces, stretched traces, metadata, and attributes to HDF5."""
         hf_path = self.parent.hdf_filepath
         if not hf_path:
             self.warning("No HDF file path set. Can't save.")
-            return
+            return False
 
         try:
-            # Write raw traces
-            with tb.open_file(hf_path, mode="a") as f:
-                # Create trace_data group
-                if not hasattr(f.root, "trace_data"):
-                    f.create_group("/", "trace_data", "Trace Data")
-                trace_data_grp = f.root.trace_data
+            self.write_raw_traces_to_hdf(hf_path)
+            self.write_filtered_traces_to_hdf(hf_path)
+            self.write_stretched_traces_to_hdf(hf_path)
+            self.write_metadata_to_hdf(hf_path)
+            self.analysis_params()
+            self.write_program_attributes_to_hdf(hf_path)
 
-                # Raw traces subgroup
-                if not hasattr(trace_data_grp, "raw_traces"):
-                    raw_grp = f.create_group(trace_data_grp, "raw_traces", "Raw Traces")
-                else:
-                    raw_grp = trace_data_grp.raw_traces
+            self.write_histogram_data_to_hdf()
+            self.write_duration_data_to_hdf()
+            print("Data successfully written to HDF.")
+            self.parent.unlock_tabs()
+            # grey out the "Load Data" button to indicate that data has been loaded
+            self.btn_load_data.setEnabled(False)
+            self.parent.load_button.setEnabled(False)
+            return True
 
-                # Write each raw trace
-                for i, arr in enumerate(self.raw_traces_mem):
-                    ds_name = f"trace_{i}"
-                    if hasattr(raw_grp, ds_name):
-                        f.remove_node(raw_grp, ds_name)
+        except Exception as e:
+            self.warning(f"Failed to write data to HDF: {e}")
+            return False
 
+    def write_raw_traces_to_hdf(self, hf_path):
+        with tb.open_file(hf_path, mode="a") as f:
+            if not hasattr(f.root, "trace_data"):
+                f.create_group("/", "trace_data", "Trace Data")
+            trace_data_grp = f.root.trace_data
+
+            if not hasattr(trace_data_grp, "raw_traces"):
+                raw_grp = f.create_group(trace_data_grp, "raw_traces", "Raw Traces")
+            else:
+                raw_grp = trace_data_grp.raw_traces
+
+            for i, arr in enumerate(self.raw_traces_mem):
+                ds_name = f"trace_{i}"
+                if hasattr(raw_grp, ds_name):
+                    f.remove_node(raw_grp, ds_name)
+                try:
                     atom = tb.Atom.from_dtype(arr.dtype)
                     ds = f.create_carray(raw_grp, ds_name, atom, arr.shape)
                     ds[:] = arr
-
-                # Processed traces subgroup
-                if not hasattr(trace_data_grp, "processed_traces"):
-                    proc_grp = f.create_group(
-                        trace_data_grp, "processed_traces", "Processed Traces"
+                except Exception as e:
+                    print(
+                        f"Error occurred while creating carray for trace {i}: {e}. \n Trace data: {arr}\n Continuing with next trace."
                     )
-                else:
-                    proc_grp = trace_data_grp.processed_traces
 
-                # Write processed arrays
-                def write_2d_array(name, arr):
-                    if hasattr(proc_grp, name):
-                        f.remove_node(proc_grp, name)
+    def write_filtered_traces_to_hdf(self, hf_path):
+        with tb.open_file(hf_path, mode="a") as f:
+            if not hasattr(f.root, "trace_data"):
+                f.create_group("/", "trace_data", "Trace Data")
+            trace_data_grp = f.root.trace_data
 
-                    atom = tb.Atom.from_dtype(arr.dtype)
-                    filters = tb.Filters(complevel=5, complib="zlib")
-                    ds = f.create_carray(
-                        proc_grp, name, atom, arr.shape, filters=filters
-                    )
-                    ds[:] = arr
+            if not hasattr(trace_data_grp, "processed_traces"):
+                proc_grp = f.create_group(
+                    trace_data_grp, "processed_traces", "Processed Traces"
+                )
+            else:
+                proc_grp = trace_data_grp.processed_traces
 
-                write_2d_array("filtered_traces", self.filtered_mem)
-                write_2d_array("cut_traces", self.cut_mem)
-                write_2d_array("normalized_traces", self.norm_mem)
-                write_2d_array("stretched_traces", self.stretch_mem)
+            if hasattr(proc_grp, "length_filtered_traces"):
+                f.remove_node(proc_grp, "length_filtered_traces")
 
-            # Write metadata
-            store = pd.HDFStore(hf_path, mode="a")
+            atom = tb.Atom.from_dtype(self.filtered_mem.dtype)
+            filters = tb.Filters(complevel=5, complib="zlib")
+            ds = f.create_carray(
+                proc_grp,
+                "length_filtered_traces",
+                atom,
+                self.filtered_mem.shape,
+                filters=filters,
+            )
+            ds[:] = self.filtered_mem
+
+    def write_stretched_traces_to_hdf(self, hf_path):
+        with tb.open_file(hf_path, mode="a") as f:
+            if not hasattr(f.root, "trace_data"):
+                f.create_group("/", "trace_data", "Trace Data")
+            trace_data_grp = f.root.trace_data
+
+            if not hasattr(trace_data_grp, "processed_traces"):
+                proc_grp = f.create_group(
+                    trace_data_grp, "processed_traces", "Processed Traces"
+                )
+            else:
+                proc_grp = trace_data_grp.processed_traces
+
+            if hasattr(proc_grp, "stretched_length_filtered_traces"):
+                f.remove_node(proc_grp, "stretched_length_filtered_traces")
+
+            atom = tb.Atom.from_dtype(self.stretch_mem.dtype)
+            filters = tb.Filters(complevel=5, complib="zlib")
+            ds = f.create_carray(
+                proc_grp,
+                "stretched_length_filtered_traces",
+                atom,
+                self.stretch_mem.shape,
+                filters=filters,
+            )
+            ds[:] = self.stretch_mem
+
+    def write_metadata_to_hdf(self, hf_path):
+        with pd.HDFStore(hf_path, mode="a") as store:
             store.put(
                 "/trace_metadata/trace_metadata_table",
                 self.metadata_df,
                 format="table",
                 data_columns=True,
             )
-            store.close()
 
-            # Write program attributes
+    def write_program_attributes_to_hdf(self, hf_path):
+        with tb.open_file(hf_path, mode="a") as f:
+            if not hasattr(f.root, "program_attributes"):
+                prog_grp = f.create_group("/", "program_attributes", "Program Metadata")
+            else:
+                prog_grp = f.root.program_attributes
+
+            prog_grp._v_attrs.processed = True
+            prog_grp._v_attrs.numfiles = self.numfiles
+            prog_grp._v_attrs.threshold = self.threshold
+            prog_grp._v_attrs.sample_rate_khz = self.sample_rate_khz
+            if not hasattr(prog_grp._v_attrs, "initial_xpeak_DNA"):
+                if hasattr(prog_grp._v_attrs, "xpeak_DNA"):
+                    prog_grp._v_attrs.initial_xpeak_DNA = prog_grp._v_attrs.xpeak_DNA
+                else:
+                    prog_grp._v_attrs.initial_xpeak_DNA = self.xpeak_DNA
+            prog_grp._v_attrs.xpeak_DNA = self.xpeak_DNA
+
+            if self.file_names:
+                prog_grp._v_attrs.file_location = os.path.dirname(self.file_names[0])
+
+            cat_grp_name = "active_categories"
+            if hasattr(prog_grp, cat_grp_name):
+                f.remove_node(prog_grp, cat_grp_name, recursive=True)
+
+            cat_grp = f.create_group(prog_grp, cat_grp_name, "Active Categories")
+            categories = {"0": ["Unassigned", True], "11": ["Filtered", False]}
+            if self.cat12_flag:
+                categories["12"] = ["Pre-processing problems", False]
+
+            for cat_id, cat_properties in categories.items():
+                sub_grp = f.create_group(cat_grp, f"cat_{cat_id}", f"Category {cat_id}")
+                sub_grp._v_attrs.display_name = f"{cat_id}: {cat_properties[0]}"
+                sub_grp._v_attrs.active = cat_properties[1]
+
+    def write_duration_data_to_hdf(self, overwrite=False):
+        # save rawfilelengths as an attribute
+        with tb.open_file(self.parent.hdf_filepath, mode="a") as f:
+            if not hasattr(f.root.program_attributes, "histogram_data"):
+                f.create_group(f.root.program_attributes, "histogram_data")
+            hist_grp = f.root.program_attributes.histogram_data
+            self.rawfilelengths = np.array(self.rawfilelengths)
+            if not hasattr(hist_grp, "all_event_durations"):
+                ds = f.create_carray(
+                    hist_grp,
+                    "all_event_durations",
+                    tb.Atom.from_dtype(self.rawfilelengths.dtype),
+                    self.rawfilelengths.shape,
+                )
+                ds[:] = self.rawfilelengths
+
+    def write_histogram_data_to_hdf(self, overwrite=False):
+        hf_path = self.parent.hdf_filepath
+        # Write program attributes
+        try:
             with tb.open_file(hf_path, mode="a") as f:
                 if not hasattr(f.root, "program_attributes"):
-                    prog_grp = f.create_group(
-                        "/", "program_attributes", "Program Metadata"
+                    self.warning(
+                        "No program_attributes group found in HDF. Can't save histogram data."
                     )
+                    return
                 else:
                     prog_grp = f.root.program_attributes
-
-                # Store processing parameters
-                prog_grp._v_attrs.processed = True
-                prog_grp._v_attrs.numfiles = self.numfiles
-                prog_grp._v_attrs.threshold = self.threshold
-                prog_grp._v_attrs.sample_rate_khz = self.sample_rate_khz
-                prog_grp._v_attrs.xpeak_DNA = self.xpeak_DNA
-
-                if self.file_names:
-                    folder = os.path.dirname(self.file_names[0])
-                    prog_grp._v_attrs.file_location = folder
-
-                # Store category information
-                cat_grp_name = "active_categories"
-                if hasattr(prog_grp, cat_grp_name):
-                    f.remove_node(prog_grp, cat_grp_name, recursive=True)
-
-                cat_grp = f.create_group(prog_grp, cat_grp_name, "Active Categories")
-
-                categories = {"0": ["Unassigned", True], "11": ["Filtered", False]}
-                if self.cat12_flag:
-                    categories["12"] = ["Pre-processing problems", False]
-
-                for cat_id, cat_properties in categories.items():
-                    sub_grp = f.create_group(
-                        cat_grp, f"cat_{cat_id}", f"Category {cat_id}"
+                hist_grp_name = "histogram_data"
+                if not hasattr(prog_grp, hist_grp_name):
+                    hist_grp = f.create_group(prog_grp, hist_grp_name, "Histogram data")
+                else:
+                    # check if the attributes exist, if not, create them
+                    hist_grp = getattr(prog_grp, hist_grp_name)
+                # skip if the attributes already exist
+                # write x_centers, hist_filtered, as arrays, and bin_width as attribute
+                if not hasattr(hist_grp, "allpoints_bin_edges") or overwrite:
+                    if overwrite and hasattr(hist_grp, "allpoints_bin_edges"):
+                        f.remove_node(hist_grp, "allpoints_bin_edges")
+                    ds = f.create_carray(
+                        hist_grp,
+                        "allpoints_bin_edges",
+                        tb.Atom.from_dtype(self.x_centers.dtype),
+                        self.x_centers.shape,
                     )
-                    sub_grp._v_attrs.display_name = f"{cat_id}: {cat_properties[0]}"
-                    sub_grp._v_attrs.active = cat_properties[1]
-
-            print("Data successfully written to HDF.")
-            self.parent.unlock_tabs()
-
+                    ds[:] = self.x_centers
+                if not hasattr(hist_grp, "allpoints_hist_filtered") or overwrite:
+                    if overwrite and hasattr(hist_grp, "allpoints_hist_filtered"):
+                        f.remove_node(hist_grp, "allpoints_hist_filtered")
+                    ds = f.create_carray(
+                        hist_grp,
+                        "allpoints_hist_filtered",
+                        tb.Atom.from_dtype(self.hist_filtered.dtype),
+                        self.hist_filtered.shape,
+                    )
+                    ds[:] = self.hist_filtered
+                if not hasattr(hist_grp._v_attrs, "allpoints_bin_width") or overwrite:
+                    hist_grp._v_attrs.allpoints_bin_width = self.bin_width
         except Exception as e:
-            self.warning(f"Failed to write data to HDF: {e}")
+            self.warning(f"Failed to write histogram data to HDF: {e}")
+            print(f"Failed to write histogram data to HDF: {e}")
+
+    def load_histogram_data_from_hdf(self):
+        """Load histogram data from HDF file, following the same structure as write_histogram_data_to_hdf."""
+        try:
+            with tb.open_file(self.parent.hdf_filepath, mode="r") as f:
+                if hasattr(f.root, "program_attributes"):
+                    prog_grp = f.root.program_attributes
+                    hist_grp_name = "histogram_data"
+                    if hasattr(prog_grp, hist_grp_name):
+                        hist_grp = getattr(prog_grp, hist_grp_name)
+                        self.x_centers = hist_grp._f_get_child("allpoints_bin_edges")[:]
+                        self.hist_filtered = hist_grp._f_get_child(
+                            "allpoints_hist_filtered"
+                        )[:]
+                        self.bin_width = hist_grp._v_attrs.allpoints_bin_width
+                        print("Histogram data loaded from HDF.")
+                    else:
+                        print("No histogram group found in HDF.")
+                else:
+                    print("No program_attributes group found in HDF.")
+        except Exception as e:
+            self.warning(f"Failed to load histogram data from HDF: {e}")
+            print(f"Failed to load histogram data from HDF: {e}")
+
+    def analysis_params(self, datapath=None):
+        hf_path = self.parent.hdf_filepath
+        analysis_params_path = None
+        if datapath == None:
+            datapath = self.datapath
+        matches = glob.glob(os.path.join(datapath, "Analysis parameters*.dat"))
+        if matches:
+            # prefer the first .dat match (should already match by pattern)
+            for m in matches:
+                if m.lower().endswith(".dat"):
+                    analysis_params_path = m
+                    break
+        print(f"Found analysis parameters file: {analysis_params_path}")
+        # If found, open the HDF program_attributes group (create if needed) and load the 10 entries
+        if analysis_params_path and os.path.exists(analysis_params_path):
+            try:
+                af = pd.read_csv(analysis_params_path, sep="\t")
+                # get keys from first row and values from second row
+                keys = af.columns
+                values = af.iloc[0].values
+                with tb.open_file(hf_path, mode="a") as f:
+                    if not hasattr(f.root, "program_attributes"):
+                        prog_grp = f.create_group(
+                            "/", "program_attributes", "Program Metadata"
+                        )
+                    else:
+                        prog_grp = f.root.program_attributes
+
+                    if not hasattr(prog_grp, "eventfinder_analysis_parameters"):
+                        analysis_group = f.create_group(
+                            prog_grp,
+                            "eventfinder_analysis_parameters",
+                            "Eventfinder Analysis Parameters",
+                        )
+                    else:
+                        analysis_group = prog_grp.eventfinder_analysis_parameters
+                    for nk, k in enumerate(keys):
+                        analysis_group._v_attrs[k] = values[nk]
+            except Exception as e:
+                print(
+                    f"Failed to read analysis parameters file '{analysis_params_path}': {e}"
+                )
 
     def import_hdf_data(self):
         """Import data from existing HDF file and recreate plots."""
         hf_path = self.parent.hdf_filepath
         if not hf_path or not os.path.exists(hf_path):
             return
-
         try:
             # Read program attributes
             with tb.open_file(hf_path, mode="r") as f:
@@ -1423,29 +1790,13 @@ class LoadAndHistPyQtGraph(QWidget):
                         self.sample_rate_khz = pa.sample_rate_khz
                     if hasattr(pa, "xpeak_DNA"):
                         self.xpeak_DNA = pa.xpeak_DNA
+                    elif hasattr(pa, "initial_xpeak_DNA"):
+                        self.xpeak_DNA = pa.initial_xpeak_DNA
                     if hasattr(pa, "numfiles"):
                         self.numfiles = pa.numfiles
                     if hasattr(pa, "file_location"):
                         self.datapath = pa.file_location
                         self.parent.datapath = pa.file_location
-
-                # Read raw traces
-                self.raw_traces_mem.clear()
-                self.rawfilelengths.clear()
-
-                if hasattr(f.root, "trace_data") and hasattr(
-                    f.root.trace_data, "raw_traces"
-                ):
-                    raw_grp = f.root.trace_data.raw_traces
-                    trace_nodes = raw_grp._f_list_nodes()
-
-                    for node in sorted(
-                        trace_nodes, key=lambda x: int(x._v_name.split("_")[1])
-                    ):
-                        arr = node[:]
-                        self.raw_traces_mem.append(arr)
-                        self.rawfilelengths.append(len(arr))
-                    self.filtered_mem = np.zeros(1)
 
             # Read metadata
             store = pd.HDFStore(hf_path, mode="r")
@@ -1462,17 +1813,56 @@ class LoadAndHistPyQtGraph(QWidget):
             )
 
             # Recreate plots
-            if self.rawfilelengths:
+            # check for rawfilelengths in HDF
+            with tb.open_file(hf_path, mode="r") as f:
+                if hasattr(f.root.program_attributes, "histogram_data"):
+                    hist_grp = f.root.program_attributes.histogram_data
+                    if hasattr(hist_grp, "all_event_durations"):
+                        self.rawfilelengths = hist_grp.all_event_durations[:]
+                    else:
+                        self.rawfilelengths = []
+                else:
+                    self.rawfilelengths = []
+            # check that rawfilelengths exists and is not empty
+            if hasattr(self, "rawfilelengths") and len(self.rawfilelengths) > 0:
                 self.data_loaded = True
+                self.load_histogram_data_from_hdf()
                 self.plot_duration_histogram()
-                self.plot_allpoints_histogram()
+                self.plot_allpoints_histogram(use_existing_data=True)
+            else:
+                if hasattr(self, "raw_traces_mem") and len(self.raw_traces_mem) > 0:
+                    self.rawfilelengths = [len(arr) for arr in self.raw_traces_mem]
+                    self.plot_duration_histogram()
+                    self.plot_allpoints_histogram()
+                # Read raw traces
+                else:
+                    with tb.open_file(hf_path, mode="r") as f:
+                        if hasattr(f.root, "trace_data") and hasattr(
+                            f.root.trace_data, "raw_traces"
+                        ):
+                            raw_grp = f.root.trace_data.raw_traces
+                            trace_nodes = raw_grp._f_list_nodes()
 
-                # Add DNA level line if available
-                if self.xpeak_DNA is not None:
-                    self.detect_dna_peak(self.xpeak_DNA)
+                            sorted_nodes = sorted(
+                                trace_nodes, key=lambda x: int(x._v_name.split("_")[1])
+                            )
+                            self.raw_traces_mem = [node[:] for node in sorted_nodes]
+                            self.rawfilelengths = [
+                                len(arr) for arr in self.raw_traces_mem
+                            ]
+                    self.plot_duration_histogram()
+                    self.plot_allpoints_histogram(use_existing_data=True)
 
-                print("HDF data imported successfully into Tab1.")
-                self.parent.unlock_tabs()
+            # Add DNA level line if available
+            if self.xpeak_DNA is not None:
+                self.detect_dna_peak(self.xpeak_DNA)
+
+            print("HDF data imported successfully into Tab1.")
+            self.parent.unlock_tabs()
+            # grey out the "Load Data" button to indicate that data has been loaded
+            self.btn_load_data.setEnabled(False)
+            self.parent.load_button.setEnabled(False)
+            self.data_loaded = True
 
         except Exception as e:
             print(f"Failed to import HDF data: {e}")
@@ -1481,13 +1871,24 @@ class LoadAndHistPyQtGraph(QWidget):
         """Calculate timestamps from event statistics file."""
         if hasattr(self, "datapath"):
             filepath = self.datapath + "/Event statistics.dat"
-        else:
+            try:
+                data = pd.read_csv(filepath, sep="\t", header=0)
+                loadmanually = False
+            except Exception as e:
+                print(
+                    f"Failed to read event statistics file: {e}. Please select the file manually."
+                )
+                loadmanually = True
+        if not hasattr(self, "datapath") or loadmanually:
             filepath, _ = QFileDialog.getOpenFileName(
                 None, "Open .dat file", "", "dat files (*.dat)"
             )
             if not filepath:
                 return
-
+        folderoffiles = os.path.dirname(filepath)
+        self.analysis_params(
+            datapath=folderoffiles
+        )  # Try to load analysis parameters from the same folder
         try:
             data = pd.read_csv(filepath, sep="\t", header=0)
             key_t = "Time in file/s"

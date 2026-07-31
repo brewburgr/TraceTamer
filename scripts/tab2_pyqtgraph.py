@@ -4,7 +4,7 @@ import datetime
 import numpy as np
 import pandas as pd
 import tables as tb
-from scipy.optimize import curve_fit
+from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from PyQt6.QtWidgets import (
     QInputDialog,
@@ -22,16 +22,49 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QGridLayout,
     QSplitter,
+    QProgressDialog,
 )
 from PyQt6.QtGui import QFont, QColor, QPen, QBrush
-from PyQt6.QtCore import Qt, pyqtSignal, QPointF, QRectF, QPoint
+from PyQt6.QtCore import (
+    Qt,
+    pyqtSignal,
+    pyqtSlot,
+    QObject,
+    QThread,
+    QPointF,
+    QRectF,
+    QPoint,
+)
 import time
 import pyqtgraph as pg
-import threading
 
 import misc
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import Point
+
+
+class EmbeddingWorker(QObject):
+    """Run an estimator outside the GUI thread and allow its result to be ignored."""
+
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, estimator, data):
+        super().__init__()
+        self.estimator = estimator
+        self.data = data
+        self.cancelled = False
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            result = self.estimator.fit_transform(self.data)
+            self.finished.emit(None if self.cancelled else result)
+        except Exception as exc:
+            if self.cancelled:
+                self.finished.emit(None)
+            else:
+                self.failed.emit(str(exc))
 
 
 class CustomViewBox(pg.ViewBox):
@@ -376,12 +409,6 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         # Dimension selector row (X-axis, Y-axis)
         dim_selector_layout = QHBoxLayout()
-        self.dim1_label = QLabel("X-Axis:")
-        dim_selector_layout.addWidget(self.dim1_label)
-
-        self.dim1_combo = QComboBox()
-        self.dim1_combo.currentIndexChanged.connect(self.on_combobox1_changed)
-        dim_selector_layout.addWidget(self.dim1_combo)
 
         self.dim2_label = QLabel("Y-Axis:")
         dim_selector_layout.addWidget(self.dim2_label)
@@ -389,6 +416,13 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.dim2_combo = QComboBox()
         self.dim2_combo.currentIndexChanged.connect(self.on_combobox2_changed)
         dim_selector_layout.addWidget(self.dim2_combo)
+
+        self.dim1_label = QLabel("X-Axis:")
+        dim_selector_layout.addWidget(self.dim1_label)
+
+        self.dim1_combo = QComboBox()
+        self.dim1_combo.currentIndexChanged.connect(self.on_combobox1_changed)
+        dim_selector_layout.addWidget(self.dim1_combo)
 
         self.left_layout.addLayout(dim_selector_layout)
 
@@ -504,15 +538,24 @@ class TraceVisualizerPyQtGraph(QWidget):
         controls_layout.addWidget(self.btn_reset_view, 0, Qt.AlignmentFlag.AlignLeft)
         self.top_right_layout.addWidget(self.controls_group)
 
-        # ~~~~~~ t-SNE Group ~~~~~~
-        # Create a box where both t-SNE and marker box can be added
+        # ~~~~~~ Dimensionality reduction + marker-size controls ~~~~~~
         self.col_3_layout = QVBoxLayout()
 
-        self.tsne_group = QGroupBox("t-SNE")
-        self.tsne_group.setMaximumWidth(160)
+        self.tsne_group = QGroupBox("Dimensionality Reduction")
+        self.tsne_group.setMaximumWidth(190)
         tsne_layout = QVBoxLayout(self.tsne_group)
 
-        # t-SNE parameter grid
+        self.embedding_method_combo = QComboBox()
+        self.embedding_method_combo.addItems(["PHATE", "t-SNE", "PCA"])
+        tsne_layout.addWidget(self.embedding_method_combo)
+
+        dimensions_layout = QHBoxLayout()
+        dimensions_layout.addWidget(QLabel("Number of dimensions:"))
+        self.embedding_dimensions_box = QLineEdit("2")
+        dimensions_layout.addWidget(self.embedding_dimensions_box)
+        tsne_layout.addLayout(dimensions_layout)
+
+        # Three parameter rows are reused for the selected method.
         tsne_params_layout = QGridLayout()
         self.lrtext_label = QLabel("Learning rate:")
         tsne_params_layout.addWidget(self.lrtext_label, 0, 0)
@@ -530,15 +573,57 @@ class TraceVisualizerPyQtGraph(QWidget):
         tsne_params_layout.addWidget(self.perbox, 2, 1)
         tsne_layout.addLayout(tsne_params_layout)
 
-        # t-SNE (only selected) checkbox
-        self.selected_only_check = QCheckBox("only selected\ncategories")
+        self.embedding_parameter_labels = [
+            self.lrtext_label,
+            self.eetext_label,
+            self.pertext_label,
+        ]
+        self.embedding_parameter_boxes = [self.lrbox, self.eebox, self.perbox]
+
+        # Category filtering applies to every method.
+        self.selected_only_check = QCheckBox("only selected categories")
+        # checkboc true
+        self.selected_only_check.setChecked(True)
         self.parent.selected_only = self.selected_only_check  # Store reference
         tsne_layout.addWidget(self.selected_only_check)
 
-        # Run t-SNE button
-        self.btn_run_tsne = QPushButton("Run t-SNE")
-        self.btn_run_tsne.clicked.connect(self.run_tsne)
-        tsne_layout.addWidget(self.btn_run_tsne)
+        self.custom_weighting_check = QCheckBox(
+            "custom weighting matrix\n(useful for folding)"
+        )
+        self.custom_weighting_check.setChecked(False)
+        self.custom_weighting_check.toggled.connect(self.on_custom_weighting_changed)
+        tsne_layout.addWidget(self.custom_weighting_check)
+
+        self.weighting_params_widget = QWidget()
+        weighting_params_layout = QGridLayout(self.weighting_params_widget)
+        weighting_params_layout.setContentsMargins(0, 0, 0, 0)
+        self.weighting_start_label = QLabel("Weighting region start:")
+        self.weighting_start_box = QLineEdit()
+        weighting_params_layout.addWidget(self.weighting_start_label, 0, 0)
+        weighting_params_layout.addWidget(self.weighting_start_box, 0, 1)
+        self.weighting_width_label = QLabel("Weighting region width:")
+        self.weighting_width_box = QLineEdit()
+        weighting_params_layout.addWidget(self.weighting_width_label, 1, 0)
+        weighting_params_layout.addWidget(self.weighting_width_box, 1, 1)
+        self.weighting_factor_label = QLabel("Weighting factor:")
+        self.weighting_factor_box = QLineEdit("3")
+        weighting_params_layout.addWidget(self.weighting_factor_label, 2, 0)
+        weighting_params_layout.addWidget(self.weighting_factor_box, 2, 1)
+        self.weighting_params_widget.setVisible(False)
+        tsne_layout.addWidget(self.weighting_params_widget)
+
+        self.btn_parameter_explanation = QPushButton("Parameter explanation")
+        self.btn_parameter_explanation.clicked.connect(
+            self.show_embedding_parameter_explanation
+        )
+        tsne_layout.addWidget(self.btn_parameter_explanation)
+
+        self.btn_run_method = QPushButton("Run PHATE")
+        self.btn_run_method.clicked.connect(self.run_embedding)
+        tsne_layout.addWidget(self.btn_run_method)
+        self.embedding_method_combo.currentTextChanged.connect(
+            self.on_embedding_method_changed
+        )
 
         self.tsne_group.setLayout(tsne_layout)
         self.col_3_layout.addWidget(self.tsne_group)
@@ -546,11 +631,15 @@ class TraceVisualizerPyQtGraph(QWidget):
         # Marker size controls
         marker_size_box = QGroupBox("Marker Size")
         marker_size_layout = QHBoxLayout(marker_size_box)
+        marker_size_layout.setContentsMargins(4, 2, 4, 2)
+        marker_size_layout.setSpacing(3)
         self.btn_marker_decrease = QPushButton("-")
+        self.btn_marker_decrease.setMaximumWidth(45)
         self.btn_marker_decrease.clicked.connect(self.decrease_marker_size)
         marker_size_layout.addWidget(self.btn_marker_decrease)
 
         self.btn_marker_increase = QPushButton("+")
+        self.btn_marker_increase.setMaximumWidth(45)
         self.btn_marker_increase.clicked.connect(self.increase_marker_size)
         marker_size_layout.addWidget(self.btn_marker_increase)
         self.col_3_layout.addWidget(marker_size_box)
@@ -583,8 +672,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.trace_type_label = QLabel("Trace type:")
         max_traces_layout.addWidget(self.trace_type_label)
         self.trace_type_combo = QComboBox()
-        self.trace_type_combo.addItems(["length-filtered", "cut", "cut_stretched"])
-        self.trace_type_combo.setCurrentText("length-filtered")  # Default selection
+        self.trace_type_combo.addItem("No processed traces available")
         self.trace_type_combo.currentTextChanged.connect(self.on_trace_type_changed)
         max_traces_layout.addWidget(self.trace_type_combo)
 
@@ -666,7 +754,6 @@ class TraceVisualizerPyQtGraph(QWidget):
 
     def initial_init(self):
         """
-        Previously called 'init2()'.
         Loads the DataFrame, sets up the checkboxes from program_attributes/active_categories,
         initializes any default axes (like 'Event duration (us)' and 'Mean event current (nA)'),
         calls update_scatterface().
@@ -674,15 +761,22 @@ class TraceVisualizerPyQtGraph(QWidget):
         try:
             # 1) Load the DataFrame from HDF
             self.metadata_df = self.parent.load_metadata_df()
-            self.traces = self.parent.load_processed_traces(
-                load_filtered=True
-            )  # Default to length-filtered
 
             # Exit early if no data
             if self.metadata_df is None or len(self.metadata_df) == 0:
                 self.warning("No valid metadata found; cannot initialize Tab2.")
                 self.initialized = False
                 return
+
+            self.refresh_trace_type_combo(initialize=True)
+            selected_trace_type = self.trace_type_combo.currentText()
+            if selected_trace_type == "No processed traces available":
+                self.warning("No 2D trace arrays found in the HDF file.")
+                self.initialized = False
+                return
+            self.traces = self.parent.load_processed_traces(
+                trace_type=selected_trace_type
+            )
 
             # 2) Prepare data for plotting
             if (
@@ -747,9 +841,12 @@ class TraceVisualizerPyQtGraph(QWidget):
         if self.metadata_df is None:
             self.warning("No DF found in re_init.")
             return
-        self.traces = self.parent.load_processed_traces(
-            load_filtered=True
-        )  # Default to length-filtered
+        self.refresh_trace_type_combo()
+        selected_trace_type = self.trace_type_combo.currentText()
+        if selected_trace_type == "No processed traces available":
+            self.warning("No 2D trace arrays found in the HDF file.")
+            return
+        self.traces = self.parent.load_processed_traces(trace_type=selected_trace_type)
         print(self.labeldim1, self.labeldim2)
         self.init_checkboxes()
         self.init_comboboxes()
@@ -770,7 +867,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         print("re_init done for Tab2.")
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
-    def init_comboboxes(self, post_tsne=False):
+    def init_comboboxes(self, post_tsne=False, post_embedding=False):
         """
         Gathers numeric columns from self.metadata_df for low-dimensional plotting axes,
         excluding 'start', 'stop', and 'fulllength' columns. Other numeric
@@ -789,10 +886,14 @@ class TraceVisualizerPyQtGraph(QWidget):
             # Compare lowercased col name to exclude set
             if col.lower() not in exclude_cols:
                 lowdims.append(col)
-        # append current t-SNE
-        if post_tsne:
-            lowdims.append("current t-SNE dim1")
-            lowdims.append("current t-SNE dim2")
+        # Append the current unsaved embedding. post_tsne remains supported for
+        # compatibility with older callers.
+        if post_tsne or post_embedding:
+            dimension_count = self.embedding_result.shape[1]
+            lowdims.extend(
+                self.current_embedding_label(dimension)
+                for dimension in range(1, dimension_count + 1)
+            )
         # flag to avoid re-triggering the comboboxes
         self.initialized = False
         self.dim1_combo.clear()
@@ -923,6 +1024,11 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         # Update the scatter plot
         self.update_scatterface()
+        if (
+            hasattr(self, "custom_weighting_check")
+            and self.custom_weighting_check.isChecked()
+        ):
+            self.set_weighting_parameter_defaults()
 
     def on_combobox1_changed(self):
         """
@@ -935,13 +1041,10 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.dataset_lowdim1 = self.metadata_df[dim].values
             self.labeldim1 = dim
             self.update_scatterface(setaxes=True)
-        elif dim == "current t-SNE dim1":
-            self.dataset_lowdim1 = self.tsne_dim1
-            self.labeldim1 = "current t-SNE dim1"
-            self.update_scatterface(setaxes=True)
-        elif dim == "current t-SNE dim2":
-            self.dataset_lowdim1 = self.tsne_dim2
-            self.labeldim1 = "current t-SNE dim2"
+        elif self.current_embedding_dimension(dim) is not None:
+            dimension = self.current_embedding_dimension(dim)
+            self.dataset_lowdim1 = self.embedding_result[:, dimension]
+            self.labeldim1 = dim
             self.update_scatterface(setaxes=True)
         else:
             self.warning(f"Dimension {dim} not found.")
@@ -957,13 +1060,10 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.dataset_lowdim2 = self.metadata_df[dim].values
             self.labeldim2 = dim
             self.update_scatterface(setaxes=True)
-        elif dim == "current t-SNE dim1":
-            self.dataset_lowdim2 = self.tsne_dim1
-            self.labeldim2 = "current t-SNE dim1"
-            self.update_scatterface(setaxes=True)
-        elif dim == "current t-SNE dim2":
-            self.dataset_lowdim2 = self.tsne_dim2
-            self.labeldim2 = "current t-SNE dim2"
+        elif self.current_embedding_dimension(dim) is not None:
+            dimension = self.current_embedding_dimension(dim)
+            self.dataset_lowdim2 = self.embedding_result[:, dimension]
+            self.labeldim2 = dim
             self.update_scatterface(setaxes=True)
         else:
             self.warning(f"Dimension {dim} not found.")
@@ -1109,22 +1209,25 @@ class TraceVisualizerPyQtGraph(QWidget):
                         continue
 
                     # Get the indices for this category
-                    subset_idx = self.metadata_df.index[
-                        self.metadata_df["category"] == cat_code
-                    ].tolist()
+                    category_mask = self.metadata_df["category"].to_numpy() == cat_code
+                    subset_positions = np.flatnonzero(category_mask)
+                    subset_idx = self.metadata_df.index[category_mask].tolist()
                     if len(subset_idx) == 0:
                         continue
 
                     # Get the data points for this category
-                    x = [arrX[i] for i in subset_idx]
-                    y = [arrY[i] for i in subset_idx]
+                    x = np.asarray(arrX, dtype=float)[subset_positions]
+                    y = np.asarray(arrY, dtype=float)[subset_positions]
 
-                    # Skip if there are NaN values
-                    if any(np.isnan(x)) or any(np.isnan(y)):
-                        x = [val for val in x if not np.isnan(val)]
-                        y = [val for val in y if not np.isnan(val)]
-                        if len(x) == 0 or len(y) == 0:
-                            continue
+                    # Filter coordinates and their source indices together. This
+                    # preserves click/selection mapping for events excluded from
+                    # an embedding because their trace contained NaN values.
+                    finite_points = np.isfinite(x) & np.isfinite(y)
+                    x = x[finite_points]
+                    y = y[finite_points]
+                    subset_idx = np.asarray(subset_idx)[finite_points].tolist()
+                    if len(x) == 0:
+                        continue
 
                     # Create a scatter plot for this category
                     symbol = self.symbols[cat_code]
@@ -1378,24 +1481,24 @@ class TraceVisualizerPyQtGraph(QWidget):
         cats = self.parent.get_categories(onlygetactive=True)
         active_cats = [x[0] for x in cats]
 
-        # Create mask for active categories
-        active_mask = self.metadata_df["category"].isin(active_cats)
+        active_mask = self.metadata_df["category"].isin(active_cats).to_numpy()
 
         # Find closest point within active categories
         x, y = pos.x(), pos.y()
 
-        rangex = np.nanmax(self.dataset_lowdim1) - np.nanmin(self.dataset_lowdim1)
-        rangey = np.nanmax(self.dataset_lowdim2) - np.nanmin(self.dataset_lowdim2)
-
-        # Calculate distances to all points
-        distances = np.ma.masked_where(
-            ~active_mask,
-            ((self.dataset_lowdim1 - x) / rangex) ** 2
-            + ((self.dataset_lowdim2 - y) / rangey) ** 2,
-        )
-
-        # Find the closest point, ignoring masked values
-        i = np.nanargmin(distances)
+        data_x = np.asarray(self.dataset_lowdim1, dtype=float)
+        data_y = np.asarray(self.dataset_lowdim2, dtype=float)
+        valid = active_mask & np.isfinite(data_x) & np.isfinite(data_y)
+        if not np.any(valid):
+            return
+        rangex = np.ptp(data_x[valid]) or 1.0
+        rangey = np.ptp(data_y[valid]) or 1.0
+        distances = np.full(len(data_x), np.inf)
+        distances[valid] = ((data_x[valid] - x) / rangex) ** 2 + (
+            (data_y[valid] - y) / rangey
+        ) ** 2
+        position = int(np.argmin(distances))
+        i = self.metadata_df.index[position]
 
         # check if ctrl is pressed to clear/add selection
         if self.ctrl_is_pressed:
@@ -1413,9 +1516,14 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.scatter_plot_item.removeItem(highlight)
         self.point_highlights = []
         for idx in self.parent.selected:
+            if idx not in self.metadata_df.index:
+                continue
+            position = self.metadata_df.index.get_loc(idx)
             # Add red circle highlight for individually selected points
-            x_val = float(self.dataset_lowdim1[idx])
-            y_val = float(self.dataset_lowdim2[idx])
+            x_val = float(self.dataset_lowdim1[position])
+            y_val = float(self.dataset_lowdim2[position])
+            if not np.isfinite(x_val) or not np.isfinite(y_val):
+                continue
 
             # Create a visible highlight - larger size for better visibility
             highlight = pg.ScatterPlotItem(
@@ -1478,9 +1586,10 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         # Use numpy for faster containment testing
         # Get all valid points in active categories
-        active_ids = np.array(self.metadata_df[active_mask].index)
-        x_values = self.dataset_lowdim1[active_ids]
-        y_values = self.dataset_lowdim2[active_ids]
+        active_positions = np.flatnonzero(active_mask.to_numpy())
+        active_ids = self.metadata_df.index.to_numpy()[active_positions]
+        x_values = np.asarray(self.dataset_lowdim1)[active_positions]
+        y_values = np.asarray(self.dataset_lowdim2)[active_positions]
 
         # Filter out NaN values
         valid_mask = ~(np.isnan(x_values) | np.isnan(y_values))
@@ -1572,13 +1681,17 @@ class TraceVisualizerPyQtGraph(QWidget):
         active_cats = [x[0] for x in cats]
 
         # Create mask for active categories
-        active_mask = self.metadata_df["category"].isin(active_cats)
+        active_mask = self.metadata_df["category"].isin(active_cats).to_numpy()
 
         # Set X limits
         if custom_xlim is None:
             try:
-                minx = np.nanmin(self.dataset_lowdim1[active_mask])
-                maxx = np.nanmax(self.dataset_lowdim1[active_mask])
+                x_values = np.asarray(self.dataset_lowdim1, dtype=float)[active_mask]
+                x_values = x_values[np.isfinite(x_values)]
+                if x_values.size == 0:
+                    raise ValueError("No finite active x values")
+                minx = np.min(x_values)
+                maxx = np.max(x_values)
 
                 # Add padding
                 diffx = maxx - minx if maxx != minx else 0.1
@@ -1593,8 +1706,12 @@ class TraceVisualizerPyQtGraph(QWidget):
         # Set Y limits
         if custom_ylim is None:
             try:
-                miny = np.nanmin(self.dataset_lowdim2[active_mask])
-                maxy = np.nanmax(self.dataset_lowdim2[active_mask])
+                y_values = np.asarray(self.dataset_lowdim2, dtype=float)[active_mask]
+                y_values = y_values[np.isfinite(y_values)]
+                if y_values.size == 0:
+                    raise ValueError("No finite active y values")
+                miny = np.min(y_values)
+                maxy = np.max(y_values)
 
                 # Add padding
                 diffy = maxy - miny if maxy != miny else 0.1
@@ -1793,168 +1910,484 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.zoom_out_x()
         self.zoom_out_y()
 
-    def run_tsne(self):
-        """Run t-SNE on the trace data"""
-        if hasattr(self, "tsne_dim1"):
-            self.prompt_keep_tsne()
+    def on_embedding_method_changed(self, method):
+        """Show the relevant parameters and defaults for the chosen method."""
+        parameters = {
+            "t-SNE": [
+                ("Learning rate:", "10"),
+                ("Early exaggeration:", "10"),
+                ("Perplexity:", "30"),
+            ],
+            "PHATE": [
+                ("Neighbours:", "20"),
+                ("Decay:", "10"),
+                ("Diffusion time:", "auto"),
+            ],
+        }
+        show_parameters = method != "PCA"
+        for label, box in zip(
+            self.embedding_parameter_labels, self.embedding_parameter_boxes
+        ):
+            label.setVisible(show_parameters)
+            box.setVisible(show_parameters)
+        if show_parameters:
+            for label, box, (text, default) in zip(
+                self.embedding_parameter_labels,
+                self.embedding_parameter_boxes,
+                parameters[method],
+            ):
+                label.setText(text)
+                box.setText(default)
+        self.btn_run_method.setText(f"Run {method}")
 
-        # Get t-SNE parameters
-        try:
-            learning_rate = float(self.lrbox.text())
-            early_exaggeration = int(self.eebox.text())
-            perplexity = int(self.perbox.text())
-        except ValueError:
-            self.warning("Invalid t-SNE parameters. Using defaults.")
-            learning_rate = 10.0
-            early_exaggeration = 10
-            perplexity = 30
-
-        # Create t-SNE object
-        embed = TSNE(
-            n_components=2,
-            learning_rate=learning_rate,
-            early_exaggeration=early_exaggeration,
-            perplexity=perplexity,
-            init="random",
-            verbose=0,
+    def show_embedding_parameter_explanation(self):
+        """Explain how the selected method's parameters affect embedding shape."""
+        method = self.embedding_method_combo.currentText()
+        explanations = {
+            "t-SNE": (
+                "Learning rate\n"
+                "Controls how far points move on each step. Too low can make a tight "
+                "ball; too high can spread points into a loose, noisy shape.\n"
+                "Sensible range: 10-1000. Try 10, 50, 100 or 200.\n\n"
+                "Early exaggeration\n"
+                "Pushes groups apart strongly at the beginning. Increasing it can "
+                "create wider gaps between clusters, but does not necessarily make those gaps meaningful.\n"
+                "Sensible range: 4-20. The value must be at least 1.\n\n"
+                "Perplexity\n"
+                "Sets roughly how many nearby points each point pays attention to. "
+                "Low values lead to small local groups; high values produce broader, smoother shapes.\n"
+                "Sensible range: 5-50. It must be lower than the number of included events."
+            ),
+            "PHATE": (
+                "Neighbours\n"
+                "Sets the size of each point's local neighbourhood. Lower values show "
+                "fine branches; higher values make branches and groups smoother.\n"
+                "Sensible range: 2-30. Common choices are 5, 10 and 15.\n\n"
+                "Decay\n"
+                "Controls how quickly distant neighbours lose influence. Higher values "
+                "focus more strongly on close points and can make local branches clearer.\n"
+                "Sensible range: 10-100. Common choices are 20, 40 and 80.\n\n"
+                "Diffusion time\n"
+                "Controls how far information flows through the data. Short times show "
+                "local detail; longer times (>10) create a smoother, simpler overall shape.\n"
+                "Options: auto or a positive whole number. Usually use auto; try 5-50 manually."
+            ),
+            "PCA": (
+                "PCA has no extra algorithm settings in this simplified version.\n"
+                "It finds the directions containing the most variation in the traces. "
+                "The number of dimensions controls how many of those directions are kept."
+            ),
+        }
+        custom_weight_explanation = (
+            "Custom weighting\n"
+            "This allows you to emphasize a specific region of the traces."
+            "Differences in those regions will be represented more strongly in the embedding."
+            "For example, for distinguish between small folds and unfolded events,"
+            "It makes sense to emphasize the first 10% of the trace, where the differences are most pronounced.\n\n"
+            "The weighting region is defined by a start point, width, and factor."
+            "The start point is the beginning of the region to emphasize, (using the raw trace, so padding needs to be taken into consideration)"
+            "the width is how long that region is. The default values are the median start and duration of the events to be transformed."
+            "The factor determines the strength of the emphasis. (1 - no emphasis, 2 - double emphasis etc.)\n"
+            "Sensible values: start from 0 to the last trace point; width from 1 to "
+            "the remaining trace length; factor commonly from 1 to 10."
+        )
+        QMessageBox.information(
+            self,
+            f"{method} parameter explanation",
+            explanations[method] + "\n\n" + custom_weight_explanation,
         )
 
-        # Show progress dialog
-        self.progress_dialog = QDialog(self)
-        self.progress_dialog.setWindowTitle("Running t-SNE...")
-        self.progress_layout = QVBoxLayout(self.progress_dialog)
-        self.progress_label = QLabel("Running t-SNE. This may take a while...")
-        self.progress_layout.addWidget(self.progress_label)
+    def on_custom_weighting_changed(self, checked):
+        """Expand or collapse the additional weighting controls."""
+        self.weighting_params_widget.setVisible(checked)
+        if checked:
+            self.set_weighting_parameter_defaults()
 
-        self.progress_dialog.setMinimumWidth(300)
-        self.progress_dialog.show()
+    def weighting_metadata(self):
+        """Use one checked category for defaults, otherwise use all events."""
+        checked_categories = [
+            cat_id for cat_id, checkbox in self.checkboxes if checkbox.isChecked()
+        ]
+        if len(checked_categories) == 1:
+            return self.metadata_df[
+                self.metadata_df["category"] == checked_categories[0]
+            ]
+        return self.metadata_df
 
-        self.compute_tsne(embed)
-
-    def compute_tsne(self, embed):
-        """Compute t-SNE on the selected data"""
-        # Get selected categories if needed
-        mask = np.ones((len(self.traces), 2), dtype=bool)
-
-        if self.selected_only_check.isChecked():
-            cats = []
-            for cat_id, checkbox in self.checkboxes:
-                if checkbox.isChecked():
-                    cats.append(cat_id)
+    def set_weighting_parameter_defaults(self):
+        """Calculate category-aware defaults for the custom weighting region."""
+        metadata = self.weighting_metadata()
+        if "start" in metadata:
+            starts = pd.to_numeric(metadata["start"], errors="coerce")
         else:
-            cats = [n for n in range(10)]
+            starts = pd.Series(dtype=float)
+        start = starts.median()
+        if "Event duration (us)" in metadata:
+            durations = pd.to_numeric(metadata["Event duration (us)"], errors="coerce")
+        elif {"start", "stop"}.issubset(metadata.columns):
+            durations = pd.to_numeric(
+                metadata["stop"], errors="coerce"
+            ) - pd.to_numeric(metadata["start"], errors="coerce")
+        else:
+            durations = pd.Series(dtype=float)
+        duration = durations.median()
 
-        # Create mask for selected categories
-        for i in range(len(self.traces)):
-            if self.metadata_df["category"][i] in cats:
-                mask[i] = np.array([False, False])
+        region_start = 0 if pd.isna(start) else max(0, int(round(start)))
+        region_width = 1 if pd.isna(duration) else max(1, int(round(0.1 * duration)))
+        self.weighting_start_box.setText(str(region_start))
+        self.weighting_width_box.setText(str(region_width))
+        self.weighting_factor_box.setText("7")
 
-        # Get the data
-        data = self.traces
+    def current_embedding_label(self, dimension):
+        method = getattr(self, "current_embedding_method", "t-SNE")
+        return f"current {method} dim{dimension}"
 
-        # Invert mask to get selected traces
-        mask_inv = np.invert(mask[:, 0])
-        data_filtered = data[mask_inv]
+    def current_embedding_dimension(self, label):
+        """Return a zero-based temporary embedding dimension for an axis label."""
+        if not hasattr(self, "embedding_result"):
+            return None
+        for dimension in range(1, self.embedding_result.shape[1] + 1):
+            if label == self.current_embedding_label(dimension):
+                return dimension - 1
+        return None
 
-        # Run t-SNE
-        tsne_new = embed.fit_transform(data_filtered)
+    def create_embedding_estimator(self, method, sample_count, dimension_count):
+        """Build an estimator using the values currently shown in the panel."""
+        first, second, third = [
+            box.text().strip() for box in self.embedding_parameter_boxes
+        ]
 
-        # Create masked array for results
-        tsne_mask = np.ma.masked_array(np.zeros((len(data), 2)), mask=mask, dtype=float)
+        if method == "t-SNE":
+            learning_rate = float(first)
+            early_exaggeration = float(second)
+            perplexity = float(third)
+            if perplexity >= sample_count:
+                perplexity = max(1.0, sample_count - 1.0)
+            return TSNE(
+                n_components=dimension_count,
+                learning_rate=learning_rate,
+                early_exaggeration=early_exaggeration,
+                perplexity=perplexity,
+                init="random",
+                method="exact" if dimension_count > 3 else "barnes_hut",
+                verbose=0,
+            )
+        elif method == "PHATE":
+            neighbours = int(first)
+            if not 2 <= neighbours < sample_count:
+                raise ValueError(
+                    f"Neighbours must be between 2 and {sample_count - 1}."
+                )
+            try:
+                import phate
+            except ImportError as exc:
+                self.warning(
+                    "PHATE is unavailable. Install dependencies from requirements.txt."
+                )
+                raise ImportError(
+                    "PHATE is unavailable. Install dependencies from requirements.txt."
+                ) from exc
+            diffusion_time = "auto" if third.lower() == "auto" else int(third)
+            return phate.PHATE(
+                n_components=dimension_count,
+                knn=neighbours,
+                decay=int(second),
+                t=diffusion_time,
+            )
+        elif method == "PCA":
+            return PCA(n_components=dimension_count)
+        else:
+            raise ValueError(f"Unknown dimensionality-reduction method: {method}")
 
-        # Fill in results
-        counter = 0
-        for i in range(len(data)):
-            if not mask[i, 0]:
-                tsne_mask[i] = tsne_new[counter]
-                counter += 1
-            else:
-                tsne_mask[i] = np.NaN
+    def selected_embedding_mask(self):
+        """Return the trace mask shared by all dimensionality-reduction methods."""
+        if not self.selected_only_check.isChecked():
+            return np.ones(len(self.traces), dtype=bool)
+        selected_categories = [
+            cat_id for cat_id, checkbox in self.checkboxes if checkbox.isChecked()
+        ]
+        return self.metadata_df["category"].isin(selected_categories).to_numpy()
 
-        # Verify all data was used
-        if counter != len(data_filtered):
-            print(f"Length of counter: {counter}; Length of data: {len(data_filtered)}")
-            self.warning("Error: counter is not equal to the number of unmasked traces")
+    def apply_custom_weighting(self, data):
+        """Apply a diagonal feature-weighting matrix to a copy of the trace data."""
+        if not self.custom_weighting_check.isChecked():
+            return data
+
+        try:
+            region_start = int(self.weighting_start_box.text())
+            region_width = int(self.weighting_width_box.text())
+            weighting_factor = float(self.weighting_factor_box.text())
+        except ValueError as exc:
+            raise ValueError(
+                "Weighting start/width must be integers and factor must be numeric."
+            ) from exc
+        if region_start < 0 or region_width < 1 or weighting_factor <= 0:
+            raise ValueError(
+                "Weighting start must be non-negative, width positive, and factor above zero."
+            )
+        if region_start >= data.shape[1]:
+            raise ValueError(
+                f"Weighting region starts beyond the trace length ({data.shape[1]} points)."
+            )
+
+        region_stop = min(data.shape[1], region_start + region_width)
+        weighted_data = np.array(data, dtype=float, copy=True)
+        weighted_data[:, region_start:region_stop] *= weighting_factor
+        return weighted_data
+
+    def run_embedding(self):
+        """Run the dimensionality-reduction method selected in the dropdown."""
+        if self.embedding_is_running():
+            self.warning("An embedding is already running.")
+            return
+        if hasattr(self, "embedding_result"):
+            self.prompt_keep_embedding()
+
+        method = self.embedding_method_combo.currentText()
+        try:
+            dimension_count = int(self.embedding_dimensions_box.text())
+        except ValueError:
+            self.warning("Number of dimensions must be a positive integer.")
+            return
+        if dimension_count < 1:
+            self.warning("Number of dimensions must be at least 1.")
             return
 
-        # Store results
-        self.tsne_dim1 = tsne_mask[:, 0]
-        self.tsne_dim2 = tsne_mask[:, 1]
-        self.dataset_lowdim1 = self.tsne_dim1
-        self.dataset_lowdim2 = self.tsne_dim2
-        self.labeldim1 = "current t-SNE dim1"
-        self.labeldim2 = "current t-SNE dim2"
+        data = np.asarray(self.traces)
+        if data.ndim != 2:
+            self.warning(f"Expected a 2D trace matrix, received shape {data.shape}.")
+            return
 
-        # Update UI
-        self.init_comboboxes(post_tsne=True)
+        category_mask = self.selected_embedding_mask()
+        if len(category_mask) != len(data):
+            self.warning(
+                "The trace and metadata row counts do not match "
+                f"({len(data)} traces, {len(category_mask)} metadata rows)."
+            )
+            return
+        finite_mask = np.isfinite(data).all(axis=1)
+        included = category_mask & finite_mask
+        excluded_nonfinite = int((category_mask & ~finite_mask).sum())
+        sample_count = int(included.sum())
+        if sample_count < 2:
+            self.warning(
+                f"{method} needs at least two finite selected traces; "
+                f"{excluded_nonfinite} trace(s) contained NaN or infinite values."
+            )
+            return
+        if dimension_count >= sample_count:
+            self.warning(
+                f"Number of dimensions must be below the {sample_count} finite traces."
+            )
+            return
+        if method == "PCA" and dimension_count > data.shape[1]:
+            self.warning(
+                f"PCA dimensions cannot exceed the {data.shape[1]} trace points."
+            )
+            return
+
+        try:
+            estimator = self.create_embedding_estimator(
+                method, sample_count, dimension_count
+            )
+            embedding_input = self.apply_custom_weighting(data[included])
+        except (ImportError, TypeError, ValueError) as exc:
+            self.warning(f"Invalid {method} parameters: {exc}")
+            return
+
+        exclusion_message = (
+            f"\nExcluded {excluded_nonfinite} trace(s) containing NaN/inf."
+            if excluded_nonfinite
+            else ""
+        )
+        self.progress_dialog = QProgressDialog(
+            f"Running {method}. This may take a while...{exclusion_message}",
+            "Cancel",
+            0,
+            0,
+            self,
+        )
+        self.progress_dialog.setWindowTitle(f"Running {method}...")
+        self.progress_dialog.setMinimumWidth(300)
+        self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.progress_dialog.setAutoClose(False)
+        self.progress_dialog.setAutoReset(False)
+
+        self.embedding_thread = QThread(self)
+        self.embedding_worker = EmbeddingWorker(estimator, embedding_input)
+        self.embedding_worker.moveToThread(self.embedding_thread)
+        self.pending_embedding = (method, included.copy(), dimension_count)
+        self.embedding_thread.started.connect(self.embedding_worker.run)
+        self.embedding_worker.finished.connect(self.embedding_finished)
+        self.embedding_worker.failed.connect(self.embedding_failed)
+        self.progress_dialog.canceled.connect(self.cancel_embedding)
+        self.embedding_thread.finished.connect(self.embedding_worker.deleteLater)
+        self.embedding_thread.finished.connect(self.embedding_thread_stopped)
+        self.btn_run_method.setEnabled(False)
+        self.progress_dialog.show()
+        self.embedding_thread.start()
+
+    def cancel_embedding(self):
+        """Mark a running embedding as cancelled without blocking the GUI."""
+        worker = getattr(self, "embedding_worker", None)
+        if worker is not None:
+            try:
+                worker.cancelled = True
+            except RuntimeError:
+                pass
+        if hasattr(self, "progress_dialog"):
+            self.progress_dialog.close()
+
+    @pyqtSlot(object)
+    def embedding_finished(self, result):
+        method, included, dimension_count = self.pending_embedding
+        if result is not None:
+            try:
+                self.compute_embedding(result, method, included, dimension_count)
+            except Exception as exc:
+                self.warning(f"{method} failed: {exc}")
+        self.finish_embedding_thread()
+
+    @pyqtSlot(str)
+    def embedding_failed(self, message):
+        method = self.pending_embedding[0]
+        self.warning(f"{method} failed: {message}")
+        self.finish_embedding_thread()
+
+    def finish_embedding_thread(self):
+        if hasattr(self, "progress_dialog"):
+            self.progress_dialog.close()
+        thread = getattr(self, "embedding_thread", None)
+        if thread is not None:
+            try:
+                thread.quit()
+            except RuntimeError:
+                self.embedding_thread = None
+
+    @pyqtSlot()
+    def embedding_thread_stopped(self):
+        self.btn_run_method.setEnabled(True)
+        thread = getattr(self, "embedding_thread", None)
+        self.embedding_thread = None
+        self.embedding_worker = None
+        self.pending_embedding = None
+        if thread is not None:
+            thread.deleteLater()
+
+    def embedding_is_running(self):
+        """Safely query a QThread whose Qt object may already be deleted."""
+        thread = getattr(self, "embedding_thread", None)
+        if thread is None:
+            return False
+        try:
+            return thread.isRunning()
+        except RuntimeError:
+            self.embedding_thread = None
+            self.embedding_worker = None
+            return False
+
+    def compute_embedding(self, result, method, included, dimension_count):
+        """Display an embedding while preserving excluded rows as NaN."""
+        data = np.asarray(self.traces)
+        result = np.asarray(result)
+        if result.shape != (int(included.sum()), dimension_count):
+            raise ValueError(
+                f"Expected result shape {(int(included.sum()), dimension_count)}, "
+                f"received {result.shape}."
+            )
+
+        full_result = np.full((len(data), dimension_count), np.nan, dtype=float)
+        full_result[included] = result
+
+        self.current_embedding_method = method
+        self.embedding_result = full_result
+        self.dataset_lowdim1 = self.embedding_result[:, 0]
+        self.labeldim1 = self.current_embedding_label(1)
+        if dimension_count >= 2:
+            self.dataset_lowdim2 = self.embedding_result[:, 1]
+            self.labeldim2 = self.current_embedding_label(2)
+        else:
+            self.labeldim2 = "Mean event current (nA)"
+            self.dataset_lowdim2 = self.metadata_df[self.labeldim2].values
+
+        self.init_comboboxes(post_embedding=True)
         self.stop_event = True
         self.update_scatterface(setaxes=True)
-        self.progress_dialog.close()
 
-    def prompt_keep_tsne(self, on_exit=False):
-        """
-        Ask the user if they want to keep the current t-SNE results
-        """
+    def run_tsne(self):
+        """Compatibility entry point retained for existing integrations."""
+        self.embedding_method_combo.setCurrentText("t-SNE")
+        self.run_embedding()
+
+    def prompt_keep_embedding(self, on_exit=False):
+        """Offer to name and save the current embedding in the metadata."""
+        method = self.current_embedding_method
         reply = QMessageBox.question(
             self,
-            "Starting new t-SNE",
-            "Would you like to keep the old t-SNE?",
+            "Unsaved embedding",
+            f"Would you like to keep the current {method} embedding?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
 
         if reply == QMessageBox.StandardButton.No:
-            if on_exit:
-                # Revert to standard dimensions
-                self.labeldim2 = "Mean event current (nA)"
-                self.labeldim1 = "Event duration (us)"
+            self.discard_current_embedding()
             return
 
-        # Get a name for the t-SNE
         name, ok = QInputDialog.getText(
-            self, "Name your T-SNE", "Enter t-SNE name:", text="t-SNE_1"
+            self,
+            f"Name your {method}",
+            f"Enter {method} name:",
+            text=f"{method}_1",
         )
-
         if not ok or not name:
             if on_exit:
-                # Revert to standard dimensions
-                self.labeldim2 = "Mean event current (nA)"
-                self.labeldim1 = "Event duration (us)"
+                self.discard_current_embedding()
             return
 
-        # Create new columns in the metadata DataFrame
-        col1 = f"{name} dim1"
-        col2 = f"{name} dim2"
+        saved_columns = []
+        for dimension in range(1, self.embedding_result.shape[1] + 1):
+            column = f"{name} dim{dimension}"
+            self.metadata_df[column] = self.embedding_result[:, dimension - 1]
+            saved_columns.append(column)
 
-        # Store t-SNE results
-        self.metadata_df[col1] = self.tsne_dim1
-        self.metadata_df[col2] = self.tsne_dim2
+        for dimension, column in enumerate(saved_columns, start=1):
+            current_label = self.current_embedding_label(dimension)
+            if self.labeldim1 == current_label:
+                self.labeldim1 = column
+            if self.labeldim2 == current_label:
+                self.labeldim2 = column
 
-        # Update axis labels if needed
-        if self.labeldim1 == "current t-SNE dim1":
-            self.labeldim1 = col1
-        if self.labeldim2 == "current t-SNE dim1":
-            self.labeldim2 = col1
-        if self.labeldim2 == "current t-SNE dim2":
-            self.labeldim2 = col2
-        if self.labeldim1 == "current t-SNE dim2":
-            self.labeldim1 = col2
-
-        # Clean up temporary t-SNE data
-        delattr(self, "tsne_dim1")
-        delattr(self, "tsne_dim2")
-
-        # Update combo boxes and plot
+        delattr(self, "embedding_result")
         self.init_comboboxes()
         self.update_scatterface()
+
+    def discard_current_embedding(self):
+        """Remove an unsaved embedding so future tab changes do not re-prompt."""
+        if hasattr(self, "embedding_result"):
+            delattr(self, "embedding_result")
+
+        self.labeldim1 = "Event duration (us)"
+        self.labeldim2 = "Mean event current (nA)"
+        if self.labeldim1 in self.metadata_df:
+            self.dataset_lowdim1 = self.metadata_df[self.labeldim1].values
+        if self.labeldim2 in self.metadata_df:
+            self.dataset_lowdim2 = self.metadata_df[self.labeldim2].values
+        self.init_comboboxes()
+        self.update_scatterface(setaxes=True)
+
+    def prompt_keep_tsne(self, on_exit=False):
+        """Compatibility alias for the generalized embedding save prompt."""
+        self.prompt_keep_embedding(on_exit=on_exit)
 
     def on_exit(self):
         """
         Called when the user switches away from Tab2.
         Save changes and clean up.
         """
-        # Check if there's an unsaved t-SNE
-        if hasattr(self, "tsne_dim1"):
-            self.prompt_keep_tsne(on_exit=True)
+        if self.embedding_is_running():
+            self.cancel_embedding()
+        if hasattr(self, "embedding_result"):
+            self.prompt_keep_embedding(on_exit=True)
 
         # Save the metadata DataFrame
         hf_path = self.parent.hdf_filepath
@@ -1971,24 +2404,41 @@ class TraceVisualizerPyQtGraph(QWidget):
         print("Warning:", msg)
         QMessageBox.warning(self, "Warning", msg)
 
+    def refresh_trace_type_combo(self, initialize=False):
+        """Populate the trace-type dropdown from available 2D trace arrays."""
+        options = self.parent.get_processed_trace_options()
+        current_text = self.trace_type_combo.currentText()
+
+        self.trace_type_combo.blockSignals(True)
+        self.trace_type_combo.clear()
+        if options:
+            self.trace_type_combo.addItems(options)
+            if current_text in options:
+                self.trace_type_combo.setCurrentText(current_text)
+            else:
+                if initialize:
+                    if "length_filtered_traces" in options:
+                        self.trace_type_combo.setCurrentText("length_filtered_traces")
+                    elif "filtered_traces" in options:
+                        self.trace_type_combo.setCurrentText("filtered_traces")
+                    else:
+                        self.trace_type_combo.setCurrentIndex(0)
+                else:
+                    self.trace_type_combo.setCurrentIndex(0)
+        else:
+            self.trace_type_combo.addItem("No processed traces available")
+        self.trace_type_combo.blockSignals(False)
+
     def on_trace_type_changed(self, trace_type):
         """
         Called when user changes the trace type dropdown.
-        Reloads traces with the appropriate parameters.
+        Reloads the selected 2D array directly by label.
         """
         try:
-            if trace_type == "length-filtered":
-                self.traces = self.parent.load_processed_traces(load_filtered=True)
-                print("Loaded length-filtered traces")
-            elif trace_type == "cut":
-                self.traces = self.parent.load_processed_traces(load_cut=True)
-                print("Loaded cut traces")
-            elif trace_type == "cut_stretched":
-                self.traces = self.parent.load_processed_traces()
-                print("Loaded cut_stretched traces")
-            else:
-                self.warning(f"Unknown trace type: {trace_type}")
+            if trace_type == "No processed traces available":
                 return
+            self.traces = self.parent.load_processed_traces(trace_type=trace_type)
+            print(f"Loaded trace type: {trace_type}")
 
             # Update the trace plot if there are selected points
             self.update_trace()

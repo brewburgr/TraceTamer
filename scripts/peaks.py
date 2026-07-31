@@ -18,11 +18,14 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QCheckBox,
     QProgressDialog,
+    QGridLayout,
+    QGroupBox,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QEvent
 from PyQt6.QtWidgets import QApplication
 import tables as tb
 import scipy
+import pyqtgraph as pg
 
 #
 # SciPy for peak detection algorithm
@@ -62,113 +65,444 @@ def new_algorithm_dialog(algorithm: Algorithm):
 class PeakAnalysisDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
-        # File type dropdown
         self.parent = parent
-        self.layout = QVBoxLayout()
-        self.selection_label = QLabel("Run on")
+        self.setWindowTitle("Peak analysis")
+        self.setMinimumWidth(900)
+        self.main_layout = QGridLayout(self)
+
+        # Column 1: scope and trace source.
+        selection_widget = QWidget()
+        selection_layout = QVBoxLayout(selection_widget)
+        self.selection_label = QLabel("Run peak analysis on on")
         self.selection_dropdown = QComboBox()
         self.selection_dropdown.addItems(
             ["Current Category", "Selected traces", "All traces"]
         )
-        self.layout.addWidget(self.selection_label)
-        self.layout.addWidget(self.selection_dropdown)
+        selection_layout.addWidget(self.selection_label)
+        selection_layout.addWidget(self.selection_dropdown)
 
         self.traces_label = QLabel("Traces")
         self.traces_dropdown = QComboBox()
-        self.traces_dropdown.addItems(["cut+filtered"])  # , "fully_processed", "Raw"])
-        # Removed others due to complicated peak position assignment
-        self.layout.addWidget(self.traces_label)
-        self.layout.addWidget(self.traces_dropdown)
+        self.refresh_trace_sources()
+        selection_layout.addWidget(self.traces_label)
+        selection_layout.addWidget(self.traces_dropdown)
 
         self.maxpeak_label = QLabel("Maximum number of peaks:")
-        self.maxpeak_input = QLineEdit()
-        self.maxpeak_input.setText("None")
-        self.layout.addWidget(self.maxpeak_label)
-        self.layout.addWidget(self.maxpeak_input)
+        self.maxpeak_input = QLineEdit("None")
+        selection_layout.addWidget(self.maxpeak_label)
+        selection_layout.addWidget(self.maxpeak_input)
 
-        # add checkbox for running custom peakwidth
-        self.run_peakwidth_checkbox = QCheckBox("Run Max' peakwidth")
-        self.run_peakwidth_checkbox.setChecked(True)
-        self.layout.addWidget(self.run_peakwidth_checkbox)
+        self.preview_scope_label = QLabel("Preview traces")
+        self.preview_scope_dropdown = QComboBox()
+        self.preview_scope_dropdown.addItems(["Current category", "All traces"])
+        selection_layout.addWidget(self.preview_scope_label)
+        selection_layout.addWidget(self.preview_scope_dropdown)
+        selection_layout.addStretch()
+        self.main_layout.addWidget(selection_widget, 0, 0)
 
-        # add textfield for peakwidth tolerance
-        self.peakwidth_tolerance_label = QLabel(
-            "Peakwidth #strikes: (increase for wider peaks)"
-        )
-        self.peakwidth_tolerance_input = QLineEdit()
-        self.peakwidth_tolerance_input.setText("2")
-        self.layout.addWidget(self.peakwidth_tolerance_label)
-        self.layout.addWidget(self.peakwidth_tolerance_input)
-
-        # textfield for peakwidth smoothing factor
-        self.peakwidth_smoothing_label = QLabel("Peakwidth smoothing: ")
-        self.peakwidth_smoothing_input = QLineEdit()
-        self.peakwidth_smoothing_input.setText("5")
-        self.layout.addWidget(self.peakwidth_smoothing_label)
-        self.layout.addWidget(self.peakwidth_smoothing_input)
-
-        # textfield for peakwidth maxsteps
-        self.peakwidth_maxsteps_label = QLabel("Peakwidth maxsteps: ")
-        self.peakwidth_maxsteps_input = QLineEdit()
-        self.peakwidth_maxsteps_input.setText("20")
-        self.layout.addWidget(self.peakwidth_maxsteps_label)
-        self.layout.addWidget(self.peakwidth_maxsteps_input)
-
-        # textfield for duplicate peak removal tolerance
-        self.duplicate_tolerance_label = QLabel("Duplicate peak tolerance: ")
-        self.duplicate_tolerance_input = QLineEdit()
-        self.duplicate_tolerance_input.setText("10")
-        self.layout.addWidget(self.duplicate_tolerance_label)
-        self.layout.addWidget(self.duplicate_tolerance_input)
-
-        # textfield for max width of peaks - i.e. if higher, reset to maxsteps
-        self.maxpeakwidth_label = QLabel("Recalculate peakwidth \n if larger than: ")
-        self.maxpeakwidth_input = QLineEdit()
-        self.maxpeakwidth_input.setText("100")
-        self.layout.addWidget(self.maxpeakwidth_label)
-        self.layout.addWidget(self.maxpeakwidth_input)
-
+        # Column 2: scipy.find_peaks and its collapsible parameters.
+        self.algorithm_group = QGroupBox("Peak algorithm")
+        algorithm_layout = QVBoxLayout(self.algorithm_group)
         self.filetype_label = QLabel("Algorithm:")
         self.filetype_dropdown = QComboBox()
-        self.filetype_dropdown.addItems(["Please select", "scipy.find_peaks"])
-        self.layout.addWidget(self.filetype_label)
-        self.layout.addWidget(self.filetype_dropdown)
-        # add additional buttons upone selection of algorithm
-        self.filetype_dropdown.currentIndexChanged.connect(self.on_algorithm_change)
-        self.main_layout = QHBoxLayout()
-        self.layout2 = QVBoxLayout()
-        self.main_layout.addLayout(self.layout)
-        self.setLayout(self.main_layout)
+        self.filetype_dropdown.addItem("scipy.find_peaks")
+        algorithm_layout.addWidget(self.filetype_label)
+        algorithm_layout.addWidget(self.filetype_dropdown)
 
-    def on_algorithm_change(self):
-        if self.filetype_dropdown.currentText() == "scipy.find_peaks":
-            self.algorithm = find_peaks
+        self.algorithm = find_peaks
         self.args = self.get_args()
-        # create second layout argument to be added in 2nd column
-        # add arguments as text fields with default values
         self.lineedits = []
+        self.algorithm_more_widget = QWidget()
+        algorithm_more_layout = QGridLayout(self.algorithm_more_widget)
+        algorithm_more_layout.setContentsMargins(0, 0, 0, 0)
+        visible_algorithm_layout = QGridLayout()
+        visible_row = 0
+        advanced_row = 0
+        defaults = {"height": 0.1, "prominence": 0.05, "width": 5, "rel_height": 0.3}
         for arg, default in self.args:
-            arg_label = QLabel(arg)
-            arg_input = QLineEdit()
+            arg_label = QLabel(arg.replace("_", " ").title())
+            arg_input = QLineEdit(str(defaults.get(arg, default)))
             arg_input.setObjectName(arg)
-            if self.filetype_dropdown.currentText() == "scipy.find_peaks":
-                if arg == "height":
-                    default = 0.1
-                elif arg == "prominence":
-                    default = 0.1
-                elif arg == "width":
-                    default = 5
-                elif arg == "rel_height":
-                    default = 0.3
-            arg_input.setText(str(default))
-            self.layout2.addWidget(arg_label)
-            self.layout2.addWidget(arg_input)
-        # add button to run the algorithm
+            self.lineedits.append(arg_input)
+            if arg in {"prominence", "width"}:
+                visible_algorithm_layout.addWidget(arg_label, visible_row, 0)
+                visible_algorithm_layout.addWidget(arg_input, visible_row, 1)
+                visible_row += 1
+            else:
+                algorithm_more_layout.addWidget(arg_label, advanced_row, 0)
+                algorithm_more_layout.addWidget(arg_input, advanced_row, 1)
+                advanced_row += 1
+        algorithm_layout.addLayout(visible_algorithm_layout)
+        self.algorithm_more_widget.setVisible(False)
+        algorithm_layout.addWidget(self.algorithm_more_widget)
+        self.algorithm_more_button = QPushButton("▼ More parameters")
+        self.algorithm_more_button.clicked.connect(self.toggle_algorithm_parameters)
+        algorithm_layout.addWidget(self.algorithm_more_button)
+        algorithm_layout.addStretch()
+        self.main_layout.addWidget(self.algorithm_group, 0, 1)
+
+        # Column 3: custom peak-width calculation and advanced settings.
+        self.peakwidth_group = QGroupBox("Peak-width calculation")
+        peakwidth_layout = QVBoxLayout(self.peakwidth_group)
+        self.run_peakwidth_checkbox = QCheckBox("Custom peakwidth calculation")
+        self.run_peakwidth_checkbox.setChecked(True)
+        peakwidth_layout.addWidget(self.run_peakwidth_checkbox)
+
+        self.peakwidth_maxsteps_label = QLabel("Peak-width maximum steps:")
+        self.peakwidth_maxsteps_input = QLineEdit("80")
+        peakwidth_layout.addWidget(self.peakwidth_maxsteps_label)
+        peakwidth_layout.addWidget(self.peakwidth_maxsteps_input)
+
+        self.peakwidth_tolerance_label = QLabel("Peak-width number of strides:")
+        self.peakwidth_tolerance_input = QLineEdit("2")
+        peakwidth_layout.addWidget(self.peakwidth_tolerance_label)
+        peakwidth_layout.addWidget(self.peakwidth_tolerance_input)
+
+        self.peakwidth_more_widget = QWidget()
+        peakwidth_more_layout = QVBoxLayout(self.peakwidth_more_widget)
+        peakwidth_more_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.maxpeakwidth_label = QLabel("Recalculate peak width if larger than:")
+        self.maxpeakwidth_input = QLineEdit("100")
+        peakwidth_more_layout.addWidget(self.maxpeakwidth_label)
+        peakwidth_more_layout.addWidget(self.maxpeakwidth_input)
+
+        self.peakwidth_smoothing_label = QLabel("Peak-width smoothing:")
+        self.peakwidth_smoothing_input = QLineEdit("5")
+        peakwidth_more_layout.addWidget(self.peakwidth_smoothing_label)
+        peakwidth_more_layout.addWidget(self.peakwidth_smoothing_input)
+        self.duplicate_tolerance_label = QLabel("Duplicate peak tolerance:")
+        self.duplicate_tolerance_input = QLineEdit("10")
+        peakwidth_more_layout.addWidget(self.duplicate_tolerance_label)
+        peakwidth_more_layout.addWidget(self.duplicate_tolerance_input)
+        self.peakwidth_more_widget.setVisible(False)
+        peakwidth_layout.addWidget(self.peakwidth_more_widget)
+        self.peakwidth_more_button = QPushButton("▼ More parameters")
+        self.peakwidth_more_button.clicked.connect(self.toggle_peakwidth_parameters)
+        peakwidth_layout.addWidget(self.peakwidth_more_button)
+        peakwidth_layout.addStretch()
+        self.main_layout.addWidget(self.peakwidth_group, 0, 2)
+
+        self.parameter_explanation_button = QPushButton("Parameter explanation")
+        self.parameter_explanation_button.clicked.connect(
+            self.show_parameter_explanation
+        )
+        self.main_layout.addWidget(self.parameter_explanation_button, 1, 1, 1, 2)
+
+        self.preview_plot = pg.PlotWidget(title="Peak preview")
+        self.preview_plot.setMinimumHeight(300)
+        self.preview_plot.setBackground("w")
+        preview_item = self.preview_plot.getPlotItem()
+        preview_item.setLabel("left", "Current (nA)", color="k")
+        preview_item.setLabel("bottom", "Data points", color="k")
+        preview_item.getAxis("left").setPen("k")
+        preview_item.getAxis("bottom").setPen("k")
+        preview_item.getAxis("left").setTextPen("k")
+        preview_item.getAxis("bottom").setTextPen("k")
+        self.main_layout.addWidget(self.preview_plot, 2, 0, 1, 3)
+
+        self.previous_preview_button = QPushButton("← Previous trace (Q)")
+        self.previous_preview_button.clicked.connect(self.previous_preview_trace)
+        self.main_layout.addWidget(self.previous_preview_button, 3, 0)
+
+        self.trial_preview_button = QPushButton("Trial on current trace")
+        self.trial_preview_button.clicked.connect(self.trial_on_current_trace)
+        self.main_layout.addWidget(self.trial_preview_button, 3, 1)
+
+        self.next_preview_button = QPushButton("Next trace → (E)")
+        self.next_preview_button.clicked.connect(self.next_preview_trace)
+        self.main_layout.addWidget(self.next_preview_button, 3, 2)
+
         self.run_button = QPushButton("Run")
         self.run_button.clicked.connect(self.run_analysis)
-        self.layout.addWidget(self.run_button)
-        self.main_layout.addLayout(self.layout2)
-        # reset previous layout
+        self.main_layout.addWidget(self.run_button, 4, 0, 1, 3)
+        for column in range(3):
+            self.main_layout.setColumnStretch(column, 1)
+
+        self.preview_trace_ids = []
+        self.preview_position = 0
+        self.preview_scope_dropdown.currentTextChanged.connect(
+            self.refresh_preview_indices
+        )
+        self.traces_dropdown.currentTextChanged.connect(self.update_preview_trace)
+        self.refresh_preview_indices()
+        self.installEventFilter(self)
+        for child in self.findChildren(QWidget):
+            child.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Q:
+                self.previous_preview_trace()
+                return True
+            if event.key() == Qt.Key.Key_E:
+                self.next_preview_trace()
+                return True
+            # trial peak when pressing spacebar
+            if event.key() == Qt.Key.Key_Space:
+                self.trial_on_current_trace()
+                return True
+        return super().eventFilter(watched, event)
+
+    def refresh_trace_sources(self):
+        """Mirror Tab 3's raw/denoised trace-source choices."""
+        current_source = self.traces_dropdown.currentText() or "Raw traces"
+        sources = ["Raw traces"]
+        if self.parent.is_data_denoised():
+            sources.extend(
+                name for name in self.parent.denoised_list if name != "Raw traces"
+            )
+
+        self.traces_dropdown.clear()
+        self.traces_dropdown.addItems(sources)
+        if current_source in sources:
+            self.traces_dropdown.setCurrentText(current_source)
+
+    def load_selected_trace_source(self, source, indices):
+        """Load only the requested event IDs from the selected HDF trace source."""
+        trace_ids = [int(index) for index in indices]
+        if source == "Raw traces":
+            return self.parent.parent.load_raw_traces(mode="selected", ids=trace_ids)
+
+        hf_path = self.parent.parent.hdf_filepath
+        traces = {}
+        with tb.open_file(hf_path, mode="r") as f:
+            denoised_root = f.root.trace_data.denoised_traces
+            if not hasattr(denoised_root, source):
+                raise ValueError(f"Trace source no longer exists: {source}")
+            source_group = denoised_root._f_get_child(source)
+            for trace_id in trace_ids:
+                node_name = f"trace_{trace_id}"
+                if hasattr(source_group, node_name):
+                    traces[node_name] = source_group._f_get_child(node_name).read()
+        return traces
+
+    def refresh_preview_indices(self, *_args):
+        """Build the navigable event list for the selected preview scope."""
+        if self.preview_scope_dropdown.currentText() == "Current category":
+            category = self.parent.current_category
+            indices = self.parent.metadata_df.index[
+                self.parent.metadata_df["category"] == category
+            ]
+        else:
+            indices = self.parent.metadata_df.index[
+                ~self.parent.metadata_df["category"].isin([11, 12])
+            ]
+
+        self.preview_trace_ids = [int(index) for index in indices]
+        self.preview_position = 0
+        self.update_preview_trace()
+
+    def current_preview_trace_id(self):
+        if not self.preview_trace_ids:
+            return None
+        self.preview_position %= len(self.preview_trace_ids)
+        return self.preview_trace_ids[self.preview_position]
+
+    def previous_preview_trace(self):
+        if self.preview_trace_ids:
+            self.preview_position = (self.preview_position - 1) % len(
+                self.preview_trace_ids
+            )
+            self.update_preview_trace()
+
+    def next_preview_trace(self):
+        if self.preview_trace_ids:
+            self.preview_position = (self.preview_position + 1) % len(
+                self.preview_trace_ids
+            )
+            self.update_preview_trace()
+
+    def update_preview_trace(self, *_args, run_trial=False):
+        """Display the current trace, optionally with trial peak shading."""
+        self.preview_plot.clear()
+        trace_id = self.current_preview_trace_id()
+        if trace_id is None:
+            self.preview_plot.setTitle("Peak preview — no traces in this scope")
+            return
+
+        source = self.traces_dropdown.currentText()
+        try:
+            traces = self.load_selected_trace_source(source, [trace_id])
+            trace = np.asarray(traces[f"trace_{trace_id}"], dtype=float)
+        except (
+            KeyError,
+            AttributeError,
+            FileNotFoundError,
+            ValueError,
+            tb.NoSuchNodeError,
+        ):
+            self.preview_plot.setTitle(
+                f"Peak preview — trace {trace_id} unavailable in {source}"
+            )
+            return
+
+        plot_item = self.preview_plot.getPlotItem()
+        plot_item.plot(np.arange(len(trace)), trace, pen=pg.mkPen("k", width=1))
+        plot_item.setTitle(
+            f"Peak preview — event {trace_id} "
+            f"({self.preview_position + 1}/{len(self.preview_trace_ids)})"
+        )
+
+        if not run_trial:
+            plot_item.autoRange()
+            return
+
+        try:
+            args = self.get_algorithm_arguments()
+            cut_start = self.parent.metadata_df.at[trace_id, "cut_start"]
+            offset = 0 if pd.isna(cut_start) else max(0, int(cut_start))
+            analysis_trace = trace[offset:].copy()
+            peak_data, _ = self.run_findpeaks(
+                analysis_trace,
+                args,
+                trace_id,
+                source,
+                return_labels=True,
+            )
+
+            if self.run_peakwidth_checkbox.isChecked():
+                for peak in peak_data:
+                    left = self.find_peak_lims(analysis_trace, peak[5], mode="left")
+                    right = self.find_peak_lims(analysis_trace, peak[6], mode="right")
+                    if abs(left - peak[5]) < 150 and abs(right - peak[6]) < 150:
+                        peak[5], peak[6] = left, right
+
+            peak_count = len(peak_data)
+            for number, peak in enumerate(peak_data):
+                left = max(0, int(peak[5]) + offset)
+                right = min(len(trace) - 1, int(peak[6]) + offset)
+                if right <= left:
+                    continue
+                x_values = np.arange(left, right + 1)
+                y_bottom = trace[left : right + 1]
+                y_top = np.interp(
+                    x_values,
+                    [left, right],
+                    [y_bottom[0], y_bottom[-1]],
+                )
+                bottom_curve = pg.PlotDataItem(x_values, y_bottom)
+                top_curve = pg.PlotDataItem(x_values, y_top)
+                color = pg.intColor(number, hues=max(peak_count, 1), alpha=120)
+                plot_item.addItem(
+                    pg.FillBetweenItem(
+                        bottom_curve,
+                        top_curve,
+                        brush=pg.mkBrush(color),
+                    )
+                )
+
+            plot_item.setTitle(f"Peak preview — event {trace_id}: {peak_count} peak(s)")
+            plot_item.autoRange()
+        except Exception as exc:
+            QMessageBox.warning(self, "Preview failed", str(exc))
+
+    def trial_on_current_trace(self):
+        self.update_preview_trace(run_trial=True)
+
+    def toggle_algorithm_parameters(self):
+        expanded = not self.algorithm_more_widget.isVisible()
+        self.algorithm_more_widget.setVisible(expanded)
+        self.algorithm_more_button.setText(
+            "▲ Fewer parameters" if expanded else "▼ More parameters"
+        )
+
+    def toggle_peakwidth_parameters(self):
+        expanded = not self.peakwidth_more_widget.isVisible()
+        self.peakwidth_more_widget.setVisible(expanded)
+        self.peakwidth_more_button.setText(
+            "▲ Fewer parameters" if expanded else "▼ More parameters"
+        )
+
+    def show_parameter_explanation(self):
+        """Explain peak detection and peak-width settings in simple language."""
+        text = (
+            "SCIPY PEAK DETECTION\n\n"
+            "Prominence\n"
+            "How far a peak must stand out from the signal around it. Increasing it "
+            "removes small bumps and keeps clearer peaks. Sensible range: 0.01-0.5; "
+            "0.05-0.15 is a useful starting range.\n\n"
+            "Width\n"
+            "Minimum peak width in data points. Increase it to ignore narrow spikes; "
+            "decrease it to retain short peaks. Sensible range: 1-50; default 5.\n\n"
+            "Height\n"
+            "Minimum peak height after the trace is inverted. Increase it to keep only "
+            "deeper events. Sensible values depend on signal scale; start near 0.1.\n\n"
+            "Threshold\n"
+            "Required vertical difference from neighbouring points. Use None normally, "
+            "or a small positive value to reject locally flat peaks.\n\n"
+            "Distance\n"
+            "Minimum gap between peaks in points. Closer peaks are merged by keeping "
+            "the stronger one. Use None or roughly the shortest expected peak spacing.\n\n"
+            "wlen\n"
+            "Window used to measure prominence. Use None for the whole trace, or an odd "
+            "number wider than a typical peak to make the measurement more local.\n\n"
+            "Relative height\n"
+            "Level used by SciPy to measure width. Range: 0-1; 0.5 measures near "
+            "half-prominence, while larger values produce wider measurements.\n\n"
+            "Plateau size\n"
+            "Allowed length of a flat peak top. Usually use None; set a point range only "
+            "when flat-topped peaks should be selected.\n\n"
+            "CUSTOM PEAK-WIDTH CALCULATION\n\n"
+            "Run Max' peakwidth\n"
+            "Enables the custom boundary search after SciPy finds each peak. Turn it off "
+            "to keep SciPy's original left and right width positions.\n\n"
+            "Recalculate if larger than\n"
+            "Widths above this many points are recalculated with a wider search. "
+            "Sensible range: 50-300; default 100.\n\n"
+            "Maximum steps\n"
+            "Maximum distance searched from a peak for each boundary. Increase it for "
+            "wide peaks, at the cost of more computation. Sensible range: 10-100.\n\n"
+            "Number of strides\n"
+            "How many consecutive gradient checks confirm a boundary. Increase it for "
+            "smoother, wider boundaries. Sensible range: 1-10; default 2.\n\n"
+            "Smoothing\n"
+            "Amount of smoothing used during the boundary search. Increase it for noisy "
+            "traces, but large values can hide short features. Sensible range: 1-15.\n\n"
+            "Duplicate peak tolerance\n"
+            "Peaks closer than this many points are treated as duplicates. Increase it "
+            "to merge nearby detections. Sensible range: 1-50; default 10."
+        )
+        algorithm_marker = "SCIPY PEAK DETECTION\n\n"
+        peakwidth_marker = "CUSTOM PEAK-WIDTH CALCULATION\n\n"
+        algorithm_text, peakwidth_text = text.split(peakwidth_marker, maxsplit=1)
+        algorithm_text = algorithm_text.removeprefix(algorithm_marker)
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Peak parameter explanation")
+        dialog.resize(950, 600)
+        dialog_layout = QGridLayout(dialog)
+
+        explanation_columns = (
+            ("SciPy peak detection", algorithm_text),
+            ("Custom peak-width calculation", peakwidth_text),
+        )
+        for column, (title, explanation) in enumerate(explanation_columns):
+            group = QGroupBox(title)
+            group_layout = QVBoxLayout(group)
+
+            explanation_label = QLabel(explanation)
+            explanation_label.setWordWrap(True)
+            explanation_label.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
+            explanation_label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+
+            scroll_area = QScrollArea()
+            scroll_area.setWidgetResizable(True)
+            scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll_area.setWidget(explanation_label)
+            group_layout.addWidget(scroll_area)
+
+            dialog_layout.addWidget(group, 0, column)
+            dialog_layout.setColumnStretch(column, 1)
+
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(dialog.accept)
+        dialog_layout.addWidget(close_button, 1, 0, 1, 2)
+        dialog.exec()
 
     def get_args(self):
         sig = inspect.signature(self.algorithm)
@@ -183,24 +517,26 @@ class PeakAnalysisDialog(QDialog):
         all_args = all_args[1:]
         return all_args
 
-    def run_analysis(self):
-        # get values from textfields
+    def get_algorithm_arguments(self):
+        """Read the currently visible and advanced SciPy parameter fields."""
         args = {}
         for arg, default in self.args:
             arg_input = self.findChild(QLineEdit, arg)
-            # check if nonetype object
             if arg_input is None:
                 args[arg] = default
-            else:
-                x = arg_input.text()
-                # check if float
-                try:
-                    x = float(x)
-                except ValueError:
-                    pass
-                if x == "None":
-                    x = None
-                args[arg] = x
+                continue
+            value = arg_input.text()
+            try:
+                value = float(value)
+            except ValueError:
+                pass
+            if value == "None":
+                value = None
+            args[arg] = value
+        return args
+
+    def run_analysis(self):
+        args = self.get_algorithm_arguments()
 
         print(args)
         # run algorithm
@@ -216,16 +552,27 @@ class PeakAnalysisDialog(QDialog):
             indices = self.parent.metadata_df[
                 self.parent.metadata_df["category"] != 11
             ].index
+        indices = [int(index) for index in indices]
+        if not indices:
+            QMessageBox.warning(self, "No traces", "No traces were selected.")
+            return
+
         dataset = self.traces_dropdown.currentText()
-        if dataset == "Raw":
-            traces = self.parent.traces
-        elif dataset == "cut+filtered":
-            # load from hdf5 file
-            traces = self.parent.parent.load_processed_traces(load_cut=True)
-        elif dataset == "fully_processed":
-            traces = self.parent.parent.load_processed_traces()
+        try:
+            traces = self.load_selected_trace_source(dataset, indices)
+        except (
+            AttributeError,
+            FileNotFoundError,
+            ValueError,
+            tb.NoSuchNodeError,
+        ) as exc:
+            QMessageBox.warning(
+                self, "Unable to load traces", f"Could not load {dataset}: {exc}"
+            )
+            return
         # create df to store peak data in easy append mode
         allpeaks_global = []
+        labels = None
 
         # Create and configure progress dialog
         progress = QProgressDialog(
@@ -251,14 +598,22 @@ class PeakAnalysisDialog(QDialog):
                 cancelled = True
                 break
 
-            # run algorithm
-            if dataset == "Raw":
-                trace = traces[f"trace_{i}"]
-            else:
-                trace = traces[i]
+            trace_name = f"trace_{i}"
+            if trace_name not in traces:
+                print(f"Skipping missing trace {i} in {dataset}")
+                continue
+            trace = np.asarray(traces[trace_name], dtype=float).copy()
+            tracestart = self.parent.metadata_df.at[i, "cut_start"]
+            if pd.isna(tracestart) and "start" in self.parent.metadata_df:
+                tracestart = self.parent.metadata_df.at[i, "start"]
+            offset = 0 if pd.isna(tracestart) else max(0, int(tracestart))
+            if offset >= len(trace):
+                print(f"Skipping trace {i}: cut_start {offset} is outside the trace")
+                continue
+            trace = trace[offset:]
             # all data is stored in format "trace_id", "peak_id", "peak_position", "peak_heights", "prominences", "left_index", "right_index"
             if self.algorithm == find_peaks:
-                if n == 0:
+                if labels is None:
                     data, labels = self.run_findpeaks(
                         trace, args, i, dataset, return_labels=True
                     )
@@ -291,6 +646,13 @@ class PeakAnalysisDialog(QDialog):
         if cancelled:
             print("Peak analysis cancelled by user.")
             return
+        if labels is None:
+            QMessageBox.warning(
+                self,
+                "No traces available",
+                f"None of the requested traces were found in {dataset}.",
+            )
+            return
         # create df from allpeaks_globals with labels
         df = pd.DataFrame(allpeaks_global, columns=labels)
         if hasattr(self.parent, "peak_df"):
@@ -299,10 +661,9 @@ class PeakAnalysisDialog(QDialog):
         else:
             self.parent.peak_df = df
             self.parent.parent.save_peak_df(object=self)
-        # close dialog
-        # change checkbox to checked
-        # self.parent.color_peaks_checkbox.setChecked(True)
-        self.close()
+        # Return a successful dialog result so Tab 3 enables and redraws the
+        # peak overlay. QDialog.close() reports a rejected result instead.
+        self.accept()
 
     def check_interpeakdistance(self, peaks, properties):
         # check if peaks are too close to each other

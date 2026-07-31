@@ -669,3 +669,6 @@ def set_max_labels(ax, n=5, x=True, y=True):
         ax.xaxis.set_major_locator(MaxNLocator(nbins=n))
     if y:
         ax.xaxis.set_major_locator(MaxNLocator(nbins=n))
+
+
+

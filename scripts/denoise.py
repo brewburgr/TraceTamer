@@ -23,15 +23,65 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QSlider,
     QInputDialog,
+    QStackedWidget,
 )
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction
 import scipy
 from scipy.signal import butter, bessel, lfilter
 
+
 import pyqtgraph as pg
 
 import pyqtgraph.exporters
+
+
+def stationary_wavelet_denoise(
+    trace, wavelet="bior1.5", level=5, threshold_mode="garrote"
+):
+    try:
+        import pywt
+    except ImportError:
+        text = (
+            "The 'pywt' package is required for stationary wavelet denoising. "
+            "Please install it using 'pip install PyWavelets'."
+        )
+        QMessageBox.warning(None, "Warning", text)
+        raise ImportError(text)
+    """Apply the SWT/LDT denoising procedure described by Shekar et al."""
+    data = np.asarray(trace, dtype=np.float64)
+    if data.ndim != 1:
+        raise ValueError("Stationary wavelet denoising requires a 1D trace.")
+    if data.size == 0:
+        return data.copy()
+    if level < 1:
+        raise ValueError("The SWT decomposition level must be at least 1.")
+
+    # SWT requires a length divisible by 2**level. Reflect padding avoids
+    # introducing a flat or zero-valued artificial edge into short events.
+    block_size = 2**level
+    padded_length = ((data.size + block_size - 1) // block_size) * block_size
+    total_padding = padded_length - data.size
+    pad_left = total_padding // 2
+    pad_right = total_padding - pad_left
+    pad_mode = "reflect" if data.size > 1 else "edge"
+    padded = np.pad(data, (pad_left, pad_right), mode=pad_mode)
+
+    coefficients = pywt.swt(padded, wavelet, level=level)
+    thresholded = []
+    for approximation, detail in coefficients:
+        # Level-dependent threshold (LDT): estimate sigma with MAD, then
+        # lambda_j = sigma_j * sqrt(2 ln(N_j)); SWT has N_j = N.
+        sigma = np.median(np.abs(detail - np.mean(detail))) / 0.6745
+        threshold = sigma * np.sqrt(2.0 * np.log(detail.size))
+        if threshold <= np.finfo(np.float64).eps:
+            filtered_detail = detail.copy()
+        else:
+            filtered_detail = pywt.threshold(detail, threshold, mode=threshold_mode)
+        thresholded.append((approximation, filtered_detail))
+
+    reconstructed = pywt.iswt(thresholded, wavelet)
+    return reconstructed[pad_left : pad_left + data.size]
 
 
 class CustomViewBox(pg.ViewBox):
@@ -65,14 +115,29 @@ class DenoisingDialog(QDialog):
                 return
             if self.check_processed == False:
                 try:
-                    hasfiltered = len(self.parent.filtered_mem)
+                    # see if data is loaded, and if not, load the raw traces from the parent
+                    if (
+                        not hasattr(self.parent, "raw_traces_mem")
+                        or len(self.parent.raw_traces_mem) == 0
+                    ):
+                        raw_traces_dict = self.parent.parent.load_raw_traces()
+                        trace_names = sorted(
+                            raw_traces_dict,
+                            key=lambda name: int(name.rsplit("_", 1)[1]),
+                        )
+                        self.parent.raw_traces_mem = [
+                            raw_traces_dict[name] for name in trace_names
+                        ]
                     self.is_processed = True
-                except:
+                except Exception as e:
                     self.warning(
-                        "Data not processed, denoised traces will be overwritten by preprocessing."
+                        f"Data not processed, denoised traces will be overwritten by preprocessing. \n Error: {e}"
                     )
                     self.is_processed = False
-                self.traces = self.parent.raw_traces_mem
+                self.traces = [
+                    arr.copy() if hasattr(arr, "copy") else arr
+                    for arr in self.parent.raw_traces_mem
+                ]
                 self.trace_indices = list(range(len(self.traces)))
                 self.check_processed = True
         self.load_data()
@@ -83,7 +148,8 @@ class DenoisingDialog(QDialog):
         """self.metadata_df = self.parent.load_metadata_df()"""
         self.trace = self.traces[self.trace_idx].copy()
         self.trace_denoised = False
-        if self.filter_dropdown.currentText() == "Bessel":
+        filter_name = self.filter_dropdown.currentText()
+        if filter_name == "Bessel":
             try:
                 sample_freq_khz = self.parent.sample_rate_khz
             except:
@@ -97,7 +163,7 @@ class DenoisingDialog(QDialog):
                 fs=sample_freq_khz * 1000,
             )
             self.trace = lfilter(b, a, self.trace)
-        elif self.filter_dropdown.currentText() == "Butterworth":
+        elif filter_name == "Butterworth":
             try:
                 sample_freq_khz = self.parent.sample_rate_khz
             except:
@@ -111,6 +177,14 @@ class DenoisingDialog(QDialog):
                 fs=sample_freq_khz * 1000,
             )
             self.trace = lfilter(b, a, self.trace)
+        elif self.filter_dropdown.currentText() == "Stationary wavelet":
+            self.trace_denoised = True
+            self.trace = stationary_wavelet_denoise(
+                self.trace,
+                wavelet=self.wavelet_dropdown.currentText(),
+                level=self.swt_level_slider.value(),
+                threshold_mode=self.swt_threshold_dropdown.currentData(),
+            )
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         """if self.metadata_df is None or len(self.metadata_df) == 0:
@@ -130,7 +204,7 @@ class DenoisingDialog(QDialog):
 
         # 1) Dropdown: Select filter
         self.filter_dropdown = QComboBox()
-        self.filter_dropdown.addItems(["No filter", "Bessel", "Butterworth"])
+        self.filter_dropdown.addItems(["Stationary wavelet", "Bessel", "Butterworth"])
         self.filter_dropdown.currentIndexChanged.connect(self.on_type_change)
         top_row.addWidget(self.filter_dropdown)
 
@@ -149,6 +223,18 @@ class DenoisingDialog(QDialog):
         self.btn_save.clicked.connect(self.on_save)
         top_row.addWidget(self.btn_save)
 
+        # Optional 2D outputs for Tab2
+        extra_row = QHBoxLayout()
+        self.chk_save_length_filtered = QCheckBox("Save length-filtered traces")
+        self.chk_save_length_filtered.setChecked(True)
+        extra_row.addWidget(self.chk_save_length_filtered)
+
+        self.chk_save_stretched_filtered = QCheckBox(
+            "Save stretched length-filtered traces"
+        )
+        self.chk_save_stretched_filtered.setChecked(False)
+        extra_row.addWidget(self.chk_save_stretched_filtered)
+        self.layout.addLayout(extra_row)
         #
         # --------------------------
         #  PLOT AREA
@@ -163,41 +249,91 @@ class DenoisingDialog(QDialog):
         # --------------------------
         #  BOTTOM ROW (Filter parameters)
         # --------------------------
-        bottom_row = QHBoxLayout()
-        self.layout.addLayout(bottom_row)
+        self.bottom_row_stack = QStackedWidget(self)
+        self.layout.addWidget(self.bottom_row_stack)
+        self.bottom_row_for_stationary_wavelet()
+        self.bottom_row_for_bessel_butterworth()
+        self.bottom_row_stack.setCurrentIndex(0)
 
-        # 1) Slider: Cutoff frequency
-        freq_layout = QFormLayout()
+    def bottom_row_for_bessel_butterworth(self):
+        page = QWidget(self.bottom_row_stack)
+        bottom_row = QHBoxLayout(page)
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(20)
+
+        # Cutoff-frequency controls
+        freq_layout = QVBoxLayout()
+
         self.freq_slider = QSlider(Qt.Orientation.Horizontal)
-        self.freq_slider.setRange(1, 200)  # In kHz
+        self.freq_slider.setRange(1, 200)
         self.freq_slider.setSingleStep(10)
         self.freq_slider.setTickInterval(10)
         self.freq_slider.setTickPosition(QSlider.TickPosition.TicksAbove)
         self.freq_slider.setValue(50)
         self.freq_slider.valueChanged.connect(self.freq_update)
 
-        freq_layout.addRow(self.freq_slider)
+        self.freq_label = QLabel("Cutoff frequency: 50 kHz")
 
-        # 2) Label for cuttoff slider
-        self.freq_label = QLabel("Cutoff frequency: 50 kHz", self)
-        freq_layout.addRow(self.freq_label)
+        freq_layout.addWidget(self.freq_slider)
+        freq_layout.addWidget(self.freq_label)
+
         bottom_row.addLayout(freq_layout)
 
-        # 3) Slider: Order
-        order_layout = QFormLayout()
+        # Filter-order controls
+        order_layout = QVBoxLayout()
+
         self.order_slider = QSlider(Qt.Orientation.Horizontal)
         self.order_slider.setRange(1, 40)
         self.order_slider.setSingleStep(1)
+        self.order_slider.setTickInterval(1)
         self.order_slider.setTickPosition(QSlider.TickPosition.TicksAbove)
         self.order_slider.setValue(5)
         self.order_slider.valueChanged.connect(self.order_update)
 
-        order_layout.addRow(self.order_slider)
+        self.order_label = QLabel("Order: 5")
 
-        # 4) Label for order slider
-        self.order_label = QLabel("Order: 5", self)
-        order_layout.addRow(self.order_label)
+        order_layout.addWidget(self.order_slider)
+        order_layout.addWidget(self.order_label)
+
         bottom_row.addLayout(order_layout)
+        self.bottom_row_stack.addWidget(page)
+
+    def bottom_row_for_stationary_wavelet(self):
+        page = QWidget(self.bottom_row_stack)
+        bottom_row = QHBoxLayout(page)
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(20)
+
+        bottom_row.addWidget(QLabel("SWT wavelet:"))
+
+        self.wavelet_dropdown = QComboBox()
+        self.wavelet_dropdown.addItems(["bior1.5"])
+        self.wavelet_dropdown.currentIndexChanged.connect(self.on_type_change)
+        bottom_row.addWidget(self.wavelet_dropdown)
+
+        bottom_row.addWidget(QLabel("Decomposition level:"))
+
+        self.swt_level_slider = QSlider(Qt.Orientation.Horizontal)
+        self.swt_level_slider.setRange(1, 12)
+        self.swt_level_slider.setSingleStep(1)
+        self.swt_level_slider.setValue(4)
+        self.swt_level_slider.setTickInterval(1)
+        self.swt_level_slider.setTickPosition(QSlider.TickPosition.TicksAbove)
+        self.swt_level_slider.valueChanged.connect(self.swt_level_update)
+        bottom_row.addWidget(self.swt_level_slider)
+
+        self.swt_level_label = QLabel("4")
+        bottom_row.addWidget(self.swt_level_label)
+
+        bottom_row.addWidget(QLabel("Threshold:"))
+
+        self.swt_threshold_dropdown = QComboBox()
+        self.swt_threshold_dropdown.addItem("Garrote (nanopore)", "garrote")
+        self.swt_threshold_dropdown.addItem("Hard (ion channel)", "hard")
+        self.swt_threshold_dropdown.addItem("Soft", "soft")
+        self.swt_threshold_dropdown.currentIndexChanged.connect(self.on_type_change)
+        bottom_row.addWidget(self.swt_threshold_dropdown)
+        self.bottom_row_stack.addWidget(page)
 
     def plot_trace(self, autorange=True):
         #
@@ -250,6 +386,8 @@ class DenoisingDialog(QDialog):
         """
         Update the plot based on the selected filter.
         """
+        is_wavelet = self.filter_dropdown.currentText() == "Stationary wavelet"
+        self.bottom_row_stack.setCurrentIndex(0 if is_wavelet else 1)
         self.re_init(self.trace_idx)
 
     def on_prev_trace(self):
@@ -292,6 +430,10 @@ class DenoisingDialog(QDialog):
         self.order_label.setText(f"Order: {value}")
         self.re_init(self.trace_idx)
 
+    def swt_level_update(self, value):
+        self.swt_level_label.setText(str(value))
+        self.re_init(self.trace_idx)
+
     def on_save(self):
         suffix = 1
         if self.trace_denoised == False:
@@ -322,7 +464,8 @@ class DenoisingDialog(QDialog):
         #
         # 1) Denoise traces
         #
-        if self.filter_dropdown.currentText() == "Bessel":
+        filter_name = self.filter_dropdown.currentText()
+        if filter_name == "Bessel":
             try:
                 sample_freq_khz = self.parent.sample_rate_khz
             except:
@@ -334,7 +477,7 @@ class DenoisingDialog(QDialog):
                 analog=False,
                 fs=sample_freq_khz * 1000,
             )
-        elif self.filter_dropdown.currentText() == "Butterworth":
+        elif filter_name == "Butterworth":
             try:
                 sample_freq_khz = self.parent.sample_rate_khz
             except:
@@ -346,24 +489,61 @@ class DenoisingDialog(QDialog):
                 analog=False,
                 fs=sample_freq_khz * 1000,
             )
-        self.denoised_arr = self.traces
-        for i, arr in enumerate(self.traces):
-            if self.traces[i] is not np.NaN:
-                try:
-                    self.denoised_arr[i] = lfilter(b, a, self.traces[i])
-                except:
-                    self.warning("Trace unable to be denoised.")
+        self.denoised_arr = []
+        for arr in self.traces:
+            if arr is None:
+                self.denoised_arr.append(None)
+                continue
+            try:
+                if filter_name == "Stationary wavelet":
+                    denoised = stationary_wavelet_denoise(
+                        arr,
+                        wavelet=self.wavelet_dropdown.currentText(),
+                        level=self.swt_level_slider.value(),
+                        threshold_mode=self.swt_threshold_dropdown.currentData(),
+                    )
+                else:
+                    denoised = lfilter(b, a, arr)
+                self.denoised_arr.append(denoised)
+            except Exception as error:
+                self.warning(f"Trace unable to be denoised: {error}")
+                self.denoised_arr.append(arr.copy() if hasattr(arr, "copy") else arr)
+
+        length_filtered_arr = None
+        stretched_length_filtered_arr = None
+        if (
+            self.chk_save_length_filtered.isChecked()
+            or self.chk_save_stretched_filtered.isChecked()
+        ):
+            target_length = int(
+                getattr(
+                    self.parent, "threshold", max(len(arr) for arr in self.denoised_arr)
+                )
+            )
+            length_filtered_arr = np.full(
+                (len(self.denoised_arr), target_length), np.nan, dtype=np.float32
+            )
+            stretched_length_filtered_arr = np.full(
+                (len(self.denoised_arr), target_length), np.nan, dtype=np.float32
+            )
+            for i, arr in enumerate(self.denoised_arr):
+                if arr is None or len(arr) == 0:
+                    continue
+                copy_len = min(len(arr), target_length)
+                if self.chk_save_length_filtered.isChecked():
+                    length_filtered_arr[i, :copy_len] = arr[:copy_len]
+                    length_filtered_arr[i, copy_len:] = np.zeros(
+                        target_length - copy_len, dtype=np.float32
+                    )
+                if self.chk_save_stretched_filtered.isChecked() and len(arr) > 1:
+                    stretched_length_filtered_arr[i] = np.interp(
+                        np.linspace(0, 1, target_length),
+                        np.linspace(0, 1, len(arr)),
+                        arr,
+                    ).astype(np.float32)
         #
         # 2) Write traces to HDF5 file
         #
-        if hasattr(self.parent, "datapath"):
-            folder = self.parent.datapath
-        else:
-            self.warning(
-                "No folder selected - please select a folder - Data not preprocessed "
-            )
-            # close dialog
-            self.close()
         if self.is_processed == False:
             self.warning(
                 "Data not preprocessed - please process first to create hdf file"
@@ -396,45 +576,78 @@ class DenoisingDialog(QDialog):
                 denoised_supergrp = trace_data_grp.denoised_traces
 
             # denoised_traces subgroup
-
-            if f"{name}" not in denoised_supergrp:
+            if f"{name}" in denoised_supergrp:
+                denoised_subgrp = denoised_supergrp._f_get_child(name)
+            else:
                 denoised_subgrp = f.create_group(
                     denoised_supergrp, f"{name}", f"{name}"
                 )
 
-                # Write each as trace_i
-                for i, arr in enumerate(self.denoised_arr):
-                    ds_name = f"trace_{i}"
-                    if hasattr(denoised_subgrp, ds_name):
-                        f.remove_node(denoised_subgrp, ds_name)
+            # Write each as trace_i
+            for i, arr in enumerate(self.denoised_arr):
+                ds_name = f"trace_{i}"
+                if hasattr(denoised_subgrp, ds_name):
+                    f.remove_node(denoised_subgrp, ds_name)
+                try:
                     shape_ = arr.shape
                     atom_ = tb.Atom.from_dtype(arr.dtype)
                     ds_ = f.create_carray(denoised_subgrp, ds_name, atom_, shape_)
                     ds_[:] = arr
+                except Exception as e:
+                    self.warning(
+                        f"Error occurred while creating carray for trace {i}: {e}. \n Continuing with next trace."
+                    )
+
+            # Create or refresh the metadata subgroup
+            if hasattr(denoised_subgrp, "denoising_attributes"):
+                denoise_att_grp = denoised_subgrp.denoising_attributes
             else:
-                self.warning(
-                    "Unable to save denoised traces. Please choose a differet name."
+                denoise_att_grp = f.create_group(
+                    denoised_subgrp, "denoising_attributes", "Denoising Attributes"
+                )
+            denoise_att_grp._v_attrs.filterorder = self.order_slider.value()
+            denoise_att_grp._v_attrs.filtercutoffkhz = self.freq_slider.value()
+            denoise_att_grp._v_attrs.filtertype = self.filter_dropdown.currentText()
+            if filter_name == "Stationary wavelet":
+                denoise_att_grp._v_attrs.wavelet = self.wavelet_dropdown.currentText()
+                denoise_att_grp._v_attrs.decompositionlevel = (
+                    self.swt_level_slider.value()
+                )
+                denoise_att_grp._v_attrs.thresholdscheme = (
+                    self.swt_threshold_dropdown.currentData()
+                )
+            if (
+                length_filtered_arr is not None
+                and self.chk_save_length_filtered.isChecked()
+            ):
+                self._write_2d_dataset(
+                    f,
+                    denoised_subgrp,
+                    "length_filtered_traces",
+                    length_filtered_arr,
+                )
+            if (
+                stretched_length_filtered_arr is not None
+                and self.chk_save_stretched_filtered.isChecked()
+            ):
+                self._write_2d_dataset(
+                    f,
+                    denoised_subgrp,
+                    "stretched_length_filtered_traces",
+                    stretched_length_filtered_arr,
                 )
 
-        # Step 2: denoising attributes
-        with tb.open_file(hdf_path, mode="a") as f:
-            if not hasattr(f.root, "denoising_attributes"):
-                denoiseatt_supergrp = f.create_group(
-                    "/", "denoising_attributes", "Denoising Attributes"
-                )
-            else:
-                denoiseatt_supergrp = f.root.denoising_attributes
+    def _write_2d_dataset(self, h5file, group, dataset_name, data):
+        """Write a 2D array into /trace_data/processed_traces as a compressed carray."""
+        if hasattr(group, dataset_name):
+            h5file.remove_node(group, dataset_name)
 
-            if f"{name}" not in denoiseatt_supergrp:
-                denoiseatt_subgrp = f.create_group(
-                    denoiseatt_supergrp, f"{name}", f"{name} attributes"
-                )
-
-                denoiseatt_subgrp._v_attrs.filtertype = (
-                    self.filter_dropdown.currentText()
-                )
-                denoiseatt_subgrp._v_attrs.filterorder = self.order_slider.value()
-                denoiseatt_subgrp._v_attrs.filtercutoffkhz = self.freq_slider.value()
+        atom = tb.Atom.from_dtype(data.dtype)
+        filters = tb.Filters(complevel=5, complib="zlib")
+        ds = h5file.create_carray(
+            group, dataset_name, atom, data.shape, filters=filters
+        )
+        ds[:] = data
 
     def warning(self, msg):
         print("Warning:", msg)

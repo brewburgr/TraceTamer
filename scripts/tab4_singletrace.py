@@ -326,33 +326,35 @@ class SingleEventViewer(QWidget):
         self.warning("No peak data available. Created peak DataFrame: peak_df_tab4")
 
     def load_data(self):
-        self.trace = self.parent.plot3.traces[f"trace_{self.trace_idx}"]
+        self.trace = self.parent.load_raw_traces(mode="single", ids=[self.trace_idx])
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         # Identify peak boundaries for the chosen trace (just an example)
         offsetval = self.metadata_df.at[self.trace_idx, "cut_start"]
         startval = self.metadata_df.at[self.trace_idx, "start"]
-        # check if offsetval is number
-        if isinstance(offsetval, (int, float)) and not np.isnan(offsetval):
-            self.offset = int(offsetval)
-        else:
-            if isinstance(startval, (str, float)) and not np.isnan(startval):
-                self.offset = int(self.startval)
-            else:
-                self.offset = 0
-            self.metadata_df.at[self.trace_idx, "cut_start"] = self.offset
+        try:
+            self.offset = int(offsetval) if pd.notna(offsetval) else int(startval)
+        except (TypeError, ValueError):
+            self.offset = 0
+        self.offset = min(max(self.offset, 0), max(len(self.trace) - 1, 0))
+        self.metadata_df.at[self.trace_idx, "cut_start"] = self.offset
 
-        if isinstance(startval, (int, float)) and not np.isnan(startval):
-            self.start = int(startval)
-        else:
+        try:
+            self.start = int(startval) if pd.notna(startval) else 0
+        except (TypeError, ValueError):
             self.start = 0
-            self.metadata_df.at[self.trace_idx, "start"] = self.start
+        self.start = min(max(self.start, 0), max(len(self.trace) - 1, 0))
+        self.metadata_df.at[self.trace_idx, "start"] = self.start
         stopval = self.metadata_df.at[self.trace_idx, "stop"]
         if isinstance(stopval, (int, float)) and not np.isnan(stopval):
             self.event_end = int(stopval)
         else:
             self.event_end = len(self.trace) - 1
             self.metadata_df.at[self.trace_idx, "stop"] = self.event_end
+        self.event_end = min(
+            max(self.event_end, self.start + 1), max(len(self.trace) - 1, 0)
+        )
+        self.metadata_df.at[self.trace_idx, "stop"] = self.event_end
         indices = [self.start, self.event_end]
         labels = ["start", "stop"]
         self.peak_indices = self.peak_df[
@@ -361,6 +363,10 @@ class SingleEventViewer(QWidget):
         for peak in self.peak_indices:
             left_index = int(self.peak_df.at[peak, "left_index"] + self.offset)
             right_index = int(self.peak_df.at[peak, "right_index"] + self.offset)
+            left_index = min(max(left_index, 0), len(self.trace) - 1)
+            right_index = min(max(right_index, 0), len(self.trace) - 1)
+            if right_index <= left_index:
+                continue
             indices.append(left_index)
             indices.append(right_index)
             labels.append(f"peak_{peak}_left")
@@ -938,14 +944,17 @@ class SingleEventViewer(QWidget):
 
         # 1) Work over actual trace_ids that have peaks
         trace_ids = sorted(self.peak_df["trace_id"].unique())
-
+        if hasattr(self.parent.plot3, "traces"):
+            self.traces = self.parent.plot3.traces
+        else:
+            self.traces = self.parent.load_raw_traces(mode="all")
         for trace_id in trace_ids:
             # 2) Ensure the raw trace exists
             key = f"trace_{trace_id}"
-            if key not in self.parent.plot3.traces:
+            if key not in self.traces:
                 # No raw signal for this trace_id; skip
                 continue
-            trace = self.parent.plot3.traces[key]
+            trace = self.traces[key]
 
             # 3) Skip if missing in metadata or filtered category
             if trace_id not in self.metadata_df.index:
@@ -1042,7 +1051,8 @@ class SingleEventViewer(QWidget):
         """
         choice = self.combo_select.currentText()
         if choice == "All traces":
-            self.trace_indices = list(range(len(self.parent.plot3.traces)))
+            # load number of traces from
+            self.trace_indices = list(range(len(self.metadata_df)))
         elif choice == "Currently selected":
             self.trace_indices = self.parent.selected
         else:
@@ -1139,7 +1149,7 @@ class SingleEventViewer(QWidget):
             return
         new_idx = int(entered)
         # optional guard checks
-        max_traces = len(self.parent.plot3.traces)
+        max_traces = len(self.metadata_df)
         if new_idx < 0 or new_idx >= max_traces:
             self.warning(f"Trace index out of range (0 to {max_traces-1}).")
             return
@@ -1341,13 +1351,24 @@ class SingleEventViewer(QWidget):
             trace_ids = [self.trace_idx]
         else:
             trace_ids = (
-                self.trace_indices
-                if current_only
-                else range(len(self.parent.plot3.traces))
+                self.trace_indices if current_only else range(len(self.metadata_df))
             )
-
         for tid in trace_ids:
-            y = self.parent.plot3.traces[f"trace_{tid}"]
+            if not hasattr(self, "traces") or self.traces is None:
+                if hasattr(self.parent.plot3, "traces"):
+                    self.traces = self.parent.plot3.traces
+                else:
+                    self.traces = self.parent.load_raw_traces(mode="all")
+
+            if isinstance(self.traces, dict):
+                trace_key = f"trace_{tid}"
+                if trace_key not in self.traces:
+                    continue
+                y = self.traces[trace_key]
+            else:
+                if tid < 0 or tid >= len(self.traces):
+                    continue
+                y = self.traces[tid]
 
             # START: walk backward from x_start to 0
             i = x_start

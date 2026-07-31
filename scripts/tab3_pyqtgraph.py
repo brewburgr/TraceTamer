@@ -17,6 +17,8 @@ from PyQt6.QtWidgets import (
     QFrame,
     QApplication,
     QSizePolicy,
+    QProgressDialog,
+    QDialog,
 )
 from PyQt6.QtCore import Qt, QEvent
 from PyQt6.QtGui import QPalette, QColor
@@ -39,9 +41,6 @@ import time
 class ClassVisualizer(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-
-        # Set global black font style for all PyQt widgets
-        self.setup_black_font_style()
 
         # We'll do minimal setup, then call initial_init() if data is processed
         self.parent = parent
@@ -68,6 +67,7 @@ class ClassVisualizer(QWidget):
         self.current_page = 0
         self.total_traces = 0
         self.traceoffset = 0
+        self.traces = None
 
         # We'll store the numeric code of the currently displayed category
         self.current_category = 0
@@ -115,10 +115,6 @@ class ClassVisualizer(QWidget):
         # Ensure keyboard focus on the canvas
         self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.canvas.setFocus()
-
-    def setup_black_font_style(self):
-        """No longer needed - removed black font styling."""
-        pass
 
     def setup_focus_management(self):
         """Set up comprehensive focus management to ensure canvas always receives keyboard events."""
@@ -262,41 +258,14 @@ class ClassVisualizer(QWidget):
         and re-display the current category.
         """
         self.metadata_df = self.parent.load_metadata_df()
+        self.trace_source = loadname or "Raw traces"
+        self.refresh_trace_source_combo(default_text=self.trace_source)
         if peak_df_from_tab4:
             self.peak_df_name = peak_df_from_tab4
             with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
                 df = store[f"/peak_data/{self.peak_df_name}"]
                 self.peak_df = df
                 print("Loaded peak_df from Tab4 into Tab3.")
-        if loadname == "Raw traces":
-            self.traces = self.parent.load_raw_traces()
-        else:
-            hdf_filepath = self.parent.hdf_filepath
-            # Open the file in read mode
-            traces = {}
-            with tb.open_file(hdf_filepath, mode="r") as f:
-                # Navigate to the raw_traces group
-                denoised_traces_grp = f.root.trace_data.denoised_traces
-                for denoised_traces in denoised_traces_grp:
-                    if denoised_traces._v_name == loadname:
-
-                        # List all traces
-                        trace_names = [
-                            node._v_name for node in denoised_traces._f_list_nodes()
-                        ]
-
-                        # Load each trace as a numpy array
-                        for name in trace_names:
-                            trace = denoised_traces._f_get_child(name)
-                            traces[name] = trace.read()  # Load data as a numpy array
-                self.traces = traces
-        if self.metadata_df is None or len(self.metadata_df) == 0:
-            self.warning("No DF found in re_init for Tab3.")
-            return
-        if self.traces is None:
-            self.warning("No processed traces found in re_init for Tab3.")
-            return
-
         # Re-setup categories
         # Clear existing category buttons (PyQt buttons) and layout items
         while self.category_layout.count():
@@ -312,10 +281,45 @@ class ClassVisualizer(QWidget):
 
         self.setup_category_buttons()
         # Re-display
+        self.traces = self.load_trace_source(self.trace_source)
         self.display_traces()
         # Ensure keyboard focus on the canvas
         self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.canvas.setFocus()
+
+    def load_trace_source(self, loadname):
+        """Load the currently selected trace source for tab3."""
+        if loadname == "Raw traces" or not loadname:
+            return self.parent.load_raw_traces()
+
+        hf_path = self.parent.hdf_filepath
+        if not hf_path or not os.path.exists(hf_path):
+            return self.parent.load_raw_traces()
+
+        with tb.open_file(hf_path, mode="r") as f:
+            if not hasattr(f.root, "trace_data") or not hasattr(
+                f.root.trace_data, "denoised_traces"
+            ):
+                return self.parent.load_raw_traces()
+
+            denoised_supergrp = f.root.trace_data.denoised_traces
+            if not hasattr(denoised_supergrp, loadname):
+                return self.parent.load_raw_traces()
+
+            denoised_subgrp = getattr(denoised_supergrp, loadname)
+            trace_nodes = [
+                node
+                for node in denoised_subgrp._f_list_nodes()
+                if node._v_name.startswith("trace_")
+            ]
+            trace_nodes = sorted(
+                trace_nodes, key=lambda node: int(node._v_name.split("_")[1])
+            )
+            return {
+                node._v_name: node.read()
+                for node in trace_nodes
+                if node._v_name.startswith("trace_")
+            }
 
     def is_data_denoised(self):
         """
@@ -327,12 +331,10 @@ class ClassVisualizer(QWidget):
             return False
         try:
             with tb.open_file(hf_path, mode="r") as f:
-                if not hasattr(f.root, "denoising_attributes"):
-                    return False
                 if not hasattr(f.root.trace_data, "denoised_traces"):
                     return False
                 else:
-                    self.denoised_list = ["Filtered traces"]
+                    self.denoised_list = ["Raw traces"]
                     denoised_supergrp = f.root.trace_data.denoised_traces
                     subgroups = denoised_supergrp._f_list_nodes()
                     for subgrp in subgroups:
@@ -375,7 +377,7 @@ class ClassVisualizer(QWidget):
         self.top_controls_layout.addWidget(self.dna_level_checkbox)
 
         # Padding text box
-        padding_label = QLabel("Padding (#points):")
+        padding_label = QLabel("Shorten trace by _ points (start&end):")
         self.padding_textbox = QLineEdit("50")
         self.padding_textbox.returnPressed.connect(self.display_traces)
         self.top_controls_layout.addWidget(padding_label)
@@ -417,6 +419,12 @@ class ClassVisualizer(QWidget):
         self.qt_checkboxes.append(self.shade_duration_checkbox)
         self.bottom_controls_layout.addWidget(self.shade_duration_checkbox)
 
+        # Visible trace source dropdown
+        self.trace_source_combo = QComboBox()
+        self.trace_source_combo.currentTextChanged.connect(self.on_trace_source_changed)
+        self.bottom_controls_layout.addWidget(self.trace_source_combo)
+        self.refresh_trace_source_combo(default_text="Raw traces")
+
         # Recalculate metadata button
         self.recalc_button = QPushButton("Recalculate\nmetadata")
         self.recalc_button.clicked.connect(self.recalculate_metadata)
@@ -439,6 +447,15 @@ class ClassVisualizer(QWidget):
         self.qt_buttons.append(self.decrease_button)
         self.bottom_controls_layout.addWidget(self.decrease_button)
 
+        # Compatibility button: refreshes the visible combo box.
+        self.denoisechoose_btn = QPushButton("Refresh source\nlist")
+        self.denoisechoose_btn.clicked.connect(self.on_denoisechoose_click)
+        self.qt_buttons.append(self.denoisechoose_btn)
+        self.bottom_controls_layout.addWidget(self.denoisechoose_btn)
+
+        # Add stretch to distribute controls horizontally
+        self.bottom_controls_layout.addStretch()
+
         # Previous page button
         self.prev_button = QPushButton("Prev Page\n(Q/<-)")
         self.prev_button.clicked.connect(self.prev_page)
@@ -451,18 +468,38 @@ class ClassVisualizer(QWidget):
         self.qt_buttons.append(self.next_button)
         self.bottom_controls_layout.addWidget(self.next_button)
 
-        # Change to denoised button
-        self.denoisechoose_btn = QPushButton("Change to\ndenoised")
-        self.denoisechoose_btn.clicked.connect(self.on_denoisechoose_click)
-        self.qt_buttons.append(self.denoisechoose_btn)
-        self.bottom_controls_layout.addWidget(self.denoisechoose_btn)
-
-        # Add stretch to distribute controls horizontally
-        self.bottom_controls_layout.addStretch()
-
         # Set up focus management after all widgets are created
         if hasattr(self, "canvas"):  # Only if canvas exists
             self.setup_focus_management()
+
+    def refresh_trace_source_combo(self, default_text=None):
+        """Populate the visible trace-source combo with the raw and denoised groups."""
+        if not hasattr(self, "trace_source_combo"):
+            return
+
+        current_text = (
+            default_text or self.trace_source_combo.currentText() or "Raw traces"
+        )
+        self.trace_source_combo.blockSignals(True)
+        self.trace_source_combo.clear()
+
+        sources = ["Raw traces"]
+        if self.is_data_denoised():
+            sources.extend(
+                [name for name in self.denoised_list if name != "Raw traces"]
+            )
+
+        self.trace_source_combo.addItems(sources)
+        if current_text in sources:
+            self.trace_source_combo.setCurrentText(current_text)
+        else:
+            self.trace_source_combo.setCurrentIndex(0)
+
+        self.trace_source_combo.blockSignals(False)
+
+    def on_trace_source_changed(self, loadname):
+        """Reload the trace bundle when the visible source combo changes."""
+        self.re_init(loadname=loadname)
 
     def setup_category_buttons(self):
         """
@@ -480,6 +517,9 @@ class ClassVisualizer(QWidget):
             if child.widget():
                 child.widget().deleteLater()
         self.catbuttons = []
+        # Add text "category" on top of buttons
+        category_label = QLabel("Categories:")
+        self.category_layout.addWidget(category_label)
 
         # Create PyQt buttons for each category
         cat_index = 0
@@ -497,7 +537,10 @@ class ClassVisualizer(QWidget):
 
         # Highlight the current category's button
         if len(self.catbuttons) > 0:
-            self.catbuttons[cat_index].setStyleSheet("background-color: lightgrey;")
+            self.catbuttons[cat_index].setStyleSheet(
+                "background-color: lightgrey; color: black;"
+            )
+            # change the text to black color
 
         # Add stretch to push rename button to bottom
         self.category_layout.addStretch()
@@ -590,10 +633,9 @@ class ClassVisualizer(QWidget):
 
         elif key == "q" or key == "left":
             self.prev_page(event)
-            plot = True
+
         elif key == "e" or key == "right":
             self.next_page(event)
-            plot = True
 
         # If user pressed 0..9 => assign category
         elif key in string.digits:
@@ -727,7 +769,9 @@ class ClassVisualizer(QWidget):
             )  # Clear the style to return to default
         if cat_id in cat_ids:
             new_i = cat_ids.index(cat_id)
-            self.catbuttons[new_i].setStyleSheet("background-color: lightgrey;")
+            self.catbuttons[new_i].setStyleSheet(
+                "background-color: lightgrey; color: black;"
+            )
 
         self.current_page = 0
         if self.current_category == 11 or self.current_category == 12:
@@ -807,28 +851,8 @@ class ClassVisualizer(QWidget):
             self.warning(f"Error renaming category: {e}")
 
     def on_denoisechoose_click(self, event):
-        """
-        Opens a dropdown menu to choose one of the groups of denoised traces or the original processed traces.
-        """
-        if self.is_data_denoised():
-            loadname, ok = QInputDialog.getItem(
-                None,
-                "Select trace group",
-                "Choose group of traces",
-                self.denoised_list,
-                0,
-            )
-            if ok:
-                self.re_init(loadname=loadname)
-
-        else:
-            loadname, ok = QInputDialog.getItem(
-                None,
-                "Select trace group",
-                "Choose group of traces",
-                ["Filtered traces"],
-                0,
-            )
+        """Compatibility shim; the visible combo box now handles source selection."""
+        self.refresh_trace_source_combo()
 
     def resize_font(self, event, textsizefactor=None):
         fig_width, fig_height = self.fig.get_size_inches()
@@ -883,17 +907,17 @@ class ClassVisualizer(QWidget):
             self.sqrtnum_traces_to_show**2
         ) + self.traceoffset < self.total_traces:
             self.current_page += 1
-            self.display_traces()
+            self.display_traces(replot_only=True)
         # Ensure canvas keeps focus
         self.canvas.setFocus()
 
     def prev_page(self, event):
         if self.current_page > 0:
             self.current_page -= 1
-            self.display_traces()
+            self.display_traces(replot_only=True)
         elif self.current_page == 0 and self.traceoffset > 0:
             self.traceoffset = 0
-            self.display_traces()
+            self.display_traces(replot_only=True)
         # Ensure canvas keeps focus
         self.canvas.setFocus()
 
@@ -986,6 +1010,8 @@ class ClassVisualizer(QWidget):
         We store the waveforms in self.traces_to_display, also track their length in self.lengths_to_display if needed.
         We also create self.indices_to_display for referencing them in on_trace_click.
         """
+
+        """
         if (
             not hasattr(self, "metadata_df")
             or self.metadata_df is None
@@ -993,6 +1019,7 @@ class ClassVisualizer(QWidget):
         ):
             self.warning("No data to display. Possibly not loaded or in memory.")
             return
+        """
 
         # 1) Find the subset of row indices for the chosen category
         cat_indices = self.metadata_df.index[
@@ -1014,13 +1041,27 @@ class ClassVisualizer(QWidget):
         # get the indices of the traces to display
         indices_to_display = indices[lowind:highind]
         self.countcap = highind - lowind
-        # load the traces from the hdf5 file, stored in the raw_traces group
-        # in the trace_data group
-        # 4) sub-list for the waveforms
-        self.traces_to_display = [self.traces[f"trace_{i}"] for i in indices_to_display]
+        # Load the currently selected trace bundle.
+        if self.traces is None:
+            self.traces = self.load_trace_source(
+                getattr(self, "trace_source", "Raw traces")
+            )
 
-        # store the actual row indices that correspond to these waveforms
-        self.indices_to_display = cat_indices[lowind:highind]
+        if isinstance(self.traces, dict):
+            display_pairs = [
+                (int(i), self.traces[f"trace_{i}"])
+                for i in indices_to_display
+                if f"trace_{i}" in self.traces
+            ]
+        else:
+            display_pairs = [
+                (int(i), self.traces[i])
+                for i in indices_to_display
+                if 0 <= int(i) < len(self.traces)
+            ]
+        self.indices_to_display = [trace_id for trace_id, _ in display_pairs]
+        self.traces_to_display = [trace for _, trace in display_pairs]
+        self.countcap = len(display_pairs)
 
     def clear_axes(self):
         """
@@ -1067,6 +1108,8 @@ class ClassVisualizer(QWidget):
                             pa = f.root.program_attributes._v_attrs
                             if hasattr(pa, "xpeak_DNA"):
                                 self.xpeak_DNA = pa.xpeak_DNA
+                            elif hasattr(pa, "initial_xpeak_DNA"):
+                                self.xpeak_DNA = pa.initial_xpeak_DNA
             except Exception as e:
                 print(f"Error loading DNA level: {e}")
         else:
@@ -1074,9 +1117,13 @@ class ClassVisualizer(QWidget):
 
         for ny in range(ns):
             for nx in range(ns):
+                ax = self.axcontainer[nx, ny]
                 if counter < self.countcap:
                     if replot_only:
-                        ax = self.axcontainer[nx, ny]
+                        ax.clear()
+                        ax.set_visible(True)
+                        ax.set_xticks([])
+                        ax.set_yticks([])
                     else:
                         ax = self.create_single_subplot(nx, ny)
                     trace_idx = self.indices_to_display[counter]
@@ -1106,8 +1153,6 @@ class ClassVisualizer(QWidget):
                     self.plot_trace(
                         ax,
                         rawtrace,
-                        start=start_idx,
-                        stop=stop_idx,
                         same_scale_x=self.same_scale_x_checkbox.isChecked(),
                         same_scale_y=self.same_scale_checkbox.isChecked(),
                         index=True,
@@ -1118,12 +1163,12 @@ class ClassVisualizer(QWidget):
                     # check if the color peaks checkbox is active
                     cat = self.current_category
                     if cat != 11 and cat != 12:
+                        if self.shade_duration_checkbox.isChecked():
+                            self.shade_duration(rawtrace, trace_idx, ax)
                         if self.color_peaks_checkbox.isChecked() and hasattr(
                             self, "peak_df"
                         ):
                             self.color_peaks(rawtrace, trace_idx, ax)
-                        if self.shade_duration_checkbox.isChecked():
-                            self.shade_duration(rawtrace, trace_idx, ax)
                     if dna_level:
                         # plot a horizontal line at the DNA level
                         ax.axhline(
@@ -1132,7 +1177,17 @@ class ClassVisualizer(QWidget):
                             linestyle="--",
                             linewidth=1,
                         )
+                        ax.axhline(
+                            y=2 * self.xpeak_DNA,
+                            color="grey",
+                            linestyle="--",
+                            linewidth=1,
+                        )
                     counter += 1
+                elif replot_only and isinstance(ax, plt.Axes):
+                    # Important for partially filled final pages
+                    ax.clear()
+                    ax.set_visible(False)
 
     def shade_duration(self, rawtrace, trace_idx, ax):
         """
@@ -1154,10 +1209,13 @@ class ClassVisualizer(QWidget):
         leftindex = int(left)
         rightindex = int(right)
         x_vals = np.arange(leftindex, rightindex + 1)
+        y_vals = rawtrace[leftindex : rightindex + 1]
+        if len(x_vals) > len(y_vals):
+            x_vals = x_vals[: len(y_vals)]
         top_values = np.zeros(len(x_vals))
         ax.fill_between(
             x_vals,
-            rawtrace[leftindex : rightindex + 1],
+            y_vals,
             top_values,
             color="lightgrey",
             alpha=0.4,
@@ -1233,14 +1291,10 @@ class ClassVisualizer(QWidget):
         self,
         ax,
         rawtrace,
-        start,
-        stop,
         same_scale_x=False,
         same_scale_y=False,
         index=False,
         indexnumber=None,
-        normalbuffer=250,
-        average_rawtrace_init=100,
         spinecolor=True,
         scalebar=True,
         maxx=0,
@@ -1261,27 +1315,15 @@ class ClassVisualizer(QWidget):
             self.miny = np.min(rawtrace)
             self.maxy = np.max(rawtrace)
 
-        padding = int(self.padding_textbox.text())
-        if (start - stop + 2 * padding) > len(rawtrace):
-            self.warning("Padding too large for trace. Please reduce padding.")
-
-        # optional baseline shift
-        if average_rawtrace_init > 0 and len(rawtrace) > average_rawtrace_init:
-            shift = np.mean(rawtrace[:average_rawtrace_init])
-            rawtrace = rawtrace - shift
-
-        if (stop - start) == 0:
-            # fallback
-            start = normalbuffer
-            stop = len(rawtrace) - normalbuffer
+        padding_remove = int(self.padding_textbox.text())
+        if (2 * padding_remove) > len(rawtrace):
+            self.warning("point removal too large for trace. Please reduce padding.")
 
         # slice + pad
-        rawtrace_cut = rawtrace[
-            max(0, start - padding) : min(stop + padding, len(rawtrace))
-        ]
+        rawtrace_cut = rawtrace[padding_remove : len(rawtrace) - padding_remove]
 
         x = np.arange(len(rawtrace))
-        xcut = x[max(0, start - padding) : min(stop + padding, len(rawtrace))]
+        xcut = x[padding_remove : len(rawtrace) - padding_remove]
 
         ax.plot(xcut, rawtrace_cut, color="black")
         ax.set_ylim(
@@ -1293,8 +1335,8 @@ class ClassVisualizer(QWidget):
             if same_scale_x:
                 # e.g. we define offset = (self.maxx - len(rawtrace)) / 2
                 offset = (self.maxx - len(rawtrace)) / 2
-                x0 = padding - 50 - offset
-                x1 = self.maxx + 50 - padding - offset
+                x0 = padding_remove - 50 - offset
+                x1 = self.maxx + 50 - padding_remove - offset
             else:
                 x0 = xcut[0] - 50
                 x1 = xcut[-1] + 50
@@ -1359,9 +1401,11 @@ class ClassVisualizer(QWidget):
 
     def run_peak_detection(self, event):
         dialog = peaks.PeakAnalysisDialog(self)
-        if dialog.exec():
+        result = dialog.exec()
+        if result == QDialog.DialogCode.Accepted:
             print("Peak detection done.")
-            # Enable the peak checkbox and retrigger display
+            # Always enable the overlay after a successful run. Explicitly
+            # redraw even if it was already checked and emitted no state change.
             self.color_peaks_checkbox.setChecked(True)
             self.display_traces()
 
@@ -1378,7 +1422,21 @@ class ClassVisualizer(QWidget):
                 dialog.exec()
 
     def recalculate_metadata(self, event=None):
-        for i in range(len(self.metadata_df)):
+        # create progress bar:
+        progress = QProgressDialog(
+            "Loading all traces ...",
+            "Cancel",
+            0,
+            2,
+            self,
+        )
+        if self.traces is None:
+            self.traces = self.parent.load_raw_traces()
+
+        # update the progress bar
+        progress.setValue(1)
+        progress.setLabelText("Calculating mean/peak/ECD ...")
+        for i in self.metadata_df.index:
             # check for category
             cat = self.metadata_df.at[i, "category"]
             if cat == 11 or cat == 12:
@@ -1398,6 +1456,9 @@ class ClassVisualizer(QWidget):
                 self.metadata_df.at[i, "Mean event current (nA)"] = mean_
                 self.metadata_df.at[i, "Peak current value (nA)"] = peak_
                 self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD
+        # close progress bar
+        progress.setValue(2)
+        progress.close()
         print(
             "Successfully recalculated metadata (Mean/peak event current (nA), Event charge deficit (ECD))"
         )
@@ -1422,7 +1483,17 @@ class ClassVisualizer(QWidget):
         - self.metadata_df['start_idx'][trace_index], self.metadata_df['stop_idx'][trace_index] if needed
         - self.plot_trace(...) to do the actual plotting logic
         """
-
+        progress = QProgressDialog(
+            "Loading all traces ...",
+            "Cancel",
+            0,
+            2,
+            self,
+        )
+        if self.traces is None:
+            self.traces = self.parent.load_raw_traces()
+        progress.setValue(1)
+        progress.setLabelText("Preparing figure ...")
         num_plots = len(indices)
         grid_size = ceil(num_plots**0.5)
 
@@ -1436,21 +1507,17 @@ class ClassVisualizer(QWidget):
             ax = axes[idx]
 
             # 1) Load the waveform from self.traces
-            if trace_index < 0 or trace_index >= len(self.traces):
-                print(f"Skipping invalid trace index {trace_index}")
-                continue
-            rawtrace = self.traces[f"trace_{trace_index}"]
-
-            # 2) Determine start/stop if you store them in the df
-            if (
-                "start_idx" in self.metadata_df.columns
-                and "stop_idx" in self.metadata_df.columns
-            ):
-                start = int(self.metadata_df.at[trace_index, "start_idx"])
-                stop = int(self.metadata_df.at[trace_index, "stop_idx"])
+            if isinstance(self.traces, dict):
+                trace_key = f"trace_{trace_index}"
+                if trace_key not in self.traces:
+                    print(f"Skipping missing trace index {trace_index}")
+                    continue
+                rawtrace = self.traces[trace_key]
             else:
-                start = 0
-                stop = len(rawtrace)
+                if trace_index < 0 or trace_index >= len(self.traces):
+                    print(f"Skipping invalid trace index {trace_index}")
+                    continue
+                rawtrace = self.traces[trace_index]
 
             # 3) Decide if we show scalebar
             # if same_scale_x and same_scale_y and idx != 0, we skip scalebar, else we keep scalebar0
@@ -1464,8 +1531,6 @@ class ClassVisualizer(QWidget):
             self.plot_trace(
                 ax,
                 rawtrace,
-                start,
-                stop,
                 same_scale_x=same_scale_x,
                 same_scale_y=same_scale_y,
                 index=show_event_id,
@@ -1484,6 +1549,8 @@ class ClassVisualizer(QWidget):
         plt.tight_layout()
         plt.savefig(filename, dpi=dpi, bbox_inches="tight")
         plt.close(fig)
+        progress.setValue(2)
+        progress.close()
         print(f"Saved figure to {filename}")
 
     def on_exit(self):

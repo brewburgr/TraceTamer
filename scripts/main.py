@@ -22,14 +22,15 @@ import pandas as pd
 import shutil
 
 # Import tab implementations:
-import tab1_load_preprocess
+# import tab1_load_preprocess
 import tab1_pyqtgraph
 
 # Import both visualization options (matplotlib and pyqtgraph)
-import tab2_2Dvisualization
+# import tab2_2Dvisualization
 import tab2_pyqtgraph
 import tab3_pyqtgraph
-import tab3_classvisualizer
+
+# import tab3_classvisualizer
 import tab4_singletrace
 
 
@@ -39,7 +40,12 @@ class App(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Interactive Plot GUI")
-        self.setGeometry(50, 50, 1200, 800)
+        # Set initial size to screen dimensions
+        screen = QApplication.primaryScreen()
+        screen_geom = screen.geometry()
+        self.setGeometry(0, 0, screen_geom.width(), screen_geom.height())
+        self.showMaximized()
+        self.base_title = "Interactive Plot GUI"
 
         self.hdf_filepath = None  # Track the currently open/created HDF5 file
 
@@ -79,10 +85,8 @@ class App(QMainWindow):
 
         # Add tab1 content
         self.tab1_layout = QVBoxLayout(self.tab1)
-        if self.use_pyqtgraph:
-            self.plot1 = tab1_pyqtgraph.LoadAndHistPyQtGraph(parent=self)
-        else:
-            self.plot1 = tab1_load_preprocess.LoadAndHist(parent=self)
+
+        self.plot1 = tab1_pyqtgraph.LoadAndHistPyQtGraph(parent=self)
         self.tab1_layout.addWidget(self.plot1)
 
         # We'll init tab2 and tab3 on demand
@@ -106,7 +110,7 @@ class App(QMainWindow):
         self.show_attributes_button.clicked.connect(self.show_attributes)
         button_layout.addWidget(self.show_attributes_button)
 
-        self.reset_button = QPushButton("Reset Program")
+        self.reset_button = QPushButton("Reset/Restart Program")
         self.reset_button.clicked.connect(self.reset_program)
         button_layout.addWidget(self.reset_button)
 
@@ -178,10 +182,7 @@ class App(QMainWindow):
         self.tab2_layout = QVBoxLayout(self.tab2)
 
         # Use PyQtGraph implementation if specified, otherwise use matplotlib
-        if self.use_pyqtgraph:
-            self.plot2 = tab2_pyqtgraph.TraceVisualizerPyQtGraph(parent=self)
-        else:
-            self.plot2 = tab2_2Dvisualization.TraceVisualizer(parent=self)
+        self.plot2 = tab2_pyqtgraph.TraceVisualizerPyQtGraph(parent=self)
 
         self.tab2_layout.addWidget(self.plot2)
         self.tab2active = True
@@ -212,11 +213,7 @@ class App(QMainWindow):
                     widget.deleteLater()
 
             # Reinitialize with new implementation
-            if self.use_pyqtgraph:
-                self.plot2 = tab2_pyqtgraph.TraceVisualizerPyQtGraph(parent=self)
-            else:
-                self.plot2 = tab2_2Dvisualization.TraceVisualizer(parent=self)
-
+            self.plot2 = tab2_pyqtgraph.TraceVisualizerPyQtGraph(parent=self)
             self.tab2_layout.addWidget(self.plot2)
 
             # Restore state if needed
@@ -277,7 +274,43 @@ class App(QMainWindow):
         self.tab_widget.setTabEnabled(1, True)
         self.tab_widget.setTabEnabled(2, True)
 
-    def load_raw_traces(self):
+    def _iter_available_processed_trace_nodes(self, hdf_file):
+        """Yield display labels and 2D array nodes from trace_data."""
+        if not hasattr(hdf_file.root, "trace_data"):
+            return
+
+        trace_data_grp = hdf_file.root.trace_data
+        list_of_nodes = []
+        if hasattr(trace_data_grp, "processed_traces"):
+            processed_grp = trace_data_grp.processed_traces
+            for node in processed_grp._f_list_nodes():
+                if getattr(node, "ndim", None) == 2 and hasattr(node, "read"):
+                    list_of_nodes.append((node._v_name, node))
+
+        if hasattr(trace_data_grp, "denoised_traces"):
+            denoised_supergrp = trace_data_grp.denoised_traces
+            for subgroup in denoised_supergrp._f_list_nodes():
+                subgroup_name = subgroup._v_name
+                for node in subgroup._f_list_nodes():
+                    if getattr(node, "ndim", None) == 2 and hasattr(node, "read"):
+                        print(
+                            f"Found 2D array node: {node._v_name} in subgroup: {subgroup_name}"
+                        )
+                        list_of_nodes.append(
+                            (f"{node._v_name} ({subgroup_name})", node)
+                        )
+        return list_of_nodes
+
+    def get_processed_trace_options(self):
+        """Return the available 2<D trace array labels."""
+        hdf_filepath = self.hdf_filepath
+        if not hdf_filepath or not os.path.exists(hdf_filepath):
+            return []
+
+        with tb.open_file(hdf_filepath, mode="r") as f:
+            return [x[0] for x in self._iter_available_processed_trace_nodes(f)]
+
+    def load_raw_traces(self, mode="all", ids=None):
         """
         Loads the raw_traces dataset from HDF5 and returns it as a NumPy array.
         Returns:
@@ -291,57 +324,90 @@ class App(QMainWindow):
         if not hdf_filepath or not os.path.exists(hdf_filepath):
             raise FileNotFoundError(f"No valid HDF file found at {hdf_filepath}")
         # Open the file in read mode
+        if mode == "single":
+            # check if ids is a list
+            if isinstance(ids, list):
+                if len(ids) > 1:
+                    print(
+                        "Warning: single mode selected but multiple IDs provided. Only the first ID will be loaded."
+                    )
+                    id = ids[0]  # Only keep the first ID
+                if len(ids) == 1:
+                    id = ids[0]
+            else:
+                try:
+                    id = int(ids)
+                except (ValueError, TypeError):
+                    raise ValueError(f"Invalid ID format: {ids}")
+
         traces = {}
         with tb.open_file(hdf_filepath, mode="r") as f:
             # Navigate to the raw_traces group
             raw_traces = f.root.trace_data.raw_traces
-
             # List all traces
-            trace_names = [node._v_name for node in raw_traces._f_list_nodes()]
-
+            if mode == "all":
+                trace_names = [node._v_name for node in raw_traces._f_list_nodes()]
+                # PyTables lists children by node name, which puts trace_10
+                # before trace_2.  Keep the dictionary in numeric trace order
+                # because callers such as the denoiser convert its values to a
+                # list and use the list position as the trace ID.
+                trace_names.sort(key=lambda name: int(name.rsplit("_", 1)[1]))
+            elif mode == "selected" and ids:
+                trace_names = [f"trace_{id_}" for id_ in ids]
+            elif mode == "single" and ids:
+                trace_names = [f"trace_{id}"]
+            else:
+                trace_names = []
+                print(
+                    "No valid mode or IDs provided. Returning empty dictionary. (load_raw_traces function)"
+                )
             # Load each trace as a numpy array
             for name in trace_names:
                 trace = raw_traces._f_get_child(name)
                 traces[name] = trace.read()  # Load data as a numpy array
-        return traces
+        if mode == "single" and traces:
+            # Return only the first trace if in single mode
+            return list(traces.values())[0]
 
-    def load_processed_traces(self, load_filtered=False, load_cut=False):
-        """
-        Loads the stretched_traces dataset from HDF5 and returns it as a NumPy array.
-        Returns:
-            np.ndarray: The stretched_traces array of shape (num_traces, threshold).
+        else:
+            return traces
 
-        Raises:
-            FileNotFoundError: If hdf_filepath is not valid.
-            ValueError: If stretched_traces does not exist in the file structure.
-        """
+    def load_processed_traces(
+        self,
+        load_filtered=False,
+        load_cut=False,
+        trace_type=None,
+    ):
+        """Load one of the available 2D trace arrays by display label."""
         hdf_filepath = self.hdf_filepath
         if not hdf_filepath or not os.path.exists(hdf_filepath):
             raise FileNotFoundError(f"No valid HDF file found at {hdf_filepath}")
 
         with tb.open_file(hdf_filepath, mode="r") as f:
-            # Safely navigate to the dataset
-            if not hasattr(f.root, "trace_data"):
-                raise ValueError("No 'trace_data' group found in HDF5.")
+            available_traces = self._iter_available_processed_trace_nodes(f)
 
-            trace_data_grp = f.root.trace_data
-            if not hasattr(trace_data_grp, "processed_traces"):
-                raise ValueError("No 'processed_traces' group found in HDF5.")
+            if not available_traces:
+                raise ValueError(
+                    "No 2D trace arrays found under /trace_data/processed_traces or /trace_data/denoised_traces."
+                )
 
-            proc_grp = trace_data_grp.processed_traces
-            if not hasattr(proc_grp, "stretched_traces"):
-                raise ValueError("No 'stretched_traces' dataset found in HDF5.")
-            if load_filtered:
-                arr = (
-                    proc_grp.filtered_traces.read()
-                )  # read the entire array into memory
-            elif load_cut:
-                arr = proc_grp.cut_traces.read()
-            else:
-                arr = (
-                    proc_grp.stretched_traces.read()
-                )  # read the entire array into memory
-            return arr
+            target_trace_type = trace_type
+            if target_trace_type is None:
+                if load_filtered:
+                    target_trace_type = "filtered_traces"
+                elif load_cut:
+                    target_trace_type = "cut_traces"
+                else:
+                    target_trace_type = available_traces[0][0]
+
+            for label, node in available_traces:
+                if label == target_trace_type:
+                    return node.read()
+
+        available_labels = ", ".join(label for label, _ in available_traces)
+        raise ValueError(
+            f"Requested trace type not found: {target_trace_type}. Available trace types: {available_labels}"
+        )
 
     def save_peak_df(self, object=None, name=None):
         """
@@ -517,6 +583,7 @@ class App(QMainWindow):
                     print(f"program_attributes -> CreationDate: {creation_date}")
 
             self.hdf_filepath = filename
+            self.update_window_title()
 
         except Exception as e:
             self.warning(f"Failed to load file:\n{e}")
@@ -537,16 +604,48 @@ class App(QMainWindow):
                     return
 
                 attrs = f.root.program_attributes._v_attrs
-                attr_text = f"Attributes from file:\n{self.hdf_filepath}\n\n"
+                attr_text = f"File Path: {self.hdf_filepath}\n"
+                attr_text += "\n--- HDF5 Attributes ---\n"
                 for name in attrs._v_attrnamesuser:
                     val = getattr(attrs, name)
                     attr_text += f"{name}: {val}\n"
+                if hasattr(
+                    f.root.program_attributes, "eventfinder_analysis_parameters"
+                ):
+                    # Show additional attributes if they exist
+                    attr_text += "\n--- Event finder parameters ---\n"
+                    additional_attrs = (
+                        f.root.program_attributes.eventfinder_analysis_parameters._v_attrs
+                    )
+                    for name in additional_attrs._v_attrnamesuser:
+                        val = getattr(additional_attrs, name)
+                        attr_text += f"{name}: {val}\n"
 
-            # Show in QMessageBox
-            QMessageBox.information(self, "Program Attributes", attr_text.strip())
+            # Show in a larger, selectable dialog
+            from PyQt6.QtWidgets import QDialog, QTextEdit
+
+            dialog = QDialog(self)
+            dialog.setWindowTitle("File Metadata")
+            dialog.setGeometry(100, 100, 600, 400)
+
+            text_edit = QTextEdit(dialog)
+            text_edit.setText(attr_text.strip())
+            text_edit.setReadOnly(True)
+
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(text_edit)
+            dialog.exec()
 
         except Exception as e:
             self.warning(f"Error reading attributes: {e}")
+
+    def update_window_title(self):
+        """Updates the window title to include the HDF filename."""
+        if self.hdf_filepath:
+            hdf_filename = os.path.basename(self.hdf_filepath)
+            self.setWindowTitle(f"{self.base_title} - {hdf_filename}")
+        else:
+            self.setWindowTitle(self.base_title)
 
     # -------------------------------
     # HDF5 Saving using PyTables
@@ -568,25 +667,30 @@ class App(QMainWindow):
             else:
                 self.create_hdf(custom_path=filename)
             self.hdf_filepath = filename
+            self.update_window_title()
 
-        with pd.HDFStore(self.hdf_filepath, mode="a", swmr=True) as store:
-            # Example: Save tab2 metadata if it exists
-            if self.current_tab == 0:
-                df = self.plot1.metadata_df
-                print("Saving metadata from tab1")
-            elif self.current_tab == 1:
-                df = self.plot2.metadata_df
-                print("Saving metadata from tab2")
-            elif self.current_tab == 2:
-                df = self.plot3.metadata_df
-                print("Saving metadata from tab3")
-            elif self.current_tab == 3:
-                df = self.plot4.metadata_df
-                print("Saving metadata from tab4")
-            else:
-                df = None
-            if df is not None:
-                try:
+        # Tab 1's DNA level is a program attribute rather than a DataFrame
+        # column, so persist it explicitly during every normal save as well.
+        if hasattr(self, "plot1") and hasattr(self.plot1, "persist_dna_level"):
+            self.plot1.persist_dna_level()
+
+        try:
+            with pd.HDFStore(self.hdf_filepath, mode="a", swmr=True) as store:
+                if self.current_tab == 0:
+                    df = self.plot1.metadata_df
+                    print("Saving metadata from tab1")
+                elif self.current_tab == 1:
+                    df = self.plot2.metadata_df
+                    print("Saving metadata from tab2")
+                elif self.current_tab == 2:
+                    df = self.plot3.metadata_df
+                    print("Saving metadata from tab3")
+                elif self.current_tab == 3:
+                    df = self.plot4.metadata_df
+                    print("Saving metadata from tab4")
+                else:
+                    df = None
+                if df is not None:
                     store.put(
                         "/trace_metadata/trace_metadata_table",
                         df,
@@ -594,34 +698,10 @@ class App(QMainWindow):
                         data_columns=True,
                     )
                     print("Saved DF to HDF")
-                except Exception as e:
-                    self.warning(f"Failed to save updated DF: {e}")
-            store.close()
-        return True
-
-    # -------------------------------
-    # Flip Traces Example
-    # -------------------------------
-    def flip_traces(self):
-        """Flips traces in HDF5 if stored as an array."""
-        if not self.hdf_filepath:
-            self.warning("No HDF5 file loaded.")
-            return
-
-        try:
-            with tb.open_file(self.hdf_filepath, mode="a") as f:
-                if "/trace_data" in f:
-                    trace_group = f.root.trace_data
-                    if hasattr(trace_group, "traces_processed"):
-                        trace_array = trace_group.traces_processed
-                        trace_array[:] = -trace_array[:]
-                        print("Traces flipped")
-                        return
-
-            self.warning("No processed traces found in HDF5.")
-
         except Exception as e:
-            self.warning(f"Error flipping traces:\n{e}")
+            self.warning(f"Failed to save updated DF: {e}")
+            return False
+        return True
 
     def reset_program(self):
         """Prompts to save, then resets the application if the user confirms."""
