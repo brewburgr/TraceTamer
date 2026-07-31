@@ -9,4 +9,6 @@ scikit-learn==1.6.1
 nptdms==1.10.0
 pyqtgraph==0.13.7
 scipy==1.15.2
+PyWavelets==1.7.0
+phate==1.0.11
 --prefer-binary
