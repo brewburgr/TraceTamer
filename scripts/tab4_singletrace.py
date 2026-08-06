@@ -230,7 +230,9 @@ class SingleEventViewer(QWidget):
         bottom_row.addWidget(self.btn_recalc)
 
         # Update all peak positions
-        self.btn_peak_positions = QPushButton("Update peak \n minima (all, argmin)")
+        self.btn_peak_positions = QPushButton(
+            "Update peak minima (argmin) \n and integrals (all traces)"
+        )
         self.btn_peak_positions.clicked.connect(self.update_all_peak_positions)
         bottom_row.addWidget(self.btn_peak_positions)
 
