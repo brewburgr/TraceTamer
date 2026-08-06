@@ -636,6 +636,11 @@ class PeakAnalysisDialog(QDialog):
                         ):
                             data[nn][5] = left
                             data[nn][6] = right
+                        # recalculate integral with new left and right limits
+                        integral = misc.calc_integral(
+                            -trace[int(data[nn][5]) : int(data[nn][6])]
+                        )
+                        data[nn][7] = integral
             allpeaks_global.extend(data)
 
         # Close progress dialog
