@@ -656,8 +656,12 @@ class LoadAndHistPyQtGraph(QWidget):
         self.btn_load_data = QPushButton("Load Data")
         self.btn_load_data.clicked.connect(lambda: self.on_load_data_clicked(tdms=True))
         controls_layout.addWidget(self.btn_load_data)
-
         """
+        # numpy loading button
+        self.btn_load_data_numpy = QPushButton("Load Data (NPZ/NPY)")
+        self.btn_load_data_numpy.clicked.connect(self.on_load_data_numpy_clicked)
+        controls_layout.addWidget(self.btn_load_data_numpy)
+        
         # hdf5 loading button for max custom hdf5 loading 
         self.btn_load_data_hdf5 = QPushButton("Load Data (hdf5)")
         self.btn_load_data_hdf5.clicked.connect(
@@ -769,6 +773,51 @@ class LoadAndHistPyQtGraph(QWidget):
         )
         if not loaded:
             return
+
+        self._finalize_loaded_data()
+
+    def on_load_data_numpy_clicked(self):
+        """Load NPZ entries or entries along an NPY array's outer dimension."""
+        numpy_file, _ = QFileDialog.getOpenFileName(
+            self, "Open NumPy File", "", "NumPy Files (*.npz *.npy)"
+        )
+        if not numpy_file:
+            return
+
+        try:
+            loaded = np.load(numpy_file, allow_pickle=True)
+            if isinstance(loaded, np.lib.npyio.NpzFile):
+                with loaded as archive:
+                    if not archive.files:
+                        self.warning("The selected NPZ file contains no traces.")
+                        return
+                    traces = [archive[name] for name in archive.files]
+            else:
+                if loaded.ndim == 0 or len(loaded) == 0:
+                    self.warning("The selected NPY file contains no traces.")
+                    return
+                traces = [np.asarray(trace) for trace in loaded]
+
+            # Ragged NPY collections are commonly stored as object arrays.
+            traces = [
+                trace.astype(float) if trace.dtype == object else trace
+                for trace in traces
+            ]
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self.warning(f"Error loading NumPy file: {exc}")
+            return
+
+        folder = os.path.dirname(numpy_file)
+        self.datapath = folder
+        self.parent.datapath = folder
+        self.file_names = [numpy_file] * len(traces)
+        self.raw_traces_mem = traces
+        self.rawfilelengths = [len(trace) if trace.ndim else 0 for trace in traces]
+        self.numfiles = len(traces)
+        self._finalize_loaded_data()
+
+    def _finalize_loaded_data(self):
+        """Validate loaded traces and refresh controls and histograms."""
 
         valid_pairs = [
             (arr, length)

@@ -2169,11 +2169,21 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         category_mask = self.selected_embedding_mask()
         if len(category_mask) != len(data):
-            self.warning(
+            common_row_count = min(len(data), len(category_mask))
+            reply = QMessageBox.warning(
+                self,
+                "Trace/metadata mismatch",
                 "The trace and metadata row counts do not match "
-                f"({len(data)} traces, {len(category_mask)} metadata rows)."
+                f"({len(data)} traces, {len(category_mask)} metadata rows).\n\n"
+                f"Continue using the first {common_row_count} matching rows? "
+                "The longer input will be truncated for this embedding only.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            return
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            data = data[:common_row_count]
+            category_mask = category_mask[:common_row_count]
         finite_mask = np.isfinite(data).all(axis=1)
         included = category_mask & finite_mask
         excluded_nonfinite = int((category_mask & ~finite_mask).sum())
@@ -2225,7 +2235,12 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.embedding_thread = QThread(self)
         self.embedding_worker = EmbeddingWorker(estimator, embedding_input)
         self.embedding_worker.moveToThread(self.embedding_thread)
-        self.pending_embedding = (method, included.copy(), dimension_count)
+        self.pending_embedding = (
+            method,
+            included.copy(),
+            dimension_count,
+            len(self.metadata_df),
+        )
         self.embedding_thread.started.connect(self.embedding_worker.run)
         self.embedding_worker.finished.connect(self.embedding_finished)
         self.embedding_worker.failed.connect(self.embedding_failed)
@@ -2249,10 +2264,16 @@ class TraceVisualizerPyQtGraph(QWidget):
 
     @pyqtSlot(object)
     def embedding_finished(self, result):
-        method, included, dimension_count = self.pending_embedding
+        method, included, dimension_count, output_row_count = self.pending_embedding
         if result is not None:
             try:
-                self.compute_embedding(result, method, included, dimension_count)
+                self.compute_embedding(
+                    result,
+                    method,
+                    included,
+                    dimension_count,
+                    output_row_count,
+                )
             except Exception as exc:
                 self.warning(f"{method} failed: {exc}")
         self.finish_embedding_thread()
@@ -2295,9 +2316,10 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.embedding_worker = None
             return False
 
-    def compute_embedding(self, result, method, included, dimension_count):
+    def compute_embedding(
+        self, result, method, included, dimension_count, output_row_count=None
+    ):
         """Display an embedding while preserving excluded rows as NaN."""
-        data = np.asarray(self.traces)
         result = np.asarray(result)
         if result.shape != (int(included.sum()), dimension_count):
             raise ValueError(
@@ -2305,8 +2327,18 @@ class TraceVisualizerPyQtGraph(QWidget):
                 f"received {result.shape}."
             )
 
-        full_result = np.full((len(data), dimension_count), np.nan, dtype=float)
-        full_result[included] = result
+        if output_row_count is None:
+            output_row_count = len(self.metadata_df)
+        if len(included) > output_row_count:
+            raise ValueError(
+                f"Embedding selection has {len(included)} rows but the output has "
+                f"only {output_row_count}."
+            )
+
+        full_result = np.full(
+            (output_row_count, dimension_count), np.nan, dtype=float
+        )
+        full_result[np.flatnonzero(included)] = result
 
         self.current_embedding_method = method
         self.embedding_result = full_result

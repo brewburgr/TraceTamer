@@ -263,8 +263,20 @@ class ClassVisualizer(QWidget):
         if peak_df_from_tab4:
             self.peak_df_name = peak_df_from_tab4
             with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
-                df = store[f"/peak_data/{self.peak_df_name}"]
-                self.peak_df = df
+                raw_df = store[f"/peak_data/{self.peak_df_name}"]
+                attributes = peaks.load_peak_attributes(
+                    store, self.peak_df_name, raw_df
+                )
+                self.peak_df = peaks.normalize_peak_df(raw_df)
+                self.peak_fit_df = peaks.load_peak_fit_df(
+                    store, self.peak_df_name
+                )
+                self.peak_plot_slope = attributes["plot_slope"]
+                self.peak_anchor_amplitude = attributes["anchor_amplitude"]
+                self.peak_fit_parameters = attributes["fit_parameters"]
+                self.peak_df.attrs["fit_parameters"] = dict(
+                    self.peak_fit_parameters
+                )
                 print("Loaded peak_df from Tab4 into Tab3.")
         # Re-setup categories
         # Clear existing category buttons (PyQt buttons) and layout items
@@ -1226,11 +1238,19 @@ class ClassVisualizer(QWidget):
         Color the peaks in the trace based on the peak_df.
         """
         # get the indices where trace_idx is present in the trace_id column in df
-        peak_indices = self.peak_df.index[self.peak_df["trace_id"] == trace_idx]  #
+        trace_mask = self.peak_df["trace_id"] == trace_idx
+        if "Dataset" in self.peak_df:
+            trace_mask &= self.peak_df["Dataset"] == getattr(
+                self, "trace_source", "Raw traces"
+            )
+        bigaussian_mask = peaks.bigaussian_status_mask(self.peak_df)
+        bigaussian_indices = self.peak_df.index[trace_mask & bigaussian_mask]
+        peak_indices = self.peak_df.index[trace_mask & ~bigaussian_mask]
+        if len(bigaussian_indices):
+            self.color_bigaussian_peaks(trace_idx, bigaussian_indices, ax)
         offset = self.metadata_df.at[trace_idx, "cut_start"]
-        import matplotlib.cm as cm
-
-        colors = cm.rainbow(np.linspace(0, 1, len(peak_indices)))
+        offset = 0 if pd.isna(offset) else int(offset)
+        colors = peaks.peak_colors(len(peak_indices))
         for i, p in enumerate(peak_indices):
             leftindex = int(self.peak_df.at[p, "left_index"] + offset)
             rightindex = int(self.peak_df.at[p, "right_index"] + offset)
@@ -1256,8 +1276,62 @@ class ClassVisualizer(QWidget):
                 interp_values,
                 where=(rawtrace[leftindex : rightindex + 1] < interp_values),
                 color=colors[i],
-                alpha=0.5,
             )
+
+    def color_bigaussian_peaks(self, trace_idx, peak_indices, ax):
+        """Draw the saved bi-Gaussian fit using the same layers as Tab 4."""
+        if not getattr(self, "peak_plot_slope", False):
+            return
+        fit_df = getattr(self, "peak_fit_df", pd.DataFrame())
+        if fit_df.empty:
+            return
+        fit_rows = fit_df[
+            (fit_df["trace_id"] == trace_idx)
+            & (fit_df["Dataset"] == getattr(self, "trace_source", "Raw traces"))
+        ]
+        if fit_rows.empty:
+            return
+        fit_row = fit_rows.iloc[-1]
+        peak_rows = self.peak_df.loc[peak_indices]
+        successful = peak_rows[peak_rows["fit_status"] == "success"]
+        offset = self.metadata_df.at[trace_idx, "cut_start"]
+        offset = 0 if pd.isna(offset) else int(offset)
+        local_x = np.arange(
+            int(fit_row["core_start"]), int(fit_row["core_end"]) + 1,
+            dtype=float,
+        )
+        display_x = local_x + offset
+        baseline = (
+            float(fit_row["baseline_slope"]) * local_x
+            + float(fit_row["baseline_intercept"])
+        )
+        reconstructed = baseline.copy()
+        sign = -1.0 if fit_row.get("polarity", "down") == "down" else 1.0
+        colors = peaks.peak_colors(len(successful))
+
+        for (_, peak), color in zip(successful.iterrows(), colors):
+            center = float(peak["fit_center"])
+            sigma = np.where(
+                local_x < center,
+                float(peak["fit_sigma_left"]),
+                float(peak["fit_sigma_right"]),
+            )
+            component = (
+                sign
+                * float(peak["fit_amplitude"])
+                * np.exp(-0.5 * ((local_x - center) / sigma) ** 2)
+            )
+            left, right = peaks.bigaussian_display_bounds(peak, fit_row)
+            mask = (local_x >= left) & (local_x <= right)
+            reconstructed += component
+            ax.fill_between(
+                display_x[mask], baseline[mask],
+                (baseline + component)[mask], color=color,
+            )
+
+        ax.plot(display_x, baseline, "b--", linewidth=2)
+        if len(successful):
+            ax.plot(display_x, reconstructed, color="red", linewidth=2)
 
     def create_single_subplot(self, nx, ny):
         """

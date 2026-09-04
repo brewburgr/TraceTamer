@@ -32,6 +32,7 @@ import tab3_pyqtgraph
 
 # import tab3_classvisualizer
 import tab4_singletrace
+import peaks
 
 
 class App(QMainWindow):
@@ -153,11 +154,19 @@ class App(QMainWindow):
             if not self.tab3active:
                 self.init_tab3()
             elif self.current_tab == 3:
-                self.plot3.re_init(peak_df_from_tab4=self.plot4.peak_df_name)
+                self.plot3.re_init(
+                    peak_df_from_tab4=self.plot4.peak_df_name,
+                    loadname=self.plot4.trace_source,
+                )
             else:
                 self.plot3.re_init()
 
         if tabindex == 3:
+            trace_source = (
+                getattr(self.plot3, "trace_source", "Raw traces")
+                if self.current_tab == 2
+                else getattr(getattr(self, "plot4", None), "trace_source", "Raw traces")
+            )
             if self.current_tab == 1:
                 comboindex = 1
             elif self.current_tab == 2:
@@ -165,16 +174,21 @@ class App(QMainWindow):
             else:
                 comboindex = 0
             if not self.tab4active:
-                self.init_tab4(init_combo=comboindex)
+                self.init_tab4(init_combo=comboindex, trace_source=trace_source)
             else:
                 if len(self.selected) == 1:
                     self.plot4.re_init(
                         initial_init=True,
                         init_combo=comboindex,
                         trace_idx=self.selected[0],
+                        trace_source=trace_source,
                     )
                 else:
-                    self.plot4.re_init(init_combo=comboindex, initial_init=True)
+                    self.plot4.re_init(
+                        init_combo=comboindex,
+                        initial_init=True,
+                        trace_source=trace_source,
+                    )
         self.current_tab = tabindex
 
     def init_tab2(self):
@@ -188,6 +202,7 @@ class App(QMainWindow):
         self.tab2active = True
 
     def toggle_visualization(self):
+        ### REMOVE ###
         """Toggle between matplotlib and PyQtGraph for Tab 2"""
         self.use_pyqtgraph = not self.use_pyqtgraph
         self.toggle_viz_button.setText(
@@ -228,11 +243,14 @@ class App(QMainWindow):
         self.tab3active = True
         self.tab_widget.setTabEnabled(3, True)
 
-    def init_tab4(self, trace_idx=0, init_combo=0):
+    def init_tab4(self, trace_idx=0, init_combo=0, trace_source="Raw traces"):
         self.tab4_layout = QVBoxLayout(self.tab4)
         # add dimensionality dropdown
         self.plot4 = tab4_singletrace.SingleEventViewer(
-            parent=self, trace_idx=trace_idx, init_combo=init_combo
+            parent=self,
+            trace_idx=trace_idx,
+            init_combo=init_combo,
+            trace_source=trace_source,
         )
         self.tab4_layout.addWidget(self.plot4)
         self.tab4active = True
@@ -458,7 +476,31 @@ class App(QMainWindow):
         table_path = f"/peak_data/{text}"
         try:
             with pd.HDFStore(hf_path, mode="r+") as store:
-                store.put(table_path, df, format="table", data_columns=True)
+                hdf_peak_df = peaks.prepare_peak_df_for_hdf(df)
+                store.put(table_path, hdf_peak_df, format="table", data_columns=True)
+                source = self.plot3 if self.current_tab == 2 else self.plot4
+                table_attrs = store.get_storer(table_path).attrs
+                table_attrs.plot_slope = bool(getattr(source, "peak_plot_slope", False))
+                table_attrs.anchor_amplitude = bool(
+                    getattr(source, "peak_anchor_amplitude", False)
+                )
+                fit_parameters = getattr(
+                    source,
+                    "peak_fit_parameters",
+                    df.attrs.get("fit_parameters", peaks.bigaussian_parameters()),
+                )
+                table_attrs.fit_parameters = peaks.bigaussian_parameters(fit_parameters)
+                fit_df = None
+                if self.current_tab == 2:
+                    fit_df = getattr(self.plot3, "peak_fit_df", None)
+                elif self.current_tab == 3:
+                    fit_df = getattr(self.plot4, "peak_fit_df", None)
+                fit_key = peaks.peak_fit_key(text)
+                if fit_df is not None and not fit_df.empty:
+                    hdf_fit_df = peaks.prepare_peak_fit_df_for_hdf(fit_df)
+                    store.put(fit_key, hdf_fit_df, format="table", data_columns=True)
+                elif fit_key in store:
+                    store.remove(fit_key)
             # Store the name for future reference
             print(f"DataFrame saved as {table_path} in {hf_path}")
             return True

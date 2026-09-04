@@ -2,7 +2,6 @@ import sys
 import h5py
 import pandas as pd
 import numpy as np
-import matplotlib
 
 from PyQt6.QtWidgets import (
     QApplication,
@@ -19,7 +18,9 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QLabel,
     QDialog,
+    QDialogButtonBox,
     QGroupBox,
+    QGridLayout,
 )
 from PyQt6.QtGui import QAction
 from PyQt6.QtCore import Qt
@@ -49,19 +50,32 @@ class CustomViewBox(pg.ViewBox):
         self.time = 0
         if time.time() - self.time < 0.2:
             return
+        if self.main_window.bigaussian_drag is not None:
+            self.main_window.stop_bigaussian_drag()
+            ev.accept()
+            return
         # 1) If we are already dragging a marker, stop it immediately
         if self.main_window.dragging:
             self.main_window.stop_dragging()
+
+        elif self.main_window.add_bigaussian_peak:
+            mouse_point = self.mapSceneToView(ev.scenePos())
+            self.main_window.add_bigaussian_peak_at(mouse_point.x())
 
         elif self.main_window.delete_peak:
             # get click position
             pos = ev.scenePos()
             mouse_point = self.mapSceneToView(pos)  # Convert to data coordinates
             x_click, y_click = mouse_point.x(), mouse_point.y()
-            for area in self.main_window.peak_areas:
+            for area in self.main_window.bigaussian_peak_areas:
                 if area[0] <= x_click <= area[1]:
-                    self.main_window.remove_peak(area[2])
+                    self.main_window.delete_bigaussian_peak(area[2])
                     break
+            else:
+                for area in self.main_window.peak_areas:
+                    if area[0] <= x_click <= area[1]:
+                        self.main_window.remove_peak(area[2])
+                        break
 
             self.main_window.delete_peak = False
             # reset Button
@@ -74,26 +88,47 @@ class CustomViewBox(pg.ViewBox):
 
 
 class SingleEventViewer(QWidget):
-    def __init__(self, parent=None, trace_idx=0, init_combo=0):
+    def __init__(
+        self, parent=None, trace_idx=0, init_combo=0, trace_source="Raw traces"
+    ):
         super().__init__(parent)
         self.parent = parent
         # self.setWindowTitle("PyQt6 + pyqtgraph: Click-to-Start/Stop Marker Drag")
         self.trace_idx = trace_idx
+        self.trace_source = trace_source or "Raw traces"
         self.add_peak_left = False
         self.add_peak_right = False
+        self.add_bigaussian_peak = False
         self.delete_peak = False
         self.peak_areas = []
+        self.bigaussian_peak_areas = []
+        self.peak_attribute_selection = {"peak_position", "integral (fC)"}
+        self.peak_attribute_selection_customized = False
+        self.attribute_label_y_positions = []
+        self.bigaussian_drag = None
+        self.bigaussian_handle_item = None
+        self.bigaussian_working_peaks = pd.DataFrame()
+        self.bigaussian_working_fit = None
         # ---------------------
         # 1) Load the Data
         # ---------------------
         # freeze combobox action
         self.load_dfs()
         self.init_gui()
-        self.re_init(init_combo, initial_init=True)
+        self.re_init(init_combo=init_combo, initial_init=True)
 
-    def re_init(self, trace_idx=None, init_combo=None, initial_init=False):
+    def re_init(
+        self,
+        trace_idx=None,
+        init_combo=None,
+        initial_init=False,
+        trace_source=None,
+    ):
         if trace_idx is not None:
             self.trace_idx = trace_idx
+        if trace_source is not None:
+            self.trace_source = trace_source or "Raw traces"
+        self.refresh_trace_source_combo(default_text=self.trace_source)
         if initial_init:
             self.init_combo(init_combo)
             self.load_dfs()
@@ -161,6 +196,14 @@ class SingleEventViewer(QWidget):
         top_row.addWidget(self.combo_select)
         # trigger selection once
 
+        self.trace_source_combo = QComboBox()
+        self.trace_source_combo.currentTextChanged.connect(
+            self.on_trace_source_changed
+        )
+        top_row.addWidget(QLabel("Trace source:"))
+        top_row.addWidget(self.trace_source_combo)
+        self.refresh_trace_source_combo(default_text=self.trace_source)
+
         # 3) Textfield + "Go" button
         self.edit_goto = QLineEdit()
         self.edit_goto.setPlaceholderText(f"Trace ID, current {self.trace_idx}")
@@ -170,6 +213,15 @@ class SingleEventViewer(QWidget):
         self.btn_goto = QPushButton("Go (Enter)")
         self.btn_goto.clicked.connect(self.on_goto_trace)
         top_row.addWidget(self.btn_goto)
+
+        self.check_peak_attributes = QCheckBox("Show peak attributes")
+        self.check_peak_attributes.setChecked(False)
+        self.check_peak_attributes.stateChanged.connect(self.plot_trace)
+        top_row.addWidget(self.check_peak_attributes)
+
+        self.btn_select_attributes = QPushButton("Select attributes")
+        self.btn_select_attributes.clicked.connect(self.select_peak_attributes)
+        top_row.addWidget(self.btn_select_attributes)
 
         ### add checkbutton for hiding shadowing of peaks etc
         self.check_hide = QCheckBox("Shadowing active")
@@ -219,6 +271,15 @@ class SingleEventViewer(QWidget):
         self.btn_remove_peak = QPushButton("Delete peak (D)")
         self.btn_remove_peak.clicked.connect(self.on_remove_peak)
         bottom_row.addWidget(self.btn_remove_peak)
+
+        self.override_mode_combo = QComboBox()
+        self.override_mode_combo.addItems(
+            ["Width override", "Segment & width override", "Full override"]
+        )
+        self.override_mode_combo.setCurrentIndex(0)
+        self.override_mode_combo.setEnabled(False)
+        self.override_mode_combo.currentIndexChanged.connect(self.plot_trace)
+        bottom_row.addWidget(self.override_mode_combo)
 
         # text for explaining r and s commands
         self.label = QLabel("R: move right event limit\nW: move left event limit")
@@ -270,6 +331,20 @@ class SingleEventViewer(QWidget):
                     if dialog.exec():
                         self.peak_df_name = self.parent.plot3.peak_df_name
                         self.peak_df = self.parent.plot3.peak_df
+                        self.peak_fit_df = getattr(
+                            self.parent.plot3, "peak_fit_df", pd.DataFrame()
+                        )
+                        self.peak_plot_slope = getattr(
+                            self.parent.plot3, "peak_plot_slope", False
+                        )
+                        self.peak_anchor_amplitude = getattr(
+                            self.parent.plot3, "peak_anchor_amplitude", False
+                        )
+                        self.peak_fit_parameters = getattr(
+                            self.parent.plot3,
+                            "peak_fit_parameters",
+                            peaks.bigaussian_parameters(),
+                        )
                         print(f"Loaded peak DataFrame: {self.peak_df_name}")
                     else:
                         # User cancelled or no selection made - create dummy
@@ -279,6 +354,20 @@ class SingleEventViewer(QWidget):
                     # Single peak dataset automatically loaded
                     self.peak_df_name = self.parent.plot3.peak_df_name
                     self.peak_df = self.parent.plot3.peak_df
+                    self.peak_fit_df = getattr(
+                        self.parent.plot3, "peak_fit_df", pd.DataFrame()
+                    )
+                    self.peak_plot_slope = getattr(
+                        self.parent.plot3, "peak_plot_slope", False
+                    )
+                    self.peak_anchor_amplitude = getattr(
+                        self.parent.plot3, "peak_anchor_amplitude", False
+                    )
+                    self.peak_fit_parameters = getattr(
+                        self.parent.plot3,
+                        "peak_fit_parameters",
+                        peaks.bigaussian_parameters(),
+                    )
                     print(f"Auto-loaded peak DataFrame: {self.peak_df_name}")
                 elif x == "Load0":
                     # No peak data available - create dummy
@@ -291,33 +380,55 @@ class SingleEventViewer(QWidget):
                 self._create_dummy_peak_df()
         else:
             with pd.HDFStore(self.parent.hdf_filepath, mode="r") as store:
-                df = store[f"/peak_data/{self.peak_df_name}"]
-                self.peak_df = df
+                raw_df = store[f"/peak_data/{self.peak_df_name}"]
+                attributes = peaks.load_peak_attributes(
+                    store, self.peak_df_name, raw_df
+                )
+                self.peak_df = peaks.normalize_peak_df(raw_df)
+                self.peak_fit_df = peaks.load_peak_fit_df(
+                    store, self.peak_df_name
+                )
+                self.peak_plot_slope = attributes["plot_slope"]
+                self.peak_anchor_amplitude = attributes["anchor_amplitude"]
+                self.peak_fit_parameters = attributes["fit_parameters"]
+                self.peak_df.attrs["fit_parameters"] = dict(
+                    self.peak_fit_parameters
+                )
                 # Ensure parent also has the same data
-                self.parent.plot3.peak_df = df.copy()
+                self.parent.plot3.peak_df = self.peak_df.copy()
+                self.parent.plot3.peak_fit_df = self.peak_fit_df.copy()
+                self.parent.plot3.peak_plot_slope = self.peak_plot_slope
+                self.parent.plot3.peak_anchor_amplitude = self.peak_anchor_amplitude
+                self.parent.plot3.peak_fit_parameters = self.peak_fit_parameters
                 self.parent.plot3.peak_df_name = self.peak_df_name
                 print(f"Loaded peak DataFrame: {self.peak_df_name}")
 
     def _create_dummy_peak_df(self):
         """Create a dummy peak dataframe when no peak data is available"""
-        self.peak_df = pd.DataFrame(
-            columns=[
-                "trace_id",
-                "peak_id",
-                "peak_position",
-                "peak_heights",
-                "left_index",
-                "right_index",
-                "modified_tab4",
-            ],
-            dtype=object,
-        )
+        self.peak_df = pd.DataFrame(columns=peaks.PEAK_COLUMNS, dtype=object)
         # dummy entry to avoid error
-        self.peak_df.loc[0] = [-1, 0, 0, 0, 0, 0, "Dummy"]
+        self.peak_df.loc[0] = {
+            "trace_id": -1,
+            "peak_id": 0,
+            "peak_position": 0,
+            "peak_heights": 0,
+            "left_index": 0,
+            "right_index": 0,
+            "Dataset": "Raw traces",
+            "edit_status": "Dummy",
+        }
         # Set the peak_df_name and save with specific name for tab4
         self.peak_df_name = "peak_df_tab4"
         self.parent.plot3.peak_df_name = "peak_df_tab4"
         self.parent.plot3.peak_df = self.peak_df.copy()
+        self.peak_fit_df = pd.DataFrame(columns=peaks.BIGAUSSIAN_FIT_COLUMNS)
+        self.peak_plot_slope = False
+        self.peak_anchor_amplitude = False
+        self.peak_fit_parameters = peaks.bigaussian_parameters()
+        self.parent.plot3.peak_fit_df = self.peak_fit_df.copy()
+        self.parent.plot3.peak_plot_slope = False
+        self.parent.plot3.peak_anchor_amplitude = False
+        self.parent.plot3.peak_fit_parameters = self.peak_fit_parameters
 
         # Save to HDF file
         try:
@@ -327,8 +438,80 @@ class SingleEventViewer(QWidget):
             self.warning(f"Error saving dummy peak_df: {e}")
         self.warning("No peak data available. Created peak DataFrame: peak_df_tab4")
 
+    def available_trace_sources(self):
+        """Return raw and saved denoised trace groups available to Tab 4."""
+        sources = ["Raw traces"]
+        hf_path = self.parent.hdf_filepath
+        if not hf_path:
+            return sources
+        try:
+            with h5py.File(hf_path, "r") as hdf_file:
+                root_path = "/trace_data/denoised_traces"
+                if root_path in hdf_file:
+                    sources.extend(sorted(hdf_file[root_path].keys()))
+        except (OSError, KeyError) as exc:
+            print(f"Could not refresh Tab 4 trace sources: {exc}")
+        return sources
+
+    def refresh_trace_source_combo(self, default_text=None):
+        """Refresh the source selector while preserving a valid selection."""
+        if not hasattr(self, "trace_source_combo"):
+            return
+        source = default_text or self.trace_source or "Raw traces"
+        sources = self.available_trace_sources()
+        if source not in sources:
+            source = "Raw traces"
+        self.trace_source = source
+        self.trace_source_combo.blockSignals(True)
+        self.trace_source_combo.clear()
+        self.trace_source_combo.addItems(sources)
+        self.trace_source_combo.setCurrentText(source)
+        self.trace_source_combo.blockSignals(False)
+
+    def on_trace_source_changed(self, source):
+        """Reload the current event from the selected raw/denoised source."""
+        if not source or source == self.trace_source:
+            return
+        self.trace_source = source
+        self.traces = None
+        self.load_data()
+        self.plot_trace()
+
+    def load_trace(self, trace_id):
+        """Load one event from the active source without loading every trace."""
+        if self.trace_source == "Raw traces":
+            return self.parent.load_raw_traces(mode="single", ids=[trace_id])
+
+        path = (
+            f"/trace_data/denoised_traces/{self.trace_source}/trace_{trace_id}"
+        )
+        with h5py.File(self.parent.hdf_filepath, "r") as hdf_file:
+            if path not in hdf_file:
+                raise KeyError(
+                    f"Trace {trace_id} is unavailable in {self.trace_source}"
+                )
+            return hdf_file[path][()]
+
+    def load_trace_bundle(self):
+        """Load all traces from the active source for bulk recalculation."""
+        if self.trace_source == "Raw traces":
+            return self.parent.load_raw_traces(mode="all")
+
+        group_path = f"/trace_data/denoised_traces/{self.trace_source}"
+        with h5py.File(self.parent.hdf_filepath, "r") as hdf_file:
+            if group_path not in hdf_file:
+                raise KeyError(f"Trace source no longer exists: {self.trace_source}")
+            source_group = hdf_file[group_path]
+            return {
+                name: source_group[name][()]
+                for name in sorted(
+                    (name for name in source_group if name.startswith("trace_")),
+                    key=lambda name: int(name.rsplit("_", 1)[1]),
+                )
+            }
+
     def load_data(self):
-        self.trace = self.parent.load_raw_traces(mode="single", ids=[self.trace_idx])
+        self.trace = self.load_trace(self.trace_idx)
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         # Identify peak boundaries for the chosen trace (just an example)
@@ -359,9 +542,27 @@ class SingleEventViewer(QWidget):
         self.metadata_df.at[self.trace_idx, "stop"] = self.event_end
         indices = [self.start, self.event_end]
         labels = ["start", "stop"]
-        self.peak_indices = self.peak_df[
-            self.peak_df["trace_id"] == self.trace_idx
+        trace_peak_mask = self.peak_df["trace_id"] == self.trace_idx
+        if "Dataset" in self.peak_df:
+            trace_peak_mask &= self.peak_df["Dataset"] == self.trace_source
+        bigaussian_mask = peaks.bigaussian_status_mask(self.peak_df)
+        self.bigaussian_peak_indices = self.peak_df[
+            trace_peak_mask & bigaussian_mask
         ].index
+        self.peak_indices = self.peak_df[
+            trace_peak_mask & ~bigaussian_mask
+        ].index
+        has_bigaussian = len(self.bigaussian_peak_indices) > 0
+        bigaussian_mode = bool(getattr(self, "peak_plot_slope", False))
+        if hasattr(self, "override_mode_combo"):
+            self.override_mode_combo.setEnabled(bigaussian_mode)
+            if not bigaussian_mode:
+                self.override_mode_combo.setCurrentIndex(0)
+        if hasattr(self, "btn_reset_positions"):
+            self.btn_reset_positions.setEnabled(True)
+        for button_name in ("btn_add_peak", "btn_remove_peak"):
+            if hasattr(self, button_name):
+                getattr(self, button_name).setEnabled(True)
         for peak in self.peak_indices:
             left_index = int(self.peak_df.at[peak, "left_index"] + self.offset)
             right_index = int(self.peak_df.at[peak, "right_index"] + self.offset)
@@ -395,6 +596,21 @@ class SingleEventViewer(QWidget):
                 }
             )
 
+        self.bigaussian_working_peaks = self.peak_df.loc[
+            self.bigaussian_peak_indices
+        ].copy()
+        if "peak_position" in self.bigaussian_working_peaks:
+            self.bigaussian_working_peaks["peak_position"] = (
+                self.bigaussian_working_peaks["peak_position"].astype(float)
+            )
+        fit_rows = self.peak_fit_df[
+            (self.peak_fit_df["trace_id"] == self.trace_idx)
+            & (self.peak_fit_df["Dataset"] == self.trace_source)
+        ] if not self.peak_fit_df.empty else pd.DataFrame()
+        self.bigaussian_working_fit = (
+            fit_rows.iloc[-1].copy() if not fit_rows.empty else None
+        )
+
     def update_df(self, metadata_only=False):
         start = self.data_list[0]["pos"][0]
         end = self.data_list[1]["pos"][0]
@@ -409,6 +625,15 @@ class SingleEventViewer(QWidget):
         self.metadata_df.at[self.trace_idx, "Peak current value (nA)"] = peak_
         self.metadata_df.at[self.trace_idx, "Event charge deficit (fC)"] = ECD
         if metadata_only:
+            return
+        has_bigaussian = self.peak_df[
+            (self.peak_df["trace_id"] == self.trace_idx)
+            & peaks.bigaussian_status_mask(self.peak_df)
+        ].shape[0] > 0
+        if has_bigaussian or self.bigaussian_working_fit is not None:
+            self.commit_bigaussian_working_state()
+            self.parent.plot3.metadata_df = self.metadata_df.copy()
+            print("Bi-Gaussian marker edits skipped; use the fit-aware Add/Delete controls.")
             return
         if len(self.data_list) > 2:
             cut_list = self.data_list[2:]
@@ -432,7 +657,7 @@ class SingleEventViewer(QWidget):
 
                     modified_ = left["data"]["modified"] or right["data"]["modified"]
                     if modified_:
-                        self.peak_df.loc[id, "modified_tab4"] = "Shifted"
+                        self.peak_df.loc[id, "edit_status"] = "Shifted in Tab4"
             """
 
             mini_data = []
@@ -451,7 +676,7 @@ class SingleEventViewer(QWidget):
                     continue
                 # Extract peak_id if available; assign None if it's non-numeric
                 if left["data"]["added"]:
-                    modlabel = "Added"
+                    modlabel = "Added in Tab4"
                     base_dict = {col: np.nan for col in all_columns}
                     update = True
 
@@ -494,7 +719,7 @@ class SingleEventViewer(QWidget):
                         )
                         continue
                     if left["data"]["modified"] or right["data"]["modified"]:
-                        modlabel = "Shifted"
+                        modlabel = "Shifted in Tab4"
                         update = True
                     else:
                         update = False
@@ -516,7 +741,8 @@ class SingleEventViewer(QWidget):
                             "peak_heights": maxheight,
                             "left_index": left_pos - self.offset,
                             "right_index": right_pos - self.offset,
-                            "modified_tab4": modlabel,
+                            "Dataset": self.trace_source,
+                            "edit_status": modlabel,
                             "integral (fC)": integral,
                         }
                     )
@@ -599,7 +825,10 @@ class SingleEventViewer(QWidget):
         else:
             self.warning("No data_list found")
         self.peak_areas = []
-        for n in range(len(self.data_list) // 2):
+        self.bigaussian_peak_areas = []
+        area_count = len(self.data_list) // 2
+        peak_colors = peaks.peak_colors(max(0, area_count - 1))
+        for n in range(area_count):
             # check for nans
             start_idx = self.data_list[2 * n]["pos"][0]
             end_idx = self.data_list[2 * n + 1]["pos"][0]
@@ -630,9 +859,9 @@ class SingleEventViewer(QWidget):
                     curve_bottom, curve_top, brush=pg.mkBrush(128, 128, 128, 60)
                 )
             else:
-                val = n / (len(self.data_list) // 2)
-                color = matplotlib.cm.rainbow(val)  # RGBA in [0..1]
-                color_255 = [int(255 * c) for c in color[:3]] + [120]
+                color_255 = [
+                    int(round(channel * 255)) for channel in peak_colors[n - 1]
+                ]
                 # linear interpolation between the two peaks
                 y_top = np.interp(
                     xvals, [start_idx, end_idx], [y_bottom[0], y_bottom[-1]]
@@ -647,6 +876,8 @@ class SingleEventViewer(QWidget):
             if self.check_hide.isChecked():
                 self.plot_item.addItem(fill_item)
         self.plot_item.plot(self.x, self.y, pen="k")
+        self.plot_bigaussian_overlay()
+        self.plot_peak_attributes()
         # self.plot_widget.scene().sigMouseClicked.connect(self.on_screen_clicked)
         # Connect for clicks
         self.scatter_plot.sigClicked.connect(self.on_marker_clicked)
@@ -654,6 +885,706 @@ class SingleEventViewer(QWidget):
         # Let the plot auto-range
         if autorange:
             self.do_autorange()
+
+    def _override_mode(self):
+        return (
+            self.override_mode_combo.currentIndex()
+            if hasattr(self, "override_mode_combo")
+            else 0
+        )
+
+    def plot_bigaussian_overlay(self):
+        """Draw colored fitted components and one export-friendly fit curve."""
+        if not hasattr(self, "peak_fit_df") or self.peak_fit_df.empty:
+            return
+        fit_rows = self.peak_fit_df[
+            (self.peak_fit_df["trace_id"] == self.trace_idx)
+            & (self.peak_fit_df["Dataset"] == self.trace_source)
+        ]
+        if fit_rows.empty:
+            return
+        fit_row = (
+            self.bigaussian_working_fit
+            if self.bigaussian_working_fit is not None
+            else fit_rows.iloc[-1]
+        )
+        peak_rows = (
+            self.bigaussian_working_peaks
+            if not self.bigaussian_working_peaks.empty
+            else self.peak_df.loc[getattr(self, "bigaussian_peak_indices", [])]
+        )
+        if not getattr(self, "peak_plot_slope", False):
+            return
+
+        core_start = int(fit_row["core_start"])
+        core_end = int(fit_row["core_end"])
+        local_x = np.arange(core_start, core_end + 1, dtype=float)
+        display_x = local_x + self.offset
+        baseline = (
+            float(fit_row["baseline_slope"]) * local_x
+            + float(fit_row["baseline_intercept"])
+        )
+        polarity_sign = -1.0 if fit_row.get("polarity", "down") == "down" else 1.0
+        successful_peaks = peak_rows[peak_rows["fit_status"] == "success"]
+        colors = peaks.peak_colors(len(successful_peaks))
+        reconstructed = baseline.copy()
+        component_data = []
+        for (peak_index, peak), color in zip(successful_peaks.iterrows(), colors):
+            left, right = peaks.bigaussian_display_bounds(peak, fit_row)
+            center = float(peak["fit_center"])
+            sigma_left = float(peak["fit_sigma_left"])
+            sigma_right = float(peak["fit_sigma_right"])
+            sigma = np.where(local_x < center, sigma_left, sigma_right)
+            component = (
+                polarity_sign
+                * float(peak["fit_amplitude"])
+                * np.exp(-0.5 * ((local_x - center) / sigma) ** 2)
+            )
+            component_mask = (local_x >= left) & (local_x <= right)
+            reconstructed += component
+            component_data.append((left, right, baseline + component, color))
+            self.bigaussian_peak_areas.append(
+                [left + self.offset, right + self.offset, peak_index]
+            )
+
+        full_override = self._override_mode() == 2
+        self.plot_item.plot(
+            display_x,
+            baseline,
+            pen=pg.mkPen(
+                "r" if full_override else "b",
+                width=2,
+                style=Qt.PenStyle.SolidLine
+                if full_override
+                else Qt.PenStyle.DashLine,
+            ),
+            name="Fitted baseline",
+        )
+        for left, right, component_curve, color in component_data:
+            if not self.check_hide.isChecked():
+                continue
+            mask = (local_x >= left) & (local_x <= right)
+            if not np.any(mask):
+                continue
+            baseline_item = pg.PlotDataItem(display_x[mask], baseline[mask])
+            component_item = pg.PlotDataItem(display_x[mask], component_curve[mask])
+            rgba = tuple(int(round(channel * 255)) for channel in color)
+            self.plot_item.addItem(
+                pg.FillBetweenItem(
+                    component_item,
+                    baseline_item,
+                    brush=pg.mkBrush(rgba),
+                )
+            )
+        if len(successful_peaks):
+            # A single PlotDataItem gives SVG/PDF exporters one continuous path
+            # instead of one independently selectable segment per fitted peak.
+            self.plot_item.plot(
+                display_x,
+                reconstructed,
+                pen=pg.mkPen("r", width=2),
+                name="Bi-Gaussian reconstruction",
+            )
+        self.add_bigaussian_handles(peak_rows, fit_row, baseline, local_x)
+
+    def add_bigaussian_handles(self, peak_rows, fit_row, baseline, local_x):
+        """Add width and baseline/core handles for the current fitted event."""
+        spots = []
+        sign = -1.0 if fit_row.get("polarity", "down") == "down" else 1.0
+        half_factor = np.sqrt(2.0 * np.log(2.0))
+        override_mode = self._override_mode()
+        for peak_index, peak in peak_rows.iterrows():
+            if peak.get("fit_status") != "success":
+                continue
+            center = float(peak["fit_center"])
+            amplitude = float(peak["fit_amplitude"])
+            for side, sigma in (
+                ("left", float(peak["fit_sigma_left"])),
+                ("right", float(peak["fit_sigma_right"])),
+            ):
+                x_value = center + (-1 if side == "left" else 1) * half_factor * sigma
+                baseline_y = (
+                    float(fit_row["baseline_slope"]) * x_value
+                    + float(fit_row["baseline_intercept"])
+                )
+                spots.append(
+                    {
+                        "pos": (x_value + self.offset, baseline_y + sign * 0.5 * amplitude),
+                        "symbol": "o",
+                        "size": 11,
+                        "pen": pg.mkPen("k"),
+                        "brush": pg.mkBrush(255, 215, 0),
+                        "data": {
+                            "kind": f"width_{side}",
+                            "peak_index": peak_index,
+                        },
+                    }
+                )
+            if override_mode == 2:
+                baseline_center = (
+                    float(fit_row["baseline_slope"]) * center
+                    + float(fit_row["baseline_intercept"])
+                )
+                spots.append(
+                    {
+                        "pos": (
+                            center + self.offset,
+                            baseline_center + sign * amplitude,
+                        ),
+                        "symbol": "o",
+                        "size": 13,
+                        "pen": pg.mkPen("k"),
+                        "brush": pg.mkBrush("r"),
+                        "data": {
+                            "kind": "peak_apex",
+                            "peak_index": peak_index,
+                        },
+                    }
+                )
+
+        core_start = float(fit_row["core_start"])
+        core_end = float(fit_row["core_end"])
+        self.manual_baseline_points = {
+            "start": [
+                core_start + self.offset,
+                float(fit_row["baseline_slope"]) * core_start
+                + float(fit_row["baseline_intercept"]),
+            ],
+            "end": [
+                core_end + self.offset,
+                float(fit_row["baseline_slope"]) * core_end
+                + float(fit_row["baseline_intercept"]),
+            ],
+        }
+        full_override = override_mode == 2
+        if override_mode >= 1:
+            for endpoint in ("start", "end"):
+                spots.append(
+                    {
+                        "pos": tuple(self.manual_baseline_points[endpoint]),
+                        "symbol": "s",
+                        "size": 13,
+                        "pen": pg.mkPen("k"),
+                        "brush": pg.mkBrush("r" if full_override else "b"),
+                        "data": {
+                            "kind": f"baseline_{endpoint}"
+                            if full_override
+                            else f"core_{endpoint}"
+                        },
+                    }
+                )
+        for handle_index, spot in enumerate(spots):
+            spot["data"]["handle_index"] = handle_index
+        self.bigaussian_handle_spots = spots
+        self.bigaussian_handle_item = pg.ScatterPlotItem(spots=spots)
+        self.bigaussian_handle_item.sigClicked.connect(
+            self.on_bigaussian_handle_clicked
+        )
+        self.plot_item.addItem(self.bigaussian_handle_item)
+
+    def on_bigaussian_handle_clicked(self, _item, points):
+        if not points:
+            return
+        if self.bigaussian_drag is not None:
+            self.stop_bigaussian_drag()
+            return
+        point = points[0]
+        self.bigaussian_drag = dict(point.data())
+        try:
+            self.plot_widget.scene().sigMouseMoved.connect(
+                self.on_bigaussian_handle_moved
+            )
+        except (TypeError, RuntimeError):
+            pass
+
+    def on_bigaussian_handle_moved(self, scene_pos):
+        if self.bigaussian_drag is None:
+            return
+        mouse = self.custom_vb.mapSceneToView(scene_pos)
+        x_display, y_value = float(mouse.x()), float(mouse.y())
+        kind = self.bigaussian_drag["kind"]
+        handle_index = self.bigaussian_drag["handle_index"]
+        fit_row = self.bigaussian_working_fit
+        if kind.startswith("width_"):
+            peak_index = self.bigaussian_drag["peak_index"]
+            if peak_index not in self.bigaussian_working_peaks.index:
+                return
+            peak = self.bigaussian_working_peaks.loc[peak_index]
+            center = float(peak["fit_center"])
+            x_relative = x_display - self.offset
+            side = kind.rsplit("_", 1)[1]
+            if side == "left":
+                x_relative = min(x_relative, center - 0.25)
+            else:
+                x_relative = max(x_relative, center + 0.25)
+            sigma = abs(x_relative - center) / np.sqrt(2.0 * np.log(2.0))
+            column = "fit_sigma_left" if side == "left" else "fit_sigma_right"
+            self.bigaussian_working_peaks.at[peak_index, column] = sigma
+            self.bigaussian_working_peaks.at[
+                peak_index, "integral (fC)"
+            ] = peaks.bigaussian_full_integral(
+                peak["fit_amplitude"],
+                self.bigaussian_working_peaks.at[peak_index, "fit_sigma_left"],
+                self.bigaussian_working_peaks.at[peak_index, "fit_sigma_right"],
+            )
+            self.bigaussian_working_peaks.at[
+                peak_index, "edit_status"
+            ] = "bigaussian_width_override"
+            baseline_y = (
+                float(fit_row["baseline_slope"]) * x_relative
+                + float(fit_row["baseline_intercept"])
+            )
+            sign = -1.0 if fit_row.get("polarity", "down") == "down" else 1.0
+            self.bigaussian_handle_spots[handle_index]["pos"] = (
+                x_relative + self.offset,
+                baseline_y + sign * 0.5 * float(peak["fit_amplitude"]),
+            )
+        elif kind == "peak_apex":
+            peak_index = self.bigaussian_drag["peak_index"]
+            self.bigaussian_working_peaks["peak_position"] = (
+                self.bigaussian_working_peaks["peak_position"].astype(float)
+            )
+            peak = self.bigaussian_working_peaks.loc[peak_index]
+            x_relative = min(
+                max(x_display - self.offset, float(fit_row["core_start"])),
+                float(fit_row["core_end"]),
+            )
+            baseline_y = (
+                float(fit_row["baseline_slope"]) * x_relative
+                + float(fit_row["baseline_intercept"])
+            )
+            sign = -1.0 if fit_row.get("polarity", "down") == "down" else 1.0
+            amplitude = max(abs(y_value - baseline_y), np.finfo(float).eps)
+            self.bigaussian_working_peaks.at[peak_index, "fit_center"] = x_relative
+            self.bigaussian_working_peaks.at[peak_index, "peak_position"] = x_relative
+            self.bigaussian_working_peaks.at[peak_index, "fit_amplitude"] = amplitude
+            self.bigaussian_working_peaks.at[peak_index, "peak_heights"] = amplitude
+            self.bigaussian_working_peaks.at[
+                peak_index, "integral (fC)"
+            ] = peaks.bigaussian_full_integral(
+                amplitude,
+                peak["fit_sigma_left"],
+                peak["fit_sigma_right"],
+            )
+            self.bigaussian_working_peaks.at[
+                peak_index, "edit_status"
+            ] = "bigaussian_full_override"
+            self.bigaussian_working_fit["fit_method"] = "bigaussian_full_override"
+            self.bigaussian_handle_spots[handle_index]["pos"] = (
+                x_relative + self.offset,
+                baseline_y + sign * amplitude,
+            )
+        elif kind.startswith("core_"):
+            endpoint = kind.rsplit("_", 1)[1]
+            other = "end" if endpoint == "start" else "start"
+            other_x = self.manual_baseline_points[other][0]
+            x_display = (
+                min(x_display, other_x - 2)
+                if endpoint == "start"
+                else max(x_display, other_x + 2)
+            )
+            x_relative = x_display - self.offset
+            y_value = (
+                float(fit_row["baseline_slope"]) * x_relative
+                + float(fit_row["baseline_intercept"])
+            )
+            self.manual_baseline_points[endpoint] = [x_display, y_value]
+            self.bigaussian_handle_spots[handle_index]["pos"] = (
+                x_display, y_value
+            )
+        else:
+            endpoint = kind.rsplit("_", 1)[1]
+            other = "end" if endpoint == "start" else "start"
+            other_x = self.manual_baseline_points[other][0]
+            x_display = (
+                min(x_display, other_x - 2)
+                if endpoint == "start"
+                else max(x_display, other_x + 2)
+            )
+            self.manual_baseline_points[endpoint] = [x_display, y_value]
+            self.bigaussian_handle_spots[handle_index]["pos"] = (
+                x_display, y_value
+            )
+            start = self.manual_baseline_points["start"]
+            end = self.manual_baseline_points["end"]
+            start_x, end_x = start[0] - self.offset, end[0] - self.offset
+            slope = (end[1] - start[1]) / (end_x - start_x)
+            self.bigaussian_working_fit["core_start"] = start_x
+            self.bigaussian_working_fit["core_end"] = end_x
+            self.bigaussian_working_fit["baseline_slope"] = slope
+            self.bigaussian_working_fit["baseline_intercept"] = start[1] - slope * start_x
+            self.bigaussian_working_fit["fit_method"] = "bigaussian_full_override"
+            self.bigaussian_working_peaks.loc[
+                :, "edit_status"
+            ] = "bigaussian_full_override"
+        self.bigaussian_handle_item.setData(spots=self.bigaussian_handle_spots)
+
+    def stop_bigaussian_drag(self):
+        if self.bigaussian_drag is None:
+            return
+        kind = self.bigaussian_drag["kind"]
+        try:
+            self.plot_widget.scene().sigMouseMoved.disconnect(
+                self.on_bigaussian_handle_moved
+            )
+        except (TypeError, RuntimeError):
+            pass
+        self.bigaussian_drag = None
+        if kind.startswith("core_"):
+            self.refit_bigaussian_working_core()
+        self.plot_trace(autorange=False)
+
+    def _fit_bigaussian_seeds(
+        self, seeds, core_bounds=None, baseline_override=None
+    ):
+        parameters = peaks.bigaussian_parameters(
+            getattr(self, "peak_fit_parameters", None)
+        )
+        fit_args = dict(parameters)
+        fit_args["n_peaks"] = None
+        fit_args["event_start"] = self.metadata_df.at[self.trace_idx, "start"]
+        fit_args["event_end"] = self.metadata_df.at[self.trace_idx, "stop"]
+        new_peaks, new_fit, _overlay = peaks.fit_bigaussian_trace(
+            self.trace,
+            self.trace_idx,
+            self.trace_source,
+            peak_positions=seeds,
+            core_bounds=core_bounds,
+            baseline_override=baseline_override,
+            **fit_args,
+        )
+        return peaks.PeakAnalysisDialog.make_bigaussian_coordinates_relative(
+            new_peaks, new_fit, self.offset
+        )
+
+    def refit_bigaussian_working_core(self):
+        """Refit the slope and peaks after moving a normal core endpoint."""
+        if self.bigaussian_working_fit is None:
+            return
+        seeds = [
+            float(position) + self.offset
+            for position in self.bigaussian_working_peaks["peak_position"].dropna()
+        ]
+        bounds = (
+            self.manual_baseline_points["start"][0],
+            self.manual_baseline_points["end"][0],
+        )
+        try:
+            new_peaks, new_fit = self._fit_bigaussian_seeds(
+                seeds, core_bounds=bounds
+            )
+            self.bigaussian_working_peaks = new_peaks
+            self.bigaussian_working_fit = new_fit.iloc[-1].copy()
+            self.bigaussian_working_peaks.loc[
+                :, "edit_status"
+            ] = "bigaussian_width&segmentlength_override"
+            self.bigaussian_working_fit[
+                "fit_method"
+            ] = "bigaussian_segmentlength_override"
+        except Exception as exc:
+            self.warning(f"Could not refit the changed slope range: {exc}")
+
+    def commit_bigaussian_working_state(self):
+        """Commit interactive fit edits when switching/updating, like markers."""
+        replace_mask = (
+            (self.peak_df["trace_id"] == self.trace_idx)
+            & (self.peak_df["Dataset"] == self.trace_source)
+            & peaks.bigaussian_status_mask(self.peak_df)
+        )
+        old_indices = self.peak_df.index[replace_mask].tolist()
+        working_peaks = self.bigaussian_working_peaks.sort_values(
+            ["peak_id", "peak_position"]
+        ).reset_index(drop=True)
+        for column in working_peaks.columns:
+            if column not in self.peak_df:
+                self.peak_df[column] = pd.NA
+            if (
+                pd.api.types.is_integer_dtype(self.peak_df[column])
+                and pd.api.types.is_float_dtype(working_peaks[column])
+            ):
+                self.peak_df[column] = self.peak_df[column].astype(float)
+        if len(old_indices) == len(working_peaks):
+            # Ordinary width/segment/full overrides retain their original rows.
+            for old_index, (_, working_peak) in zip(
+                old_indices, working_peaks.iterrows()
+            ):
+                for column, value in working_peak.items():
+                    self.peak_df.at[old_index, column] = value
+        else:
+            # A genuine Add/Delete changes row count. Insert the replacement
+            # block where the old trace block lived instead of appending it.
+            if old_indices:
+                insert_at = min(old_indices)
+            else:
+                later = self.peak_df.index[
+                    self.peak_df["trace_id"] > self.trace_idx
+                ].tolist()
+                insert_at = min(later) if later else len(self.peak_df)
+            before = self.peak_df.iloc[:insert_at].loc[
+                lambda frame: ~frame.index.isin(old_indices)
+            ]
+            after = self.peak_df.iloc[insert_at:].loc[
+                lambda frame: ~frame.index.isin(old_indices)
+            ]
+            self.peak_df = pd.concat(
+                [before, working_peaks, after], ignore_index=True, sort=False
+            )
+        fit_mask = (
+            (self.peak_fit_df["trace_id"] == self.trace_idx)
+            & (self.peak_fit_df["Dataset"] == self.trace_source)
+        )
+        fit_indices = self.peak_fit_df.index[fit_mask].tolist()
+        if self.bigaussian_working_fit is not None:
+            for column in self.bigaussian_working_fit.index:
+                if column not in self.peak_fit_df:
+                    self.peak_fit_df[column] = pd.NA
+            if fit_indices:
+                target = fit_indices[-1]
+                for column, value in self.bigaussian_working_fit.items():
+                    self.peak_fit_df.at[target, column] = value
+                if len(fit_indices) > 1:
+                    self.peak_fit_df.drop(
+                        index=fit_indices[:-1], inplace=True
+                    )
+                    self.peak_fit_df.reset_index(drop=True, inplace=True)
+            else:
+                later = self.peak_fit_df.index[
+                    self.peak_fit_df["trace_id"] > self.trace_idx
+                ].tolist()
+                insert_at = min(later) if later else len(self.peak_fit_df)
+                self.peak_fit_df = pd.concat(
+                    [
+                        self.peak_fit_df.iloc[:insert_at],
+                        self.bigaussian_working_fit.to_frame().T,
+                        self.peak_fit_df.iloc[insert_at:],
+                    ],
+                    ignore_index=True,
+                    sort=False,
+                )
+        elif fit_indices:
+            self.peak_fit_df.drop(index=fit_indices, inplace=True)
+            self.peak_fit_df.reset_index(drop=True, inplace=True)
+        self._sync_bigaussian_state()
+
+    def _default_peak_attributes(self, peak_rows):
+        selected = {"peak_position", "integral (fC)"}
+        statuses = peak_rows.get("edit_status", pd.Series(dtype=object)).astype(str)
+        is_bigaussian = statuses.str.startswith("bigaussian") | statuses.eq(
+            "gaussian(fallback)"
+        )
+        available = {key for key, _label in self._available_peak_attributes(peak_rows)}
+        if is_bigaussian.any() and "fit_center" in available:
+            selected.add("fit_center")
+        if (~is_bigaussian).any() and "width" in available:
+            selected.add("width")
+        return selected & available
+
+    def _available_peak_attributes(self, frame=None):
+        """Return displayable attributes that contain data in the loaded DF."""
+        choices = [
+            ("peak_position", "Position"),
+            ("integral (fC)", "Integral"),
+            ("width", "Width"),
+            ("fit_center", "Fitted center"),
+            ("peak_heights", "Peak height"),
+            ("prominences", "Prominence"),
+            ("left_index", "Left boundary"),
+            ("right_index", "Right boundary"),
+            ("fit_amplitude", "Fitted amplitude"),
+            ("fit_sigma_left", "Fitted left sigma"),
+            ("fit_sigma_right", "Fitted right sigma"),
+        ]
+        if frame is None:
+            frame = getattr(self, "peak_df", pd.DataFrame())
+        available = []
+        for key, label in choices:
+            if key == "width":
+                has_value = (
+                    "width" in frame and frame["width"].notna().any()
+                ) or (
+                    {"left_index", "right_index"}.issubset(frame.columns)
+                    and frame[["left_index", "right_index"]].notna().all(axis=1).any()
+                )
+            else:
+                has_value = key in frame and frame[key].notna().any()
+            if has_value:
+                available.append((key, label))
+        return available
+
+    def _current_peak_rows(self):
+        if not hasattr(self, "peak_df") or self.peak_df.empty:
+            return pd.DataFrame()
+        mask = self.peak_df["trace_id"] == self.trace_idx
+        if "Dataset" in self.peak_df:
+            mask &= self.peak_df["Dataset"] == self.trace_source
+        rows = self.peak_df.loc[mask]
+        if not getattr(self, "bigaussian_working_peaks", pd.DataFrame()).empty:
+            rows = pd.concat(
+                [
+                    rows.loc[~peaks.bigaussian_status_mask(rows)],
+                    self.bigaussian_working_peaks,
+                ],
+                ignore_index=False,
+                sort=False,
+            )
+        return rows.sort_values("peak_position")
+
+    def select_peak_attributes(self):
+        """Open the checkbox-only attribute selection dialog."""
+        choices = self._available_peak_attributes()
+        current = (
+            self.peak_attribute_selection
+            if self.peak_attribute_selection_customized
+            else self._default_peak_attributes(self._current_peak_rows())
+        )
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Select peak attributes")
+        layout = QGridLayout(dialog)
+        checkboxes = {}
+        for row, (key, label) in enumerate(choices):
+            checkbox = QCheckBox(label)
+            checkbox.setChecked(key in current)
+            layout.addWidget(checkbox, row // 2, row % 2)
+            checkboxes[key] = checkbox
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons, (len(choices) + 1) // 2, 0, 1, 2)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.peak_attribute_selection = {
+                key for key, checkbox in checkboxes.items() if checkbox.isChecked()
+            }
+            self.peak_attribute_selection_customized = True
+            self.plot_trace(autorange=False)
+
+    @staticmethod
+    def _format_peak_attribute(key, value, peak):
+        labels = {
+            "peak_position": "Position",
+            "integral (fC)": "Integral",
+            "width": "Width",
+            "fit_center": "Fitted center",
+            "peak_heights": "Peak height",
+            "prominences": "Prominence",
+            "left_index": "Left boundary",
+            "right_index": "Right boundary",
+            "fit_amplitude": "Fitted amplitude",
+            "fit_sigma_left": "Fitted left sigma",
+            "fit_sigma_right": "Fitted right sigma",
+        }
+        if key == "width":
+            if "width" in peak.index and pd.notna(peak["width"]):
+                value = peak["width"]
+            elif {"left_index", "right_index"}.issubset(peak.index):
+                value = float(peak["right_index"]) - float(peak["left_index"])
+            else:
+                return None
+        if pd.isna(value):
+            return None
+        if isinstance(value, (float, np.floating)):
+            value = f"{value:.4g}"
+        return f"{labels[key]}: {value}"
+
+    def plot_peak_attributes(self):
+        """Draw peak-minimum guides and non-overlapping attribute labels."""
+        self.attribute_label_y_positions = []
+        if not hasattr(self, "check_peak_attributes"):
+            return
+        if not self.check_peak_attributes.isChecked():
+            return
+        peak_rows = self._current_peak_rows()
+        if peak_rows.empty:
+            return
+        selected = (
+            self.peak_attribute_selection
+            if self.peak_attribute_selection_customized
+            else self._default_peak_attributes(peak_rows)
+        )
+        available = {key for key, _label in self._available_peak_attributes()}
+        selected = selected & available
+        colors = peaks.peak_colors(len(peak_rows), alpha=0.9)
+        x_span = max(float(max(self.x) - min(self.x)), 1.0)
+        y_span = max(float(np.nanmax(self.y) - np.nanmin(self.y)), 1e-12)
+        level_last_right = {}
+        # Keep the first label at y=0 and move colliding labels upward. Actual
+        # rendered box bounds are used below, with extra padding on every side.
+        level_order = list(range(10))
+        vertical_step = 0.0
+
+        for number, ((_, peak), color) in enumerate(zip(peak_rows.iterrows(), colors)):
+            position = float(peak["peak_position"]) + self.offset
+            if not np.isfinite(position) or position < 0 or position > len(self.y) - 1:
+                continue
+            y_minimum = float(np.interp(position, self.x, self.y))
+            rgba = tuple(int(round(channel * 255)) for channel in color)
+            self.plot_item.plot(
+                [position, position], [y_minimum, 0.0],
+                pen=pg.mkPen(rgba, width=1),
+            )
+            lines = [f"Peak {number + 1}"]
+            status = str(peak.get("edit_status", ""))
+            is_bigaussian = status.startswith("bigaussian") or status == "gaussian(fallback)"
+            attribute_order = (
+                "peak_position", "integral (fC)", "width", "fit_center",
+                "peak_heights", "prominences", "left_index", "right_index",
+                "fit_amplitude", "fit_sigma_left", "fit_sigma_right",
+            )
+            for key in attribute_order:
+                if key not in selected:
+                    continue
+                if key == "width" and is_bigaussian:
+                    continue
+                if key == "fit_center" and not is_bigaussian:
+                    continue
+                if key != "width" and key not in peak.index:
+                    continue
+                value = None if key == "width" else peak.get(key)
+                text = self._format_peak_attribute(key, value, peak)
+                if text:
+                    lines.append(text)
+
+            pale_fill = tuple(
+                int(round(0.15 * channel + 0.85 * 255)) for channel in rgba[:3]
+            ) + (230,)
+            item = pg.TextItem(
+                text="\n".join(lines),
+                color=(0, 0, 0),
+                anchor=(0.5, 0.5),
+                border=pg.mkPen(rgba),
+                fill=pg.mkBrush(pale_fill),
+            )
+            bounds = item.boundingRect()
+            plot_width = max(self.plot_widget.width(), 1)
+            plot_height = max(self.plot_widget.height(), 1)
+            horizontal_padding_pixels = 36
+            half_width = (
+                (float(bounds.width()) + horizontal_padding_pixels)
+                * x_span
+                / plot_width
+                / 2.0
+            )
+            left_edge = position - half_width
+            right_edge = position + half_width
+            level = level_order[-1]
+            for candidate in level_order:
+                if left_edge > level_last_right.get(candidate, -np.inf):
+                    level = candidate
+                    break
+            level_last_right[level] = right_edge
+            box_height = max(
+                0.12 * y_span,
+                (float(bounds.height()) + 42) * y_span / plot_height * 1.25,
+            )
+            vertical_step = max(vertical_step, box_height)
+            label_y = level * vertical_step
+            self.attribute_label_y_positions.extend(
+                [label_y - box_height / 2.0, label_y + box_height / 2.0]
+            )
+            item.setPos(position, label_y)
+            self.plot_item.addItem(item)
 
     # --------------------------------------------------------------------------
     #  Toolbar Setup
@@ -734,6 +1665,9 @@ class SingleEventViewer(QWidget):
         x_min = min(self.x)
         y_max = max(self.y)
         y_min = min(self.y)
+        if getattr(self, "attribute_label_y_positions", []):
+            y_max = max(y_max, max(self.attribute_label_y_positions))
+            y_min = min(y_min, min(self.attribute_label_y_positions))
         diff_x = x_max - x_min
         diff_y = y_max - y_min
         self.plot_item.setXRange(x_min - 0.1 * diff_x, x_max + 0.1 * diff_x)
@@ -765,7 +1699,15 @@ class SingleEventViewer(QWidget):
 
     def keyPressEvent(self, event):
         # If user presses ESC while dragging
-        if event.key() == Qt.Key.Key_D:
+        if event.key() == Qt.Key.Key_Escape and (
+            self.add_bigaussian_peak or self.delete_peak
+        ):
+            self.add_bigaussian_peak = False
+            self.delete_peak = False
+            self.btn_add_peak.setStyleSheet("background-color: None")
+            self.btn_remove_peak.setStyleSheet("background-color: None")
+            event.accept()
+        elif event.key() == Qt.Key.Key_D:
             if not self.dragging:
                 self.on_remove_peak()
             else:
@@ -946,10 +1888,7 @@ class SingleEventViewer(QWidget):
 
         # 1) Work over actual trace_ids that have peaks
         trace_ids = sorted(self.peak_df["trace_id"].unique())
-        if hasattr(self.parent.plot3, "traces"):
-            self.traces = self.parent.plot3.traces
-        else:
-            self.traces = self.parent.load_raw_traces(mode="all")
+        self.traces = self.load_trace_bundle()
         for trace_id in trace_ids:
             # 2) Ensure the raw trace exists
             key = f"trace_{trace_id}"
@@ -978,7 +1917,10 @@ class SingleEventViewer(QWidget):
 
             # 5) Select peaks for this trace
             #    Use .loc on index ids (peak rows) to avoid chained assignment traps
-            peak_idx = self.peak_df.index[self.peak_df["trace_id"] == trace_id]
+            peak_idx = self.peak_df.index[
+                (self.peak_df["trace_id"] == trace_id)
+                & ~peaks.bigaussian_status_mask(self.peak_df)
+            ]
 
             for pid in peak_idx:
                 left_index = int(self.peak_df.at[pid, "left_index"])
@@ -1019,6 +1961,7 @@ class SingleEventViewer(QWidget):
                 self.peak_df.at[pid, "peak_heights"] = abs(maxheight)
                 self.peak_df.at[pid, "peak_position"] = peak_pos_orig
                 self.peak_df.at[pid, "integral (fC)"] = abs(integral)
+                self.peak_df.at[pid, "Dataset"] = self.trace_source
 
                 # (Optional but recommended) also store the updated/cut-frame position
                 self.peak_df.at[pid, "peak_position_updated"] = (
@@ -1115,7 +2058,13 @@ class SingleEventViewer(QWidget):
         self.switch_trace(self.trace_idx)
 
     def check_update(self):
-        if self.add_peak_left or self.add_peak_right or self.delete_peak:
+        if (
+            self.add_peak_left
+            or self.add_peak_right
+            or self.add_bigaussian_peak
+            or self.delete_peak
+            or self.bigaussian_drag is not None
+        ):
             self.warning("Finish adding or deleting peaks first.")
             return False
 
@@ -1165,13 +2114,24 @@ class SingleEventViewer(QWidget):
         Resets all positions to 'old_location' from your data_list (or however you store it).
         Also remove added peaks, re-add deleted ones. Then refresh the plot.
         """
+        if self.bigaussian_drag is not None:
+            try:
+                self.plot_widget.scene().sigMouseMoved.disconnect(
+                    self.on_bigaussian_handle_moved
+                )
+            except (TypeError, RuntimeError):
+                pass
+            self.bigaussian_drag = None
         self.re_init(self.trace_idx)
         # also reset all flags
         self.add_peak_left = False
         self.add_peak_right = False
+        self.add_bigaussian_peak = False
         self.delete_peak = False
         self.peakaddeddeleted = False
         self.dragging = False
+        self.btn_add_peak.setStyleSheet("background-color: None")
+        self.btn_remove_peak.setStyleSheet("background-color: None")
 
     def on_add_peak(self):
         """
@@ -1179,6 +2139,12 @@ class SingleEventViewer(QWidget):
         Mark item['data']['added'] = True, so you can handle it in update_df, etc.
         Then re-plot or refresh scatter.
         """
+        if getattr(self, "peak_plot_slope", False):
+            self.add_bigaussian_peak = True
+            self.delete_peak = False
+            self.btn_remove_peak.setStyleSheet("background-color: None")
+            self.btn_add_peak.setStyleSheet("background-color: green")
+            return
         # Example:
         # toggle button color
         self.btn_add_peak.setStyleSheet("background-color: green")
@@ -1234,9 +2200,11 @@ class SingleEventViewer(QWidget):
         if self.dragging:
             self.warning("Finish dragging first.")
             return
-        if len(self.data_list) < 2:
+        if len(self.data_list) <= 2 and not self._has_bigaussian_trace():
             self.warning("No peaks to remove.")
             return
+        self.add_bigaussian_peak = False
+        self.btn_add_peak.setStyleSheet("background-color: None")
         self.delete_peak = True
         # toggle button color
         self.btn_remove_peak.setStyleSheet("background-color: red")
@@ -1260,6 +2228,167 @@ class SingleEventViewer(QWidget):
         self.peakaddeddeleted = True
         # self.stop_dragging()
         self.plot_trace(autorange=False)
+
+    def _has_bigaussian_trace(self):
+        if not getattr(self, "bigaussian_working_peaks", pd.DataFrame()).empty:
+            return True
+        if not hasattr(self, "peak_df") or self.peak_df.empty:
+            return False
+        return bool(
+            (
+                (self.peak_df["trace_id"] == self.trace_idx)
+                & (self.peak_df["Dataset"] == self.trace_source)
+                & peaks.bigaussian_status_mask(self.peak_df)
+            ).any()
+        )
+
+    def _sync_bigaussian_state(self):
+        """Keep Tab 3 and the DataFrame metadata aligned after an edit."""
+        self.peak_df.attrs["fit_parameters"] = dict(self.peak_fit_parameters)
+        self.parent.plot3.peak_df = self.peak_df.copy()
+        self.parent.plot3.peak_df.attrs["fit_parameters"] = dict(
+            self.peak_fit_parameters
+        )
+        self.parent.plot3.peak_fit_df = self.peak_fit_df.copy()
+        self.parent.plot3.peak_plot_slope = self.peak_plot_slope
+        self.parent.plot3.peak_anchor_amplitude = self.peak_anchor_amplitude
+        self.parent.plot3.peak_fit_parameters = dict(self.peak_fit_parameters)
+
+    def add_bigaussian_peak_at(self, display_x):
+        """Refit this event with an additional peak seeded near a plot click."""
+        self.add_bigaussian_peak = False
+        self.btn_add_peak.setStyleSheet("background-color: None")
+        try:
+            parameters = peaks.bigaussian_parameters(
+                getattr(self, "peak_fit_parameters", None)
+            )
+            polarity = parameters.get("polarity", "down")
+            radius = int(parameters.get("distance") or max(len(self.trace) * 0.02, 5))
+            clicked = min(max(int(round(display_x)), 0), len(self.trace) - 1)
+            lo = max(0, clicked - radius)
+            hi = min(len(self.trace), clicked + radius + 1)
+            segment = np.asarray(self.trace[lo:hi], dtype=float)
+            if not len(segment) or not np.isfinite(segment).any():
+                raise ValueError("The clicked area contains no finite trace data")
+            local_extreme = (
+                int(np.nanargmin(segment))
+                if polarity == "down"
+                else int(np.nanargmax(segment))
+            )
+            new_position = lo + local_extreme
+            current = self.bigaussian_working_peaks
+            existing_positions = [
+                float(position) + self.offset
+                for position in current["peak_position"].dropna()
+            ]
+            if existing_positions and min(
+                abs(new_position - position) for position in existing_positions
+            ) < 2:
+                raise ValueError("The clicked area already contains a fitted peak")
+            seeds = existing_positions + [new_position]
+            core_bounds = baseline_override = None
+            override_mode = self._override_mode()
+            if override_mode >= 1 and self.bigaussian_working_fit is not None:
+                working_fit = self.bigaussian_working_fit
+                core_bounds = (
+                    float(working_fit["core_start"]) + self.offset,
+                    float(working_fit["core_end"]) + self.offset,
+                )
+            if override_mode == 2 and self.bigaussian_working_fit is not None:
+                working_fit = self.bigaussian_working_fit
+                slope = float(working_fit["baseline_slope"])
+                baseline_override = (
+                    slope,
+                    float(working_fit["baseline_intercept"]) - slope * self.offset,
+                )
+            new_peaks, new_fit = self._fit_bigaussian_seeds(
+                seeds,
+                core_bounds=core_bounds,
+                baseline_override=baseline_override,
+            )
+            if len(new_peaks) <= len(current):
+                raise ValueError("No additional fitted peak was found near the click")
+            added_index = (new_peaks["peak_position"] - (new_position - self.offset)).abs().idxmin()
+            self.bigaussian_working_peaks = new_peaks
+            self.bigaussian_working_fit = new_fit.iloc[-1].copy()
+            if override_mode == 1:
+                self.bigaussian_working_peaks.loc[
+                    :, "edit_status"
+                ] = "bigaussian_width&segmentlength_override"
+                self.bigaussian_working_fit[
+                    "fit_method"
+                ] = "bigaussian_segmentlength_override"
+            elif override_mode == 2:
+                self.bigaussian_working_fit["fit_method"] = "bigaussian_full_override"
+                self.bigaussian_working_peaks.loc[
+                    :, "edit_status"
+                ] = "bigaussian_full_override"
+                self.bigaussian_working_peaks.at[
+                    added_index, "edit_status"
+                ] = "bigaussian_full_override"
+            self.peak_fit_parameters = parameters
+            self.peak_plot_slope = True
+            self.peak_anchor_amplitude = bool(
+                parameters.get("anchor_amplitude", False)
+            )
+            self.peakaddeddeleted = True
+            self.plot_trace(autorange=False)
+        except Exception as exc:
+            self.warning(f"Could not add Bi-Gaussian peak: {exc}")
+
+    def delete_bigaussian_peak(self, peak_index):
+        """Delete a component and refit the remaining peaks and baseline."""
+        if peak_index not in self.bigaussian_working_peaks.index:
+            return
+        remaining = self.bigaussian_working_peaks.drop(index=peak_index)
+        seeds = [
+            float(position) + self.offset
+            for position in remaining["peak_position"].dropna()
+        ]
+        try:
+            if seeds:
+                core_bounds = baseline_override = None
+                override_mode = self._override_mode()
+                if override_mode >= 1:
+                    fit = self.bigaussian_working_fit
+                    core_bounds = (
+                        float(fit["core_start"]) + self.offset,
+                        float(fit["core_end"]) + self.offset,
+                    )
+                if override_mode == 2:
+                    fit = self.bigaussian_working_fit
+                    slope = float(fit["baseline_slope"])
+                    baseline_override = (
+                        slope,
+                        float(fit["baseline_intercept"]) - slope * self.offset,
+                    )
+                new_peaks, new_fit = self._fit_bigaussian_seeds(
+                    seeds,
+                    core_bounds=core_bounds,
+                    baseline_override=baseline_override,
+                )
+                self.bigaussian_working_peaks = new_peaks
+                self.bigaussian_working_fit = new_fit.iloc[-1].copy()
+                if override_mode == 1:
+                    self.bigaussian_working_peaks.loc[
+                        :, "edit_status"
+                    ] = "bigaussian_width&segmentlength_override"
+                    self.bigaussian_working_fit[
+                        "fit_method"
+                    ] = "bigaussian_segmentlength_override"
+                elif override_mode == 2:
+                    self.bigaussian_working_peaks.loc[
+                        :, "edit_status"
+                    ] = "bigaussian_full_override"
+                    self.bigaussian_working_fit[
+                        "fit_method"
+                    ] = "bigaussian_full_override"
+            else:
+                self.bigaussian_working_peaks = remaining.copy()
+            self.peakaddeddeleted = True
+            self.plot_trace(autorange=False)
+        except Exception as exc:
+            self.warning(f"Could not refit after deleting the peak: {exc}")
 
     def recalc(self):
         dialog = QDialog(self)
@@ -1428,6 +2557,15 @@ class SingleEventViewer(QWidget):
             # Always ensure parent references are updated
             self.parent.plot3.peak_df = self.peak_df.copy()
             self.parent.plot3.peak_df_name = self.peak_df_name
+            self.parent.plot3.peak_fit_df = self.peak_fit_df.copy()
+            self.parent.plot3.peak_plot_slope = self.peak_plot_slope
+            self.parent.plot3.peak_anchor_amplitude = self.peak_anchor_amplitude
+            self.parent.plot3.peak_fit_parameters = dict(
+                getattr(self, "peak_fit_parameters", peaks.bigaussian_parameters())
+            )
+            self.parent.plot3.peak_df.attrs["fit_parameters"] = dict(
+                self.parent.plot3.peak_fit_parameters
+            )
 
             if save_to_hdf:
                 # Save to HDF file (only when explicitly requested)
@@ -1532,6 +2670,20 @@ class SingleEventViewer(QWidget):
                 if parent_peak_df_name and parent_peak_df_name != "":
                     self.peak_df_name = parent_peak_df_name
                     self.peak_df = self.parent.plot3.peak_df.copy()
+                    self.peak_fit_df = getattr(
+                        self.parent.plot3, "peak_fit_df", pd.DataFrame()
+                    ).copy()
+                    self.peak_plot_slope = getattr(
+                        self.parent.plot3, "peak_plot_slope", False
+                    )
+                    self.peak_anchor_amplitude = getattr(
+                        self.parent.plot3, "peak_anchor_amplitude", False
+                    )
+                    self.peak_fit_parameters = getattr(
+                        self.parent.plot3,
+                        "peak_fit_parameters",
+                        peaks.bigaussian_parameters(),
+                    )
                     print(f"Synced with parent peak_df: {self.peak_df_name}")
 
         except Exception as e:
