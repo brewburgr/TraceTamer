@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-TESTDATA_DIR = PROJECT_ROOT / "testdata"
+TESTS_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = TESTS_DIR.parent
+TESTDATA_DIR = TESTS_DIR / "testdata"
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 if str(PROJECT_ROOT) not in sys.path:

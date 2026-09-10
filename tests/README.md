@@ -1,9 +1,17 @@
 # TraceTamer test suite
 
-Run the suite from the repository root:
+Run the suite from the `tests` directory:
 
 ```powershell
+cd tests
 python -m pytest -q
+```
+
+From the repository root, pass the directory so pytest discovers
+`tests/pytest.ini`:
+
+```powershell
+python -m pytest -q tests
 ```
 
 The suite is split by subsystem:
@@ -22,13 +30,14 @@ The suite is split by subsystem:
 
 ## Test data policy
 
-`testdata/Analysis_25Mar25.h5` and `testdata/Analysis_26Mar25.h5` are immutable
-backward-compatibility fixtures. Tests may read them directly, but must copy an
-HDF file into `tmp_path` before exercising any save operation.
+`tests/testdata/Analysis_25Mar25.h5` and
+`tests/testdata/Analysis_26Mar25.h5` are immutable backward-compatibility
+fixtures. Tests may read them directly, but must copy an HDF file into
+`tmp_path` before exercising any save operation.
 
 The ten checked-in TDMS events are real integration fixtures. Keep assertions
 focused on stable properties such as trace count, trace lengths, schema, and
-category outcomes. Do not overwrite files in `testdata/`.
+category outcomes. Do not overwrite files in `tests/testdata/`.
 
 Qt uses the offscreen platform set in `conftest.py`. GUI tests should use
 `qtbot` and monkeypatch interactive dialogs.
