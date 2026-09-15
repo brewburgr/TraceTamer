@@ -1,0 +1,219 @@
+from utils import get_data, decimate_no_transient
+import numpy as np
+from typing import Any
+from scipy.ndimage import gaussian_filter
+from events import Event
+
+class TraceIterator:
+    def __init__(self, trace: np.ndarray, start_sample: int = 0, end_sample: int | None = None) -> None:
+        self.trace = trace
+        self.current_sample_idx = start_sample
+        self.end_sample = end_sample
+
+    def __iter__(self) -> "TraceIterator":
+        return self
+
+
+    def __next__(self) -> tuple[int, Any]:
+        if self.current_sample_idx is None:
+            self.current_sample_idx = 0
+        if self.end_sample is not None:
+            if self.current_sample_idx >= self.end_sample:
+                raise StopIteration
+        if self.end_sample is None:
+            if self.current_sample_idx >= len(self.trace):
+                raise StopIteration
+        sample = self.trace[self.current_sample_idx]
+        self.current_sample_idx += 1
+        return self.current_sample_idx-1, sample
+
+class Trace:
+    def __init__(self, data: np.ndarray, name: str) -> None:
+        self.data = data
+        self.downsampled = None
+        self.downsample_factor = None
+        self.baseline_removed = None
+        self.baseline = None
+        self.current_sample_idx: int | None = None
+        self.name = name
+        self._smoothed_cache: dict[float, np.ndarray] = {}
+        self.time_increment = None
+
+    def set_time_increment(self, time_increment: float) -> "Trace":
+        self.time_increment = time_increment
+        return self
+
+    def get_time_increment(self) -> float:
+        return self.time_increment
+
+    def get_timebase(self, downsampled: bool = False) -> np.ndarray:
+        if downsampled:
+            return np.arange(len(self.downsampled)) * self.downsample_factor * self.time_increment
+        else:
+            return np.arange(len(self.data)) * self.time_increment
+    
+    def set_sample(self, sample_idx: int) -> "Trace":
+        self.current_sample_idx = sample_idx
+        return self
+
+    def get_data(self) -> np.ndarray:
+        return self.data
+
+    def get_current_sample(self) -> int | None:
+        return self.current_sample_idx
+
+    def get_name(self) -> str:
+        return self.name
+
+    def get_smoothed(self, sigma: float) -> np.ndarray:
+        """Gaussian-smoothed copy of `data`, computed once per sigma and cached
+        for the lifetime of this trace."""
+        if sigma not in self._smoothed_cache:
+            self._smoothed_cache[sigma] = gaussian_filter(self.data, sigma=sigma)
+        return self._smoothed_cache[sigma]
+
+    def iter_range(self, sample_idx_start: int, sample_idx_end: int | None = None) -> TraceIterator:
+        return TraceIterator(self.data, sample_idx_start, sample_idx_end)
+
+    def remove_baseline(self) -> np.ndarray:
+        """Remove the trace's baseline using the given baseline."""
+        if self.baseline is None:
+            raise ValueError("Baseline has not been set.")
+        self.baseline_removed = self.data - self.baseline
+        return self.baseline_removed
+
+    def set_baseline(self, baseline: np.ndarray) -> None:
+        self.baseline = baseline
+
+    def get_baseline_removed_data(self) -> np.ndarray:
+        if self.baseline_removed is None:
+            self.remove_baseline()
+        return self.baseline_removed
+
+    def get_downsampled(self) -> np.ndarray:
+        return self.downsampled
+    
+    def downsample(self, factor: int, **kwargs) -> np.ndarray:
+        if self.time_increment is None:
+            raise ValueError("Time increment has not been set.")
+        self.downsampled = decimate_no_transient(self.data, factor, **kwargs)
+        self.downsample_factor = factor
+        return self.downsampled
+
+    def threshold_points(self, threshold: float) -> np.ndarray:
+        if self.baseline_removed is None:
+            raise ValueError("Baseline has not been removed.")
+        return np.where(self.baseline_removed < threshold)[0]
+
+    def extract_event(self, name: str, sample_idx_start: int, sample_idx_end: int, padding: int) -> Event:
+        locs = slice(sample_idx_start-padding, sample_idx_end+padding)
+        raw_data = self.get_data()[locs]
+        if self.ds is not None:
+            ds = self.get_downsampled()[locs]
+            ds_time = self.time_increment * self.downsample_factor
+        else:
+            ds = None
+            ds_time = None
+        if self.bsln_removed is not None:
+            bsln_removed = self.get_baseline_removed_data()[locs]
+        else:
+            bsln_removed = None
+        return Event(name, 
+                     self.name, 
+                     (sample_idx_start, sample_idx_end), 
+                     raw_data, 
+                     ds, 
+                     bsln_removed,
+                     self.time_increment,
+                     ds_time)
+
+        
+    def __getitem__(self, sample_idx: int | slice) -> Any:
+        return self.data[sample_idx]
+
+class TracesManager:
+    def __init__(self) -> None:
+        self.traces: list[Trace] = []
+        self.current_file_idx: int | None = None
+
+    def switch_trace(self, file_idx: int) -> Trace:
+        """Switch to the trace at the given file index and return it."""
+        if file_idx < 0:
+            raise IndexError("File index must be non-negative.")
+        if file_idx >= len(self.traces):
+            raise IndexError("File index out of range.")
+        self.current_file_idx = file_idx
+        return self.get_current_trace()
+
+    def get_current_trace(self) -> Trace:
+        return self.traces[self.current_file_idx]
+
+    def add_trace(self, trace: Trace) -> None:
+        self.traces.append(trace)
+        
+    def next_file(self) -> None:
+        if self.current_file_idx is None:
+            self.switch_trace(0)
+        else:
+            try:
+                self.switch_trace(self.current_file_idx + 1)
+            except IndexError:
+                raise EndOfFiles("Last file")
+
+    def prev_file(self) -> None:
+        try:
+            self.switch_trace(self.current_file_idx - 1)
+        except IndexError:
+            raise FirstFile("First file")
+
+    def __getitem__(self, sample_idx: int) -> Trace:
+        """Get the trace at the given sample index without switching the current trace index."""
+        return self.traces[sample_idx]
+
+class EndOfFiles(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+class FirstFile(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+def traces_manager_from_filelist(files: list[str]) -> TracesManager:
+    manager = TracesManager()
+    for file in files:
+        manager.traces.append(Trace(get_data(file), file))
+    return manager
+
+def gradient_descent_edge_refinement(data: np.ndarray, start: int, direction: int, tolerance: int = 2, smoothing: float = 5, maxsteps: int | None = None) -> int:
+        """Refine the start or end of an event by walking down the rising or falling
+        edge. Same algorithm as the peak detector's edge finder: step outward from
+        `start` in `direction` (-1 left, +1 right) over a gaussian-smoothed copy of
+        the current trace, tracking the sign of the local gradient. Once the
+        gradient has reversed for `tolerance` consecutive steps, the edge has
+        flattened out and that point is returned as the refined limit.
+        """
+        low, high = 0, len(data) - 1
+        start = int(start)
+
+        grad = 0
+        strikes = 0
+        step = 0
+        while True:
+            step += 1
+            pos = start + direction * step
+            if pos < low or pos > high:
+                limit = high if direction > 0 else low
+                break
+            new_grad = np.sign(data[pos] - data[pos - direction])
+            if new_grad * grad < 0:
+                strikes += 1
+                if strikes >= tolerance:
+                    limit = pos - direction * (1 + tolerance)
+                    break
+            else:
+                strikes = 0
+                grad = new_grad
+
+        if maxsteps is not None and abs(limit - start) > maxsteps:
+            limit = start + direction * maxsteps
+        return min(high, max(low, limit))
