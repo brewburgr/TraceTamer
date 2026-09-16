@@ -1,6 +1,6 @@
 from utils import get_data, decimate_no_transient
 import numpy as np
-from typing import Any
+from typing import Any, Iterator
 from scipy.ndimage import gaussian_filter
 from events import Event
 
@@ -76,10 +76,12 @@ class Trace:
         return TraceIterator(self.data, sample_idx_start, sample_idx_end)
 
     def remove_baseline(self) -> np.ndarray:
-        """Remove the trace's baseline using the given baseline."""
+        """Remove the trace's baseline (estimated in downsampled space) from the downsampled data."""
         if self.baseline is None:
             raise ValueError("Baseline has not been set.")
-        self.baseline_removed = self.data - self.baseline
+        if self.downsampled is None:
+            raise ValueError("Trace has not been downsampled.")
+        self.baseline_removed = self.downsampled - self.baseline
         return self.baseline_removed
 
     def set_baseline(self, baseline: np.ndarray) -> None:
@@ -101,28 +103,38 @@ class Trace:
         return self.downsampled
 
     def threshold_points(self, threshold: float) -> np.ndarray:
+        """Boolean mask (same length as `baseline_removed`) of points below `threshold`."""
         if self.baseline_removed is None:
             raise ValueError("Baseline has not been removed.")
-        return np.where(self.baseline_removed < threshold)[0]
+        return self.baseline_removed < threshold
 
     def extract_event(self, name: str, sample_idx_start: int, sample_idx_end: int, padding: int) -> Event:
-        locs = slice(sample_idx_start-padding, sample_idx_end+padding)
-        raw_data = self.get_data()[locs]
-        if self.ds is not None:
-            ds = self.get_downsampled()[locs]
+        """`sample_idx_start`/`sample_idx_end`/`padding` are all in downsampled-space
+        indices; the raw-data window is scaled up by `downsample_factor` so it covers
+        the same physical time range."""
+        ds_start = max(0, sample_idx_start-padding)
+        ds_end = sample_idx_end+padding
+        if self.downsampled is not None:
+            ds_end = min(len(self.downsampled), ds_end)
+        ds_locs = slice(ds_start, ds_end)
+        if self.downsampled is not None:
+            raw_locs = slice(max(0, ds_start*self.downsample_factor), min(len(self.data), ds_end*self.downsample_factor))
+            ds = self.get_downsampled()[ds_locs]
             ds_time = self.time_increment * self.downsample_factor
         else:
+            raw_locs = ds_locs
             ds = None
             ds_time = None
-        if self.bsln_removed is not None:
-            bsln_removed = self.get_baseline_removed_data()[locs]
+        raw_data = self.get_data()[raw_locs]
+        if self.baseline_removed is not None:
+            bsln_removed = self.get_baseline_removed_data()[ds_locs]
         else:
             bsln_removed = None
-        return Event(name, 
-                     self.name, 
-                     (sample_idx_start, sample_idx_end), 
-                     raw_data, 
-                     ds, 
+        return Event(name,
+                     self.name,
+                     (sample_idx_start, sample_idx_end),
+                     raw_data,
+                     ds,
                      bsln_removed,
                      self.time_increment,
                      ds_time)
@@ -170,6 +182,9 @@ class TracesManager:
         """Get the trace at the given sample index without switching the current trace index."""
         return self.traces[sample_idx]
 
+    def __iter__(self) -> Iterator[Trace]:
+        return iter(self.traces)
+
 class EndOfFiles(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -208,7 +223,7 @@ def gradient_descent_edge_refinement(data: np.ndarray, start: int, direction: in
             if new_grad * grad < 0:
                 strikes += 1
                 if strikes >= tolerance:
-                    limit = pos - direction * (1 + tolerance)
+                    limit = pos - direction * tolerance
                     break
             else:
                 strikes = 0

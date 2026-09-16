@@ -6,9 +6,14 @@ class EventRules(dict):
         super().__init__()
         self.valid_keys = ["dip tolerance",
                            "event padding",
-                           "decimate_factor",
-                           "refine end"]
-        self.defaults = {"dip tolerance": 100, "event padding": 250, "decimate_factor": 10}
+                           "decimate factor",
+                           "refine end smoothing",
+                           "threshold"]
+        self.defaults = {"dip tolerance": 100, 
+                         "event padding": 250, 
+                         "decimate factor": 10, 
+                         "refine end smoothing": 5, 
+                         "threshold": -0.05}
         self.update(self.defaults)
         self._check_keys(keys)
         self.update(zip(keys, vals))

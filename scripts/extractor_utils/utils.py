@@ -1,4 +1,5 @@
-from scipy.signal import firwin, lfilter
+from scipy.signal import firwin, resample_poly
+from scipy.ndimage import binary_closing
 import nptdms as tdms
 import numpy as np
 
@@ -13,33 +14,52 @@ def get_data(file: str) -> np.ndarray:
     largest_channel = max(channels, key=len)
     return largest_channel[:]
 
-def decimate_no_transient(x: np.ndarray, q: int, numtaps: int | None = None, mode: str = 'constant') -> np.ndarray:
+def decimate_no_transient(x: np.ndarray, q: int, numtaps: int | None = None, mode: str = 'reflect') -> np.ndarray:
     """
-    Decimate x by factor q with an FIR anti-aliasing filter,
-    using reflect-padding to suppress startup/end transients.
+    Decimate x by factor q with an FIR anti-aliasing filter, applied via
+    scipy's polyphase resample_poly (much faster than direct convolution
+    since it never computes the 9-out-of-10 output samples that decimation
+    discards), reflect-padding both ends first to suppress startup/end
+    transients.
     Returns an array of length ceil(len(x) / q).
     """
     x = np.asarray(x)
+
     if numtaps is None:
-        numtaps = 30 * q + 1          # matches scipy's ftype='fir' length
-
-    # Design the anti-aliasing low-pass filter (cutoff at Nyquist of the
-    # decimated signal, i.e. 1/q of the original Nyquist).
-    h = firwin(numtaps, 1.0 / q)
-
-    pad = numtaps - 1                 # samples corrupted by the transient
+        # Let resample_poly design its own (Kaiser-windowed) filter.
+        window = ('kaiser', 5.0)
+        pad = 30 * q
+    else:
+        # Design the anti-aliasing low-pass filter ourselves (cutoff at
+        # Nyquist of the decimated signal, i.e. 1/q of the original Nyquist).
+        window = firwin(numtaps, 1.0 / q)
+        pad = q * (numtaps // q + 1)  # samples corrupted by the transient, rounded up to a multiple of q
 
     # Reflect-pad both ends so the filter window slides onto plausible
-    # data instead of implicit zeros.
+    # data instead of implicit zeros. `pad` must be a multiple of q so the
+    # decimated grid lines up the same way it would without padding.
     xp = np.pad(x, pad, mode=mode)
 
-    # Filter, then remove the filter's group delay by shifting.
-    yp = lfilter(h, 1.0, xp)
-    delay = (numtaps - 1) // 2
-    yp = yp[delay:]                   # compensate group delay
+    yp = resample_poly(xp, up=1, down=q, window=window)
 
     # Trim the padding back off so we recover the original-length region.
-    y = yp[pad:pad + len(x)]
+    trim = pad // q
+    out_len = -(-len(x) // q)  # ceil(len(x) / q)
+    return yp[trim:trim + out_len]
 
-    # Downsample.
-    return y[::q]
+def fix_gaps(candidates: np.ndarray, maxgap: int = 101) -> np.ndarray:
+    """Remove gaps in thresholded points to account for transient noise."""
+    if maxgap//2 == 0:
+        raise ValueError("maxgap must be odd")
+    opened = binary_closing(candidates, structure=np.ones(maxgap))
+    return opened
+
+def get_lims(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Get the start and end indices of each continuous region of True in mask."""
+    mask = np.asarray(mask, dtype=bool)
+    # pad with False on both ends so edges at boundaries are caught
+    padded = np.concatenate(([False], mask, [False]))
+    diff = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diff == 1)      # index of first True in each region
+    ends = np.flatnonzero(diff == -1) - 1   # index of last True in each region
+    return np.stack([starts, ends], axis=1)

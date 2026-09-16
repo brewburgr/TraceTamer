@@ -1,6 +1,6 @@
 from typing import NoReturn, Any
 import numpy as np
-from scipy.ndimage import gaussian_filter, rank_filter, grey_opening
+from scipy.ndimage import gaussian_filter, rank_filter, grey_closing
 from math import floor
 
 class BaselineEstimator:
@@ -28,12 +28,10 @@ class MorphologicalEstimator(BaselineEstimator):
         self.name = "Morphological Estimator"
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
-        inverted_data = -1*data
-        opened = grey_opening(inverted_data, size=self.settings["kernel_size"])
+        opened = grey_closing(data, size=self.settings["kernel_size"])
         if self.settings["smoothing"] is not None:
             opened = gaussian_filter(opened, sigma=self.settings["smoothing"])
-        baseline_estimate = -1*opened
-        return baseline_estimate
+        return opened
 
 class RankEstimator(BaselineEstimator):
     def __init__(self, kernel_size: int = 200, percentile: float = 50) -> None:

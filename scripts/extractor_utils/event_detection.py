@@ -1,9 +1,10 @@
 import numpy as np
+from scipy.ndimage import gaussian_filter
 from traces import TracesManager, Trace, gradient_descent_edge_refinement
 from events import Event, EventRules, EventManager
 from baseline import BaselineEstimator
 from utils import fix_gaps, get_lims
-
+from typing import Any
 
 class EventExtractor:
     def __init__(self, traces_manager: TracesManager,
@@ -32,12 +33,12 @@ class EventExtractor:
         event_manager = EventManager()
         padding = self.rules['event padding']
         for trace in self.traces_manager:
-            data=trace.downsample(factor)
+            data=trace.downsample(self.rules['decimate factor'])
             bsln=self.baseline_estimator.estimate_baseline(data)
             trace.set_baseline(bsln)
             trace.remove_baseline()
-            smoothed=gaussian_filter(trace.baseline_removed, sigma=5)
-            candidates=trace.threshold_points(threshold)
+            smoothed=gaussian_filter(trace.baseline_removed, sigma=self.rules['refine end smoothing'])
+            candidates=trace.threshold_points(self.rules['threshold'])
             fixed=fix_gaps(candidates)
             event_seeds=get_lims(fixed)
             for start, end in event_seeds:
