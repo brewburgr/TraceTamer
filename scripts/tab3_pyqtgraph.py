@@ -1580,9 +1580,9 @@ class ClassVisualizer(QWidget):
         if not self.parent.tab4active:
             self.parent.init_tab4(traceindex, 2)
             # switch to the tab
-            self.parent.tab_widget.setCurrentIndex(3)
+            self.parent.tab_widget.setCurrentIndex(4)
             self.parent.plot4.re_init(traceindex, 2, initial_init=True)
         else:
             # switch to tab 4
-            self.parent.tab_widget.setCurrentIndex(3)
+            self.parent.tab_widget.setCurrentIndex(4)
             self.parent.plot4.re_init(traceindex, 2, initial_init=True)

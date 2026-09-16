@@ -305,7 +305,6 @@ class PreprocessingDialog(QDialog):
             pos=[[start_idx, start_y]],
             size=10,
             brush=pg.mkBrush("g"),
-            pen=pg.mkPen("g", width=2),
         )
         self.trace_plot.addItem(start_scatter)
 

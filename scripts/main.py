@@ -23,6 +23,7 @@ import shutil
 
 # Import tab implementations:
 # import tab1_load_preprocess
+import tab0_pyqtgraph
 import tab1_pyqtgraph
 
 # Import both visualization options (matplotlib and pyqtgraph)
@@ -51,6 +52,7 @@ class App(QMainWindow):
 
         # Keep track of which tabs are active
         self._active_tab = 0
+        self.tab0active = True  # Tab 0 is always active
         self.tab1active = True  # Tab 1 is always active
         self.tab2active = False
         self.tab3active = False
@@ -72,16 +74,24 @@ class App(QMainWindow):
         self.tab_widget = QTabWidget()
         layout.addWidget(self.tab_widget)
 
-        # Create 3 tabs
+        # Create 5 tabs
+        self.tab0 = QWidget()
         self.tab1 = QWidget()
         self.tab2 = QWidget()
         self.tab3 = QWidget()
         self.tab4 = QWidget()
 
+        self.tab_widget.addTab(self.tab0, "Event extraction")
         self.tab_widget.addTab(self.tab1, "Load and Histogram")
         self.tab_widget.addTab(self.tab2, "2D Representation")
         self.tab_widget.addTab(self.tab3, "Class overview & Peak analysis")
         self.tab_widget.addTab(self.tab4, "Single event viewer")
+
+        # Add tab0 content
+        self.tab0_layout = QVBoxLayout(self.tab0)
+
+        self.plot0 = tab0_pyqtgraph.EventExtractorPyQtGraph(parent=self)
+        self.tab0_layout.addWidget(self.plot0)
 
         # Add tab1 content
         self.tab1_layout = QVBoxLayout(self.tab1)
@@ -90,9 +100,9 @@ class App(QMainWindow):
         self.tab1_layout.addWidget(self.plot1)
 
         # We'll init tab2 and tab3 on demand
-        self.tab_widget.setTabEnabled(1, False)
         self.tab_widget.setTabEnabled(2, False)
         self.tab_widget.setTabEnabled(3, False)
+        self.tab_widget.setTabEnabled(4, False)
 
         # Connect tab change event
         self.tab_widget.currentChanged.connect(self.on_tab_change)
@@ -130,37 +140,42 @@ class App(QMainWindow):
     def on_tab_change(self, tabindex):
         """Handles tab change events."""
         if self.current_tab == 0:
-            self.save_hdf()
+            self.plot0.on_exit()
         if self.current_tab == 1:
-            self.plot2.on_exit()
+            self.save_hdf()
         if self.current_tab == 2:
-            self.plot3.on_exit()
+            self.plot2.on_exit()
         if self.current_tab == 3:
+            self.plot3.on_exit()
+        if self.current_tab == 4:
             self.plot4.on_exit()
 
         if tabindex == 0:
+            self.plot0.re_init()
+
+        if tabindex == 1:
             if self.tab1active:
                 self.plot1.import_hdf_data()
             # load the HDF file new
 
-        if tabindex == 1:
+        if tabindex == 2:
             if not self.tab2active:
                 self.init_tab2()
             else:
                 self.plot2.re_init()
 
-        elif tabindex == 2:
+        elif tabindex == 3:
             if not self.tab3active:
                 self.init_tab3()
-            elif self.current_tab == 3:
+            elif self.current_tab == 4:
                 self.plot3.re_init(peak_df_from_tab4=self.plot4.peak_df_name)
             else:
                 self.plot3.re_init()
 
-        if tabindex == 3:
-            if self.current_tab == 1:
+        if tabindex == 4:
+            if self.current_tab == 2:
                 comboindex = 1
-            elif self.current_tab == 2:
+            elif self.current_tab == 3:
                 comboindex = 2
             else:
                 comboindex = 0
@@ -226,7 +241,7 @@ class App(QMainWindow):
         self.plot3 = tab3_pyqtgraph.ClassVisualizer(parent=self)
         self.tab3_layout.addWidget(self.plot3)
         self.tab3active = True
-        self.tab_widget.setTabEnabled(3, True)
+        self.tab_widget.setTabEnabled(4, True)
 
     def init_tab4(self, trace_idx=0, init_combo=0):
         self.tab4_layout = QVBoxLayout(self.tab4)
@@ -271,8 +286,8 @@ class App(QMainWindow):
 
     def unlock_tabs(self):
         """Unlock tabs after creating a new HDF5 file."""
-        self.tab_widget.setTabEnabled(1, True)
         self.tab_widget.setTabEnabled(2, True)
+        self.tab_widget.setTabEnabled(3, True)
 
     def _iter_available_processed_trace_nodes(self, hdf_file):
         """Yield display labels and 2D array nodes from trace_data."""
@@ -419,12 +434,12 @@ class App(QMainWindow):
             self.warning("No HDF5 file found. Create or load a file first.")
             return False
         # Save the peak DataFrame from tab3 if it exist
-        if self.current_tab == 2:
+        if self.current_tab == 3:
             if not hasattr(self.plot3, "peak_df") or self.plot3.peak_df is None:
                 return
             else:
                 df = self.plot3.peak_df
-        elif self.current_tab == 3:
+        elif self.current_tab == 4:
             print("Saving peak_df from tab4")
             if not hasattr(self.plot4, "peak_df") or self.plot4.peak_df is None:
                 return
@@ -565,8 +580,8 @@ class App(QMainWindow):
     # -------------------------------
     def load_hdf_file(self):
         """Loads an existing HDF5 file."""
-        if self.current_tab != 0:
-            self.warning("Please load the HDF5 file in the first tab.")
+        if self.current_tab != 1:
+            self.warning("Please load the HDF5 file in the Load and Histogram tab.")
             return
         filename, _ = QFileDialog.getOpenFileName(
             self, "Open HDF5 File", "", "HDF5 files (*.h5 *.hdf5)"
@@ -676,16 +691,16 @@ class App(QMainWindow):
 
         try:
             with pd.HDFStore(self.hdf_filepath, mode="a", swmr=True) as store:
-                if self.current_tab == 0:
+                if self.current_tab == 1:
                     df = self.plot1.metadata_df
                     print("Saving metadata from tab1")
-                elif self.current_tab == 1:
+                elif self.current_tab == 2:
                     df = self.plot2.metadata_df
                     print("Saving metadata from tab2")
-                elif self.current_tab == 2:
+                elif self.current_tab == 3:
                     df = self.plot3.metadata_df
                     print("Saving metadata from tab3")
-                elif self.current_tab == 3:
+                elif self.current_tab == 4:
                     df = self.plot4.metadata_df
                     print("Saving metadata from tab4")
                 else:
@@ -731,7 +746,7 @@ class App(QMainWindow):
             )
 
             if reply == QMessageBox.StandardButton.Yes:
-                if self.current_tab == 3:
+                if self.current_tab == 4:
                     self.plot4.update_df()
                     self.save_peak_df(object=self, name="old")
                 # Call your custom save function
