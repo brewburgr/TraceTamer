@@ -1507,93 +1507,103 @@ class LoadPeaksDialog(QDialog):
         self.path = self.parent.parent.hdf_filepath
         # Open the HDF5 file to check for subgroups
 
-    def run(self, peakbutton=False):
-        with tb.open_file(self.path, mode="r") as f:
-            if not hasattr(f.root, "peak_data"):
-                if peakbutton:
-                    QMessageBox.warning(
-                        self,
-                        "No Peak Data",
-                        "No peak_data group found in HDF5. The file is probably corrupt.",
-                    )
-                # don't open dialog
-                self.close()
-                return "Load0"
-
-            peak_data_group = f.root.peak_data
-            subgroups = [
-                name
-                for name in peak_data_group._v_children.keys()
-                if not name.endswith(PEAK_FIT_SUFFIX)
-            ]
-
-            if len(subgroups) == 0:
-                if peakbutton:
-                    QMessageBox.warning(
-                        self, "No DataFrames", "No DataFrames found in peak_data."
-                    )
-                return "Load0"
-            elif len(subgroups) == 1:
-                # Only one DataFrame, load it automatically
-                df_name = subgroups[0]
-                self.load_df(df_name)
-                return "Load1"
-            else:
-                # Multiple DataFrames, create buttons for each
-                # print("Found multiple subgroups:", subgroups)
-                self.setWindowTitle("Load Peaks Data")
-                self.setMinimumWidth(400)
-
-                # Main Layout
-                layout = QVBoxLayout(self)
-                for df_name in subgroups:
-                    # Load DataFrame to get details
-                    store = pd.HDFStore(self.path, mode="r")
-                    df = normalize_peak_df(store[f"/peak_data/{df_name}"])
-                    store.close()
-
-                    # Calculate details
-                    # get unique indices
-                    indices = df["trace_id"].unique()
-                    num_indices = len(indices)
-                    total_peaks = len(df)
-                    # get categories for indices
-                    if "category" in df.columns:
-                        categories = self.parent.metadata_df.loc[indices, "category"]
-                        most_common_category = categories.mode()[0]
-                    else:
-                        most_common_category = "N/A"
-                    # Button with details
-                    button = QPushButton(
-                        f"{df_name} | Indices: {num_indices} \n Total Peaks: {total_peaks} | Most Common Category: {most_common_category}"
-                    )
-                    button.clicked.connect(
-                        lambda checked, name=df_name: self.load_df(name)
-                    )
-                    # Add button to layout
-                    layout.addWidget(button)
-                self.setLayout(layout)
-                return "Load2"
-
-    def load_df(self, df_name):
-        """Load the selected DataFrame and update parent object"""
-        with pd.HDFStore(self.parent.parent.hdf_filepath, mode="r") as store:
+    def _read_df(self, df_name):
+        """Read all saved peak state before changing the active analysis."""
+        with pd.HDFStore(self.path, mode="r") as store:
             raw_df = store[f"/peak_data/{df_name}"]
+            if not isinstance(raw_df, pd.DataFrame) or not {
+                "trace_id", "peak_id", "peak_position"
+            }.issubset(raw_df.columns):
+                raise ValueError("Not a peak DataFrame (missing peak identifiers).")
             attributes = load_peak_attributes(store, df_name, raw_df)
             df = normalize_peak_df(raw_df)
-            self.parent.peak_df = df
-            self.parent.peak_fit_df = load_peak_fit_df(store, df_name)
-            self.parent.peak_plot_slope = attributes["plot_slope"]
-            self.parent.peak_anchor_amplitude = attributes["anchor_amplitude"]
-            self.parent.peak_fit_parameters = attributes["fit_parameters"]
-            self.parent.peak_df.attrs["fit_parameters"] = copy.deepcopy(
-                attributes["fit_parameters"]
+            fit_df = load_peak_fit_df(store, df_name)
+        return df, fit_df, attributes
+
+    def run(self, peakbutton=False):
+        with tb.open_file(self.path, mode="r") as f:
+            subgroups = (
+                [name for name in f.root.peak_data._v_children
+                 if not name.endswith(PEAK_FIT_SUFFIX)]
+                if hasattr(f.root, "peak_data") else []
             )
-            print(f"Loaded peak DataFrame: {df_name}")
-            QMessageBox.information(self, "Loaded", f"Loaded peak DataFrame: {df_name}")
-            self.parent.peak_df_name = df_name
-            # close qdialog
-            self.accept()
+
+        # Each entry is independent: extra or unreadable objects must not
+        # prevent valid saved peak analyses from being selected.
+        self._loaded_frames = {}
+        failures = []
+        for df_name in subgroups:
+            try:
+                self._loaded_frames[df_name] = self._read_df(df_name)
+            except Exception as exc:
+                failures.append(f"{df_name}: {type(exc).__name__}: {exc}")
+        if failures:
+            QMessageBox.warning(
+                self, "Skipped Peak Data",
+                "Could not load these entries in /peak_data. "
+                "Other readable peak DataFrames remain available. "
+                "The file has not been changed.\n\n" + "\n".join(failures),
+            )
+        if not self._loaded_frames:
+            if peakbutton and not failures:
+                QMessageBox.warning(
+                    self, "No Peak Data", "No peak DataFrames found in peak_data."
+                )
+            return "Load0"
+        if len(self._loaded_frames) == 1:
+            self.load_df(next(iter(self._loaded_frames)))
+            return "Load1"
+
+        self.setWindowTitle("Load Peaks Data")
+        self.setMinimumWidth(400)
+        layout = QVBoxLayout(self)
+        for df_name, (df, _, _) in self._loaded_frames.items():
+            indices = df["trace_id"].dropna().unique()
+            most_common_category = "N/A"
+            if "category" in df.columns:
+                metadata = self.parent.metadata_df
+                if "category" in metadata.columns:
+                    categories = metadata.loc[
+                        metadata.index.isin(indices), "category"
+                    ].mode()
+                    if not categories.empty:
+                        most_common_category = categories.iloc[0]
+            button = QPushButton(
+                f"{df_name} | Indices: {len(indices)} \n Total Peaks: {len(df)}"
+                f" | Most Common Category: {most_common_category}"
+            )
+            button.clicked.connect(
+                lambda checked, name=df_name: self.load_df(name)
+            )
+            layout.addWidget(button)
+        return "Load2"
+
+    def load_df(self, df_name):
+        """Load the selected DataFrame and update parent object."""
+        try:
+            saved = getattr(self, "_loaded_frames", {})
+            df, fit_df, attributes = (
+                saved[df_name] if df_name in saved else self._read_df(df_name)
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Could Not Load Peak Data",
+                f"{df_name}: {type(exc).__name__}: {exc}",
+            )
+            return False
+        self.parent.peak_df = df
+        self.parent.peak_fit_df = fit_df
+        self.parent.peak_plot_slope = attributes["plot_slope"]
+        self.parent.peak_anchor_amplitude = attributes["anchor_amplitude"]
+        self.parent.peak_fit_parameters = attributes["fit_parameters"]
+        self.parent.peak_df.attrs["fit_parameters"] = copy.deepcopy(
+            attributes["fit_parameters"]
+        )
+        self.parent.peak_df_name = df_name
+        print(f"Loaded peak DataFrame: {df_name}")
+        QMessageBox.information(self, "Loaded", f"Loaded peak DataFrame: {df_name}")
+        self.accept()
+        return True
 
 
 # ---------------------------------------------------------------------------
