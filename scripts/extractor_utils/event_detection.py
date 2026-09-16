@@ -29,23 +29,36 @@ class EventExtractor:
             trace.threshold_points()
             pass
 
-    def process_all_traces(self) -> None:
-        event_manager = EventManager()
+    def process_trace(self, trace: Trace, event_manager: EventManager | None = None) -> EventManager:
+        """Detect and extract the events in a single trace.
+
+        Pass an existing `event_manager` to accumulate events across several
+        traces: names are numbered from its current length, which keeps them
+        unique (EventManager is keyed by name, so repeated names would overwrite
+        each other).
+        """
+        if event_manager is None:
+            event_manager = EventManager()
         padding = self.rules['event padding']
+        data=trace.downsample(self.rules['decimate factor'])
+        bsln=self.baseline_estimator.estimate_baseline(data)
+        trace.set_baseline(bsln)
+        trace.remove_baseline()
+        smoothed=gaussian_filter(trace.baseline_removed, sigma=self.rules['refine end smoothing'])
+        candidates=trace.threshold_points(self.rules['threshold'])
+        fixed=fix_gaps(candidates)
+        event_seeds=get_lims(fixed)
+        for start, end in event_seeds:
+            name = f"Event {len(event_manager)+1}"
+            new_start, new_end=self.refine_ends(smoothed, start, end)
+            event=trace.extract_event(name, new_start, new_end, padding)
+            event_manager.add_event(event)
+        return event_manager
+
+    def process_all_traces(self) -> EventManager:
+        event_manager = EventManager()
         for trace in self.traces_manager:
-            data=trace.downsample(self.rules['decimate factor'])
-            bsln=self.baseline_estimator.estimate_baseline(data)
-            trace.set_baseline(bsln)
-            trace.remove_baseline()
-            smoothed=gaussian_filter(trace.baseline_removed, sigma=self.rules['refine end smoothing'])
-            candidates=trace.threshold_points(self.rules['threshold'])
-            fixed=fix_gaps(candidates)
-            event_seeds=get_lims(fixed)
-            for start, end in event_seeds:
-                name = f"Event {len(event_manager)+1}"
-                new_start, new_end=self.refine_ends(smoothed, start, end)
-                event=trace.extract_event(name, new_start, new_end, padding)
-                event_manager.add_event(event)
+            self.process_trace(trace, event_manager)
         return event_manager
 
     def refine_ends(self, smoothed: np.ndarray, start: int, end: int, **kwargs) -> tuple[int, int]:

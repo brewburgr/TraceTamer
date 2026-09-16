@@ -1,6 +1,6 @@
 from utils import get_data, decimate_no_transient
 import numpy as np
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
 from events import Event
 
@@ -28,8 +28,21 @@ class TraceIterator:
         return self.current_sample_idx-1, sample
 
 class Trace:
-    def __init__(self, data: np.ndarray, name: str) -> None:
-        self.data = data
+    def __init__(
+        self,
+        data: np.ndarray | None,
+        name: str,
+        loader: Callable[[str], np.ndarray] | None = None,
+    ) -> None:
+        """A single trace, optionally loaded on demand.
+
+        Pass `data` to hold the samples immediately, or pass `data=None` with a
+        `loader` that maps `name` to the samples; the trace then reads the file
+        the first time its data is touched and can be released again with
+        `unload()`.
+        """
+        self._data = data
+        self._loader = loader
         self.downsampled = None
         self.downsample_factor = None
         self.baseline_removed = None
@@ -38,6 +51,45 @@ class Trace:
         self.name = name
         self._smoothed_cache: dict[float, np.ndarray] = {}
         self.time_increment = None
+
+    @property
+    def data(self) -> np.ndarray:
+        """The trace samples, read through the loader on first access."""
+        if self._data is None:
+            if self._loader is None:
+                raise ValueError(f"Trace {self.name} has no data and no loader.")
+            self._data = self._loader(self.name)
+        return self._data
+
+    @data.setter
+    def data(self, value: np.ndarray | None) -> None:
+        self._data = value
+
+    @property
+    def is_loaded(self) -> bool:
+        """Whether the samples are currently held in memory."""
+        return self._data is not None
+
+    @property
+    def is_reloadable(self) -> bool:
+        """Whether released samples can be read back from file."""
+        return self._loader is not None
+
+    def unload(self) -> None:
+        """Release the samples and everything derived from them.
+
+        Does nothing for a trace without a loader, since its data could not be
+        recovered. Use this to keep memory bounded when stepping through many
+        files.
+        """
+        if not self.is_reloadable:
+            return
+        self._data = None
+        self._smoothed_cache = {}
+        self.downsampled = None
+        self.downsample_factor = None
+        self.baseline = None
+        self.baseline_removed = None
 
     def set_time_increment(self, time_increment: float) -> "Trace":
         self.time_increment = time_increment
@@ -111,7 +163,12 @@ class Trace:
     def extract_event(self, name: str, sample_idx_start: int, sample_idx_end: int, padding: int) -> Event:
         """`sample_idx_start`/`sample_idx_end`/`padding` are all in downsampled-space
         indices; the raw-data window is scaled up by `downsample_factor` so it covers
-        the same physical time range."""
+        the same physical time range.
+
+        The event's arrays are copies rather than views: a slice would keep the
+        whole multi-million sample trace alive, so `Trace.unload()` could never
+        release anything once events had been extracted.
+        """
         ds_start = max(0, sample_idx_start-padding)
         ds_end = sample_idx_end+padding
         if self.downsampled is not None:
@@ -119,15 +176,15 @@ class Trace:
         ds_locs = slice(ds_start, ds_end)
         if self.downsampled is not None:
             raw_locs = slice(max(0, ds_start*self.downsample_factor), min(len(self.data), ds_end*self.downsample_factor))
-            ds = self.get_downsampled()[ds_locs]
+            ds = self.get_downsampled()[ds_locs].copy()
             ds_time = self.time_increment * self.downsample_factor
         else:
             raw_locs = ds_locs
             ds = None
             ds_time = None
-        raw_data = self.get_data()[raw_locs]
+        raw_data = self.get_data()[raw_locs].copy()
         if self.baseline_removed is not None:
-            bsln_removed = self.get_baseline_removed_data()[ds_locs]
+            bsln_removed = self.get_baseline_removed_data()[ds_locs].copy()
         else:
             bsln_removed = None
         return Event(name,
@@ -193,10 +250,18 @@ class FirstFile(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
 
-def traces_manager_from_filelist(files: list[str]) -> TracesManager:
+def traces_manager_from_filelist(files: list[str], lazy: bool = False) -> TracesManager:
+    """Build a TracesManager over `files`.
+
+    With `lazy=True` no file is read up front: each trace reads its own data the
+    first time it is used, and can be released again with `Trace.unload()`.
+    """
     manager = TracesManager()
     for file in files:
-        manager.traces.append(Trace(get_data(file), file))
+        if lazy:
+            manager.add_trace(Trace(None, file, loader=get_data))
+        else:
+            manager.add_trace(Trace(get_data(file), file))
     return manager
 
 def gradient_descent_edge_refinement(data: np.ndarray, start: int, direction: int, tolerance: int = 2, smoothing: float = 5, maxsteps: int | None = None) -> int:
