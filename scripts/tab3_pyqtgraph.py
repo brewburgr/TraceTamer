@@ -1452,7 +1452,9 @@ class ClassVisualizer(QWidget):
                 cut_trace = trace[start:end]
                 mean_ = cut_trace.mean()
                 peak_ = cut_trace.min()
-                ECD = -(end - start) * mean_
+                ECD = misc.charge_deficit_fC(
+                    mean_, end - start, self.parent.sample_rate_khz
+                )
                 self.metadata_df.at[i, "Mean event current (nA)"] = mean_
                 self.metadata_df.at[i, "Peak current value (nA)"] = peak_
                 self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD

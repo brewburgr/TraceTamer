@@ -137,6 +137,11 @@ class App(QMainWindow):
 
         self.show()
 
+    @property
+    def sample_rate_khz(self):
+        """Acquisition rate of the loaded traces. Tab 1 owns and persists it."""
+        return self.plot1.sample_rate_khz
+
     def on_tab_change(self, tabindex):
         """Handles tab change events."""
         if self.current_tab == 0:

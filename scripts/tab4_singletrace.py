@@ -398,13 +398,16 @@ class SingleEventViewer(QWidget):
     def update_df(self, metadata_only=False):
         start = self.data_list[0]["pos"][0]
         end = self.data_list[1]["pos"][0]
+        rate = self.parent.sample_rate_khz
         self.metadata_df.at[self.trace_idx, "start"] = start
         self.metadata_df.at[self.trace_idx, "stop"] = end
-        self.metadata_df.at[self.trace_idx, "Event duration (us)"] = end - start
+        self.metadata_df.at[self.trace_idx, "Event duration (us)"] = misc.samples_to_us(
+            end - start, rate
+        )
         cut_trace = self.trace[start:end]
         mean_ = cut_trace.mean()
         peak_ = cut_trace.min()
-        ECD = -(end - start) * mean_
+        ECD = misc.charge_deficit_fC(mean_, end - start, rate)
         self.metadata_df.at[self.trace_idx, "Mean event current (nA)"] = mean_
         self.metadata_df.at[self.trace_idx, "Peak current value (nA)"] = peak_
         self.metadata_df.at[self.trace_idx, "Event charge deficit (fC)"] = ECD
@@ -504,7 +507,9 @@ class SingleEventViewer(QWidget):
                 # print(left_pos, right_pos, maxheight)
                 peak_pos = np.argmin(ycut)
                 # print(peak_pos)
-                integral = misc.calc_integral(ycut)
+                integral = misc.calc_integral(
+                    ycut, misc.us_per_sample(self.parent.sample_rate_khz)
+                )
                 # Set the values we know
                 if update:
                     # get minimum value of trace in peak region
@@ -1010,7 +1015,9 @@ class SingleEventViewer(QWidget):
                 maxheight = -float(np.min(ycut))
 
                 # Integral as provided by your helper
-                integral = misc.calc_integral(ycut)
+                integral = misc.calc_integral(
+                    ycut, misc.us_per_sample(self.parent.sample_rate_khz)
+                )
 
                 # Write results:
                 # - peak_position in ORIGINAL frame (your previous behaviour): local_min in cut + li - offset
@@ -1417,7 +1424,9 @@ class SingleEventViewer(QWidget):
             else:
                 self.metadata_df.at[tid, "start"] = new_start
                 self.metadata_df.at[tid, "stop"] = new_stop
-                self.metadata_df.at[tid, "Event duration (us)"] = new_stop - new_start
+                self.metadata_df.at[tid, "Event duration (us)"] = misc.samples_to_us(
+                    new_stop - new_start, self.parent.sample_rate_khz
+                )
 
         if dialog:
             dialog.accept()

@@ -692,7 +692,7 @@ class LoadAndHistPyQtGraph(QWidget):
         self.duration_plot.setBackground("w")
         self.duration_plot.getPlotItem().setLabel("left", "Count", color="k")
         self.duration_plot.getPlotItem().setLabel(
-            "bottom", "Event Duration (us)", color="k"
+            "bottom", "Event length (samples)", color="k"
         )
         self.duration_plot.getPlotItem().getAxis("left").setPen("k")
         self.duration_plot.getPlotItem().getAxis("bottom").setPen("k")
@@ -1433,7 +1433,10 @@ class LoadAndHistPyQtGraph(QWidget):
         self.metadata_df.loc[row_idx, "cut_start"] = start_idx
         self.metadata_df.loc[row_idx, "stop"] = stop_idx
         self.metadata_df.loc[row_idx, "fulllength"] = len(trace)
-        self.metadata_df.loc[row_idx, "Event duration (us)"] = stop_idx - start_idx
+        n_samples = stop_idx - start_idx
+        self.metadata_df.loc[row_idx, "Event duration (us)"] = misc.samples_to_us(
+            n_samples, self.sample_rate_khz
+        )
         self.metadata_df.loc[row_idx, "Mean event current (nA)"] = float(
             event_trace.mean()
         )
@@ -1441,7 +1444,7 @@ class LoadAndHistPyQtGraph(QWidget):
             event_trace.min()
         )
         self.metadata_df.loc[row_idx, "Event charge deficit (fC)"] = float(
-            -(stop_idx - start_idx) * event_trace.mean()
+            misc.charge_deficit_fC(event_trace.mean(), n_samples, self.sample_rate_khz)
         )
 
     def _mark_filtered_event(self, row_idx):

@@ -638,7 +638,8 @@ class PeakAnalysisDialog(QDialog):
                             data[nn][6] = right
                         # recalculate integral with new left and right limits
                         integral = misc.calc_integral(
-                            -trace[int(data[nn][5]) : int(data[nn][6])]
+                            -trace[int(data[nn][5]) : int(data[nn][6])],
+                            misc.us_per_sample(self.parent.parent.sample_rate_khz),
                         )
                         data[nn][7] = integral
             allpeaks_global.extend(data)
@@ -736,7 +737,10 @@ class PeakAnalysisDialog(QDialog):
             left_index = int(properties["left_ips"][n_peak])
             right_index = int(properties["right_ips"][n_peak])
             # calculate integral of peak
-            integral = misc.calc_integral(-trace[left_index:right_index])
+            integral = misc.calc_integral(
+                -trace[left_index:right_index],
+                misc.us_per_sample(self.parent.parent.sample_rate_khz),
+            )
             # add integral to properties
             properties["integral (fC)"].append(integral)
         # Choose a metric for sorting peaks: prioritize 'height' then 'prominence'
