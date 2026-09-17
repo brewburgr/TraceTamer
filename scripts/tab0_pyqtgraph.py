@@ -266,7 +266,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.event_index_label = self._make_status_label("No events extracted.")
         layout.addWidget(self.event_index_label, stretch=1)
 
-        self.btn_send_to_tab1 = QPushButton("Save to HDF / Send to Tab 1")
+        self.btn_send_to_tab1 = QPushButton("Send events to Tab 1")
         layout.addWidget(self.btn_send_to_tab1)
 
         self._set_event_controls_enabled(False)
@@ -725,8 +725,7 @@ class EventExtractorPyQtGraph(QWidget):
         if event is None:
             return
 
-        self.current_event_idx = self.events.index(event)
-        self.plot_current_event()
+        self.show_event(self.events.index(event))
 
     def event_view_data(self, event):
         """Samples and time increment for the representation chosen in the combo."""
@@ -953,6 +952,27 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning("Some traces could not be processed:\n" + "\n".join(failures))
         self.set_status(summary + ".")
 
+    def trace_index_for(self, event):
+        """Position in the traces manager of the trace `event` came from."""
+        for index, trace in enumerate(self.traces_manager):
+            if trace.get_name() == event.file:
+                return index
+        return None
+
+    def show_event(self, index):
+        """Display event `index`, moving the trace plot to its trace if needed.
+
+        The index is set before any trace switch so that the redrawn trace plot
+        highlights the right event straight away.
+        """
+        self.current_event_idx = index
+        event = self.events[index]
+        if self.traces_manager is not None:
+            trace_index = self.trace_index_for(event)
+            if trace_index is not None and trace_index != self.current_trace_idx:
+                self.show_trace(trace_index)
+        self.plot_current_event()
+
     def on_prev_event_clicked(self):
         """Step to the previous event, stopping at the first."""
         if not self.events:
@@ -960,8 +980,7 @@ class EventExtractorPyQtGraph(QWidget):
         if self.current_event_idx == 0:
             self.set_status("Already at the first event.")
             return
-        self.current_event_idx -= 1
-        self.plot_current_event()
+        self.show_event(self.current_event_idx - 1)
 
     def on_next_event_clicked(self):
         """Step to the next event, stopping at the last."""
@@ -970,8 +989,7 @@ class EventExtractorPyQtGraph(QWidget):
         if self.current_event_idx >= len(self.events) - 1:
             self.set_status("Already at the last event.")
             return
-        self.current_event_idx += 1
-        self.plot_current_event()
+        self.show_event(self.current_event_idx + 1)
 
     def on_event_view_changed(self):
         """Redraw the current event in the newly selected representation."""
@@ -984,8 +1002,90 @@ class EventExtractorPyQtGraph(QWidget):
             return
         self.plot_trace_with_events(trace)
 
+    # -------------------------------
+    # Hand-off to Tab 1
+    # -------------------------------
+    def _confirm_replace_tab1_data(self, plot1):
+        """Ask before discarding anything Tab 1 already holds. True to proceed."""
+        holds = []
+        if plot1.data_loaded:
+            holds.append(f"{plot1.numfiles} loaded trace(s)")
+        hdf_path = self.parent.hdf_filepath
+        if hdf_path:
+            holds.append(f"the open analysis file {os.path.basename(hdf_path)}")
+        if not holds:
+            return True
+
+        reply = QMessageBox.question(
+            self,
+            "Replace data in Tab 1?",
+            "Tab 1 currently has " + " and ".join(holds) + ".\n\n"
+            "Sending these events will replace the loaded traces, and a new "
+            "analysis file will be created when you pre-process them. "
+            "Nothing already saved to disk is deleted.\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def on_send_to_tab1_clicked(self):
-        self.warning("Saving to HDF / sending to Tab 1 is not implemented yet.")
+        """Hand the extracted events to Tab 1 as if it had loaded them itself.
+
+        Events go across at raw resolution with the estimated baseline removed:
+        Tab 1 expects zero-baselined traces with negative dips, and its duration
+        and charge columns assume one sample per microsecond.
+        """
+        plot1 = getattr(self.parent, "plot1", None)
+        if plot1 is None:
+            self.warning("Tab 1 is not available.")
+            return
+        if not self.events:
+            self.warning("No events to send. Detect events first.")
+            return
+        increment = self.read_time_increment()
+        if increment is None:
+            return
+
+        try:
+            traces = [event.raw_baseline_corrected() for event in self.events]
+        except ValueError as exc:
+            self.warning(f"Could not baseline correct the events: {exc}")
+            return
+
+        if not self._confirm_replace_tab1_data(plot1):
+            return
+
+        sources = []
+        for event in self.events:
+            start, end = event.raw_file_coords()
+            sources.append(f"{os.path.basename(event.file)}:{start}-{end}")
+
+        plot1.raw_traces_mem = traces
+        plot1.rawfilelengths = [len(trace) for trace in traces]
+        plot1.numfiles = len(traces)
+        plot1.file_names = list(self.tdms_files)
+        plot1.trace_sources = sources
+        plot1.datapath = os.path.dirname(self.tdms_files[0])
+        self.parent.datapath = plot1.datapath
+        plot1.sample_rate_khz = round(1.0 / (increment * 1000.0), 6)
+        try:
+            rules = self.build_rules()
+            plot1.numpoints_start_end = (
+                rules["event padding"] * rules["decimate factor"]
+            )
+        except ValueError:
+            pass  # Tab 1 keeps its own default for the length-based bounds.
+
+        # A fresh dataset: detach any previously open analysis file so that
+        # pre-processing creates a new one, and let Tab 1 load again.
+        self.parent.hdf_filepath = None
+        self.parent.update_window_title()
+        plot1.btn_load_data.setEnabled(True)
+        self.parent.load_button.setEnabled(True)
+
+        plot1.on_traces_loaded()
+        self.set_status(f"Sent {len(traces)} event(s) to Tab 1.")
+        self.parent.tab_widget.setCurrentIndex(1)
 
     # -------------------------------
     # Tab lifecycle

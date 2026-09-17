@@ -618,6 +618,7 @@ class LoadAndHistPyQtGraph(QWidget):
         self.rawfilelengths = []
         self.numfiles = 0
         self.file_names = []
+        self.trace_sources = None
         self.data_loaded = False
         self.cat12_flag = False
 
@@ -768,7 +769,14 @@ class LoadAndHistPyQtGraph(QWidget):
         )
         if not loaded:
             return
+        self.on_traces_loaded()
 
+    def on_traces_loaded(self):
+        """Validate freshly loaded traces, set the duration limit and plot.
+
+        Shared by every loader, including the event extractor tab handing its
+        events over, so all of them get identical post-load behaviour.
+        """
         valid_pairs = [
             (arr, length)
             for arr, length in zip(self.raw_traces_mem, self.rawfilelengths)
@@ -831,6 +839,7 @@ class LoadAndHistPyQtGraph(QWidget):
 
         self.file_names = filtered_files
         self.numfiles = len(filtered_files)
+        self.trace_sources = None
 
         # Initialize data containers without repeated list growth.
         self.raw_traces_mem = [None] * self.numfiles
@@ -1289,6 +1298,11 @@ class LoadAndHistPyQtGraph(QWidget):
         self.metadata_df = pd.DataFrame(
             data=np.nan, index=range(self.numfiles), columns=columns
         )
+        # Provenance supplied by a loader (e.g. the extractor tab), one entry
+        # per trace. A string column is ignored by the numeric axis pickers.
+        sources = getattr(self, "trace_sources", None)
+        if sources is not None and len(sources) == self.numfiles:
+            self.metadata_df["source"] = list(sources)
 
         eventlength = getattr(self, "processing_method", "Duration length")
         self.processing_method = eventlength

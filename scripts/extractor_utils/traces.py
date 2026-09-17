@@ -187,6 +187,9 @@ class Trace:
             bsln_removed = self.get_baseline_removed_data()[ds_locs].copy()
         else:
             bsln_removed = None
+        # Kept so the raw event can be baseline corrected later, after the
+        # parent trace (and its baseline) has been released.
+        baseline_ds = self.baseline[ds_locs].copy() if self.baseline is not None else None
         return Event(name,
                      self.name,
                      (sample_idx_start, sample_idx_end),
@@ -194,7 +197,8 @@ class Trace:
                      ds,
                      bsln_removed,
                      self.time_increment,
-                     ds_time)
+                     ds_time,
+                     baseline_ds)
 
         
     def __getitem__(self, sample_idx: int | slice) -> Any:
