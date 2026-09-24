@@ -21,7 +21,7 @@ class BaselineEstimator:
             self.settings[key] = value
 
 class MorphologicalEstimator(BaselineEstimator):
-    def __init__(self, kernel_size: int = 200, smoothing: float | None = 5) -> None:
+    def __init__(self, kernel_size: int = 1000, smoothing: float | None = 5) -> None:
         super().__init__()
         self.settings["kernel_size"] = kernel_size
         self.settings["smoothing"] = smoothing
@@ -34,7 +34,7 @@ class MorphologicalEstimator(BaselineEstimator):
         return opened
 
 class RankEstimator(BaselineEstimator):
-    def __init__(self, kernel_size: int = 200, percentile: float = 50) -> None:
+    def __init__(self, kernel_size: int = 1000, percentile: float = 50) -> None:
         super().__init__()
         self.settings["kernel_size"] = kernel_size
         self.settings["rank"] = percentile

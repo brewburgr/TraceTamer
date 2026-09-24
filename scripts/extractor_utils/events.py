@@ -7,12 +7,10 @@ class EventRules(dict):
         self.valid_keys = ["dip tolerance",
                            "event padding",
                            "decimate factor",
-                           "refine end smoothing",
                            "threshold"]
-        self.defaults = {"dip tolerance": 100, 
-                         "event padding": 250, 
-                         "decimate factor": 10, 
-                         "refine end smoothing": 5, 
+        self.defaults = {"dip tolerance": 100,
+                         "event padding": 250,
+                         "decimate factor": 10,
                          "threshold": -0.05}
         self.update(self.defaults)
         self._check_keys(keys)
@@ -33,17 +31,22 @@ class Event:
                  bsln_removed: np.ndarray | None = None,
                  time_increment: float | None = None,
                  ds_time: float | None = None,
-                 baseline_ds: np.ndarray | None = None) -> None:
+                 lead_padding_raw: int = 0,
+                 lead_padding_ds: int = 0) -> None:
         self.name = name
         self.file = file
         self.raw = raw
         self.ds = ds
         self.bsln_removed = bsln_removed
-        self.baseline_ds = baseline_ds
         self.file_idx_start = file_coords[0]
         self.file_idx_end = file_coords[1]
         self.time_increment_raw = time_increment
         self.time_increment_ds = ds_time
+        # Samples of padding actually present before the event, per
+        # representation. Shorter than requested where the window was clamped to
+        # the start of the trace.
+        self.lead_padding_raw = lead_padding_raw
+        self.lead_padding_ds = lead_padding_ds
 
     @property
     def downsample_factor(self) -> int:
@@ -52,20 +55,50 @@ class Event:
             raise ValueError(f"{self.name} has no downsampled timing information.")
         return int(round(self.time_increment_ds / self.time_increment_raw))
 
-    def raw_baseline_corrected(self) -> np.ndarray:
-        """Raw-resolution samples with the estimated baseline subtracted.
+    @staticmethod
+    def _leading_offset(samples: np.ndarray, lead_padding: int) -> float:
+        """Median of the leading padding samples, or 0.0 if there are none."""
+        if lead_padding <= 0:
+            return 0.0
+        return float(np.median(samples[:lead_padding]))
 
-        The baseline was estimated in downsampled space, so it is interpolated
-        onto the raw sample grid before subtraction. Downsampled sample k of the
-        event window sits at raw sample k * downsample_factor.
+    def raw_offset(self) -> float:
+        """Baseline level before the event, from the raw leading padding."""
+        return self._leading_offset(self.raw, self.lead_padding_raw)
+
+    def ds_offset(self) -> float:
+        """Baseline level before the event, from the downsampled leading padding."""
+        if self.ds is None:
+            raise ValueError(f"{self.name} has no downsampled data.")
+        return self._leading_offset(self.ds, self.lead_padding_ds)
+
+    def raw_offset_corrected(self) -> np.ndarray:
+        """Raw samples shifted so the padding before the event sits at zero.
+
+        A single constant offset rather than a subtracted baseline estimate: it
+        anchors the start of the event without reshaping it or inheriting any
+        bias from the estimator.
         """
-        if self.baseline_ds is None:
-            raise ValueError(f"{self.name} has no stored baseline.")
-        factor = self.downsample_factor
-        raw_positions = np.arange(len(self.raw))
-        baseline_positions = np.arange(len(self.baseline_ds)) * factor
-        baseline_raw = np.interp(raw_positions, baseline_positions, self.baseline_ds)
-        return self.raw - baseline_raw
+        return self.raw - self.raw_offset()
+
+    def ds_offset_corrected(self) -> np.ndarray:
+        """Downsampled samples shifted so the padding before the event sits at zero."""
+        if self.ds is None:
+            raise ValueError(f"{self.name} has no downsampled data.")
+        return self.ds - self.ds_offset()
+
+    def limit_indices(self, downsampled: bool = True) -> tuple[int, int]:
+        """Where the detected limits fall within the stored samples.
+
+        The stored window is the detected event plus padding either side, so the
+        limits sit `lead_padding` in from the start. Returned as a half-open
+        range, the second index being one past the event's last sample.
+        """
+        core = self.file_idx_end - self.file_idx_start + 1
+        if downsampled:
+            return self.lead_padding_ds, self.lead_padding_ds + core
+        factor = self.downsample_factor if self.ds is not None else 1
+        return self.lead_padding_raw, self.lead_padding_raw + core * factor
 
     def raw_file_coords(self) -> tuple[int, int]:
         """Event start and end as raw-resolution sample indices in the source file."""

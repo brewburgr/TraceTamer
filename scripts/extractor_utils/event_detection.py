@@ -1,6 +1,5 @@
 import numpy as np
-from scipy.ndimage import gaussian_filter
-from traces import TracesManager, Trace, gradient_descent_edge_refinement
+from traces import TracesManager, Trace
 from events import Event, EventRules, EventManager
 from baseline import BaselineEstimator
 from utils import fix_gaps, get_lims
@@ -44,14 +43,12 @@ class EventExtractor:
         bsln=self.baseline_estimator.estimate_baseline(data)
         trace.set_baseline(bsln)
         trace.remove_baseline()
-        smoothed=gaussian_filter(trace.baseline_removed, sigma=self.rules['refine end smoothing'])
         candidates=trace.threshold_points(self.rules['threshold'])
         fixed=fix_gaps(candidates)
         event_seeds=get_lims(fixed)
         for start, end in event_seeds:
             name = f"Event {len(event_manager)+1}"
-            new_start, new_end=self.refine_ends(smoothed, start, end)
-            event=trace.extract_event(name, new_start, new_end, padding)
+            event=trace.extract_event(name, start, end, padding)
             event_manager.add_event(event)
         return event_manager
 
@@ -60,11 +57,6 @@ class EventExtractor:
         for trace in self.traces_manager:
             self.process_trace(trace, event_manager)
         return event_manager
-
-    def refine_ends(self, smoothed: np.ndarray, start: int, end: int, **kwargs) -> tuple[int, int]:
-        new_start=gradient_descent_edge_refinement(smoothed, start, -1, **kwargs)
-        new_end=gradient_descent_edge_refinement(smoothed, end, 1, **kwargs)
-        return new_start, new_end
 
 
     def finish(self) -> None:

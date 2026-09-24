@@ -6,8 +6,10 @@ import sys
 import numpy as np
 from nptdms import TdmsFile
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFontMetrics
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -83,6 +85,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.current_event_idx = 0
         self.current_event_region = None
         self.current_event_arrow = None
+        self.threshold_line = None
 
         self.setup_ui()
         self.connect_events()
@@ -124,6 +127,13 @@ class EventExtractorPyQtGraph(QWidget):
 
         main_layout.addWidget(self._build_output_group())
 
+        # Needed for the tab to receive the navigation key presses itself.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # Buttons and the file list would otherwise keep focus once clicked and
+        # swallow the navigation keys: Qt steers focus with the arrows, and a
+        # list consumes letters for type-ahead. Neither needs keyboard focus.
+        for widget in self.findChildren(QPushButton) + [self.file_list]:
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._set_trace_controls_enabled(False)
 
     def _build_input_group(self):
@@ -170,12 +180,7 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addRow("Dip tolerance:", self.dip_tolerance_input)
 
         self.event_padding_input = self._make_field(_DEFAULT_RULES["event padding"])
-        layout.addRow("Event padding:", self.event_padding_input)
-
-        self.refine_smoothing_input = self._make_field(
-            _DEFAULT_RULES["refine end smoothing"]
-        )
-        layout.addRow("Refine end smoothing:", self.refine_smoothing_input)
+        layout.addRow("Event padding (raw samples):", self.event_padding_input)
 
         return group
 
@@ -184,11 +189,21 @@ class EventExtractorPyQtGraph(QWidget):
         group = QGroupBox("Baseline estimation")
         layout = QVBoxLayout(group)
 
+        # Combo order sets the default estimator and must match the order the
+        # pages are added to the stack, since the index drives both.
         self.estimator_combo = QComboBox()
-        self.estimator_combo.addItems([MORPHOLOGICAL, RANK])
+        self.estimator_combo.addItems([RANK, MORPHOLOGICAL])
         layout.addWidget(self.estimator_combo)
 
         self.estimator_stack = QStackedWidget()
+
+        rank_page = QWidget()
+        rank_form = QFormLayout(rank_page)
+        self.rank_kernel_input = self._make_field(_DEFAULT_RANK["kernel_size"])
+        rank_form.addRow("Kernel size:", self.rank_kernel_input)
+        self.rank_percentile_input = self._make_field(_DEFAULT_RANK["rank"])
+        rank_form.addRow("Percentile:", self.rank_percentile_input)
+        self.estimator_stack.addWidget(rank_page)
 
         morphological_page = QWidget()
         morphological_form = QFormLayout(morphological_page)
@@ -202,14 +217,6 @@ class EventExtractorPyQtGraph(QWidget):
         morphological_form.addRow("Smoothing:", self.morph_smoothing_input)
         self.estimator_stack.addWidget(morphological_page)
 
-        rank_page = QWidget()
-        rank_form = QFormLayout(rank_page)
-        self.rank_kernel_input = self._make_field(_DEFAULT_RANK["kernel_size"])
-        rank_form.addRow("Kernel size:", self.rank_kernel_input)
-        self.rank_percentile_input = self._make_field(_DEFAULT_RANK["rank"])
-        rank_form.addRow("Percentile:", self.rank_percentile_input)
-        self.estimator_stack.addWidget(rank_page)
-
         layout.addWidget(self.estimator_stack)
         return group
 
@@ -218,9 +225,11 @@ class EventExtractorPyQtGraph(QWidget):
         group = QGroupBox("Trace")
         layout = QHBoxLayout(group)
 
-        self.btn_prev_trace = QPushButton("< Previous trace")
+        self.btn_prev_trace = QPushButton("< Prev")
+        self.btn_prev_trace.setToolTip("Previous trace (q)")
         layout.addWidget(self.btn_prev_trace)
-        self.btn_next_trace = QPushButton("Next trace >")
+        self.btn_next_trace = QPushButton("Next >")
+        self.btn_next_trace.setToolTip("Next trace (e)")
         layout.addWidget(self.btn_next_trace)
 
         self.trace_view_combo = QComboBox()
@@ -230,8 +239,14 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(self._vertical_separator())
 
         self.btn_preview_baseline = QPushButton("Preview baseline")
+        self.btn_preview_baseline.setToolTip(
+            "Estimate the baseline and overlay it on the downsampled trace"
+        )
         layout.addWidget(self.btn_preview_baseline)
-        self.btn_preview_corrected = QPushButton("Preview baseline corrected trace")
+        self.btn_preview_corrected = QPushButton("Preview corrected")
+        self.btn_preview_corrected.setToolTip(
+            "Show the baseline corrected trace with the detection threshold"
+        )
         layout.addWidget(self.btn_preview_corrected)
 
         self.status_label = self._make_status_label("No files selected.")
@@ -247,26 +262,65 @@ class EventExtractorPyQtGraph(QWidget):
         group = QGroupBox("Events")
         layout = QHBoxLayout(group)
 
-        self.btn_detect_this_trace = QPushButton("Detect events in this trace")
+        # Labels are kept short so the bar does not set a minimum width that the
+        # whole window then has to honour; the tooltips carry the full meaning.
+        self.btn_detect_this_trace = QPushButton("Detect in trace")
+        self.btn_detect_this_trace.setToolTip("Detect events in the current trace")
         layout.addWidget(self.btn_detect_this_trace)
-        self.btn_detect_all_traces = QPushButton("Detect events in all traces")
+        self.btn_detect_all_traces = QPushButton("Detect in all")
+        self.btn_detect_all_traces.setToolTip("Detect events in all loaded traces")
         layout.addWidget(self.btn_detect_all_traces)
 
         layout.addWidget(self._vertical_separator())
 
-        self.btn_prev_event = QPushButton("< Previous event")
+        self.btn_prev_event = QPushButton("< Prev")
+        self.btn_prev_event.setToolTip("Previous event (left arrow)")
         layout.addWidget(self.btn_prev_event)
-        self.btn_next_event = QPushButton("Next event >")
+        self.btn_next_event = QPushButton("Next >")
+        self.btn_next_event.setToolTip("Next event (right arrow)")
         layout.addWidget(self.btn_next_event)
 
         self.event_view_combo = QComboBox()
-        self.event_view_combo.addItems([RAW, DOWNSAMPLED, BASELINE_CORRECTED])
+        self.event_view_combo.addItems([RAW, DOWNSAMPLED])
+        self.event_view_combo.setToolTip("Which representation of the event to show")
         layout.addWidget(self.event_view_combo)
+
+        # Inspection only: what gets sent to Tab 1 is always offset corrected.
+        self.event_corrected_check = QCheckBox("Corrected")
+        self.event_corrected_check.setToolTip(
+            "Show the event baseline corrected. Events are always sent to Tab 1 "
+            "corrected, whatever this is set to."
+        )
+        layout.addWidget(self.event_corrected_check)
+
+        # Kept out of the elastic label so the count is never squeezed away, but
+        # at a fixed width: a label that grew with the digits would widen the bar
+        # and resize the window as events were detected.
+        self.event_count_label = QLabel("0 / 0")
+        self.event_count_label.setFixedWidth(
+            QFontMetrics(self.event_count_label.font()).horizontalAdvance(
+                "99999 / 99999"
+            )
+        )
+        layout.addWidget(self.event_count_label)
 
         self.event_index_label = self._make_status_label("No events extracted.")
         layout.addWidget(self.event_index_label, stretch=1)
 
-        self.btn_send_to_tab1 = QPushButton("Send events to Tab 1")
+        layout.addWidget(self._vertical_separator())
+
+        layout.addWidget(QLabel("Send as:"))
+        self.send_format_combo = QComboBox()
+        self.send_format_combo.addItems([RAW, DOWNSAMPLED])
+        self.send_format_combo.setToolTip(
+            "Resolution the events are handed to Tab 1 in"
+        )
+        layout.addWidget(self.send_format_combo)
+
+        self.btn_send_to_tab1 = QPushButton("Send to Tab 1")
+        self.btn_send_to_tab1.setToolTip(
+            "Hand the extracted events to Tab 1 for loading and pre-processing"
+        )
         layout.addWidget(self.btn_send_to_tab1)
 
         self._set_event_controls_enabled(False)
@@ -314,6 +368,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_select_folder.clicked.connect(self.on_select_folder_clicked)
         self.btn_clear_files.clicked.connect(self.on_clear_files_clicked)
         self.btn_get_increment.clicked.connect(self.on_get_increment_clicked)
+        self.threshold_input.textChanged.connect(self.on_threshold_changed)
         self.estimator_combo.currentIndexChanged.connect(
             self.estimator_stack.setCurrentIndex
         )
@@ -327,6 +382,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_prev_event.clicked.connect(self.on_prev_event_clicked)
         self.btn_next_event.clicked.connect(self.on_next_event_clicked)
         self.event_view_combo.currentIndexChanged.connect(self.on_event_view_changed)
+        self.event_corrected_check.toggled.connect(self.on_event_view_changed)
         self.btn_send_to_tab1.clicked.connect(self.on_send_to_tab1_clicked)
 
     # -------------------------------
@@ -339,14 +395,12 @@ class EventExtractorPyQtGraph(QWidget):
             "threshold",
             "dip tolerance",
             "event padding",
-            "refine end smoothing",
         ]
         vals = [
             int(self.decimate_input.text()),
             float(self.threshold_input.text()),
             float(self.dip_tolerance_input.text()),
             int(self.event_padding_input.text()),
-            float(self.refine_smoothing_input.text()),
         ]
         return EventRules(keys, vals)
 
@@ -366,6 +420,8 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_prev_event.setEnabled(enabled)
         self.btn_next_event.setEnabled(enabled)
         self.event_view_combo.setEnabled(enabled)
+        self.event_corrected_check.setEnabled(enabled)
+        self.send_format_combo.setEnabled(enabled)
         self.btn_send_to_tab1.setEnabled(enabled)
 
     def set_status(self, message):
@@ -476,6 +532,7 @@ class EventExtractorPyQtGraph(QWidget):
         # Cleared along with everything else; rebuilt by plot_trace_with_events.
         self.current_event_region = None
         self.current_event_arrow = None
+        self.threshold_line = None
 
     def _trace_description(self, trace):
         return (
@@ -604,6 +661,8 @@ class EventExtractorPyQtGraph(QWidget):
             pen="b",
             name=self.trace_view_combo.currentText(),
         )
+        if self.trace_view_combo.currentText() == BASELINE_CORRECTED:
+            self.add_threshold_line()
         for event in self.events_in_trace(trace):
             region = pg.LinearRegionItem(
                 self._event_span(event),
@@ -728,36 +787,102 @@ class EventExtractorPyQtGraph(QWidget):
         self.show_event(self.events.index(event))
 
     def event_view_data(self, event):
-        """Samples and time increment for the representation chosen in the combo."""
-        mode = self.event_view_combo.currentText()
-        if mode == RAW:
-            return event.raw, event.time_increment_raw
-        if mode == DOWNSAMPLED:
-            return event.ds, event.time_increment_ds
-        return event.bsln_removed, event.time_increment_ds
+        """Samples and time increment for the chosen representation.
+
+        The correction offered here is the offset correction that gets exported,
+        not the estimator correction that detection thresholds against.
+        """
+        corrected = self.event_corrected_check.isChecked()
+        if self.event_view_combo.currentText() == RAW:
+            samples = event.raw_offset_corrected() if corrected else event.raw
+            return samples, event.time_increment_raw
+        samples = event.ds_offset_corrected() if corrected else event.ds
+        return samples, event.time_increment_ds
+
+    def set_event_count_label(self):
+        """Show which event is selected out of how many were detected."""
+        selected = self.current_event_idx + 1 if self.events else 0
+        self.event_count_label.setText(f"{selected} / {len(self.events)}")
+
+    def set_event_details(self, message):
+        """Update the event provenance line, which clips when the bar is tight."""
+        self.event_index_label.setText(message)
+        self.event_index_label.setToolTip(message)
 
     def plot_current_event(self):
         """Draw the selected event in the chosen representation."""
         self.event_plot.clear()
         self.update_current_event_highlight()
+        self.set_event_count_label()
         if not self.events:
-            self.event_index_label.setText("No events extracted.")
+            self.set_event_details("No events extracted.")
             return
 
         event = self.events[self.current_event_idx]
-        mode = self.event_view_combo.currentText()
-        self.event_plot.setTitle(f"Extracted event - {mode.lower()}")
+        mode = self.event_view_combo.currentText().lower()
+        if self.event_corrected_check.isChecked():
+            mode += ", baseline corrected"
+        self.event_plot.setTitle(f"Extracted event - {mode}")
         data, increment = self.event_view_data(event)
         if data is None:
-            self.event_index_label.setText(f"{event.name}: no {mode.lower()} data.")
+            self.set_event_details(f"{event.name}: no {mode.lower()} data.")
             return
 
-        self.event_plot.plot(np.arange(len(data)) * (increment or 1.0), data, pen="b")
-        self.event_index_label.setText(
-            f"{event.name} ({self.current_event_idx + 1}/{len(self.events)}) - "
-            f"{os.path.basename(event.file)} samples "
+        step = increment or 1.0
+        self.event_plot.plot(np.arange(len(data)) * step, data, pen="b")
+
+        # Where the extractor put the event's limits, the rest being padding.
+        downsampled = self.event_view_combo.currentText() != RAW
+        for index in event.limit_indices(downsampled=downsampled):
+            self.event_plot.addItem(
+                pg.InfiniteLine(
+                    pos=index * step,
+                    angle=90,
+                    pen=pg.mkPen("r", style=Qt.PenStyle.DashLine),
+                ),
+                ignoreBounds=True,
+            )
+
+        self.set_event_details(
+            f"{event.name} - {os.path.basename(event.file)} samples "
             f"{event.file_idx_start}-{event.file_idx_end}"
         )
+
+    def read_threshold(self):
+        """The detection threshold, or None while the field is not a number."""
+        try:
+            return float(self.threshold_input.text())
+        except ValueError:
+            return None
+
+    def add_threshold_line(self):
+        """Mark the detection threshold on the trace plot.
+
+        Only meaningful against the baseline corrected trace, since that is the
+        signal the threshold is compared with.
+        """
+        threshold = self.read_threshold()
+        if threshold is None:
+            return
+        # The label takes a format string so it follows setValue() on its own.
+        self.threshold_line = pg.InfiniteLine(
+            pos=threshold,
+            angle=0,
+            pen=pg.mkPen("r", style=Qt.PenStyle.DashLine),
+            label="threshold = {value:g}",
+        )
+        self.trace_plot.addItem(self.threshold_line, ignoreBounds=True)
+
+    def on_threshold_changed(self):
+        """Move the threshold line as the field is edited.
+
+        Only the line moves: re-estimating the baseline on every keystroke would
+        be far too slow, and the threshold does not affect it anyway.
+        """
+        threshold = self.read_threshold()
+        if threshold is None or self.threshold_line is None:
+            return  # mid-edit, or no line on display
+        self.threshold_line.setValue(threshold)
 
     def on_preview_corrected_clicked(self):
         """Show the baseline corrected trace with the detection threshold."""
@@ -772,19 +897,12 @@ class EventExtractorPyQtGraph(QWidget):
             pen="b",
             name="Baseline corrected",
         )
+        self.add_threshold_line()
 
-        threshold = float(self.threshold_input.text())
-        self.trace_plot.addItem(
-            pg.InfiniteLine(
-                pos=threshold,
-                angle=0,
-                pen=pg.mkPen("r", style=Qt.PenStyle.DashLine),
-                label=f"threshold = {threshold:g}",
-            )
-        )
+        threshold = self.read_threshold()
         self.set_status(
-            f"{self._trace_description(trace)}: baseline corrected, "
-            f"threshold {threshold:g}."
+            f"{self._trace_description(trace)}: baseline corrected"
+            + (f", threshold {threshold:g}." if threshold is not None else ".")
         )
 
     # -------------------------------
@@ -825,7 +943,8 @@ class EventExtractorPyQtGraph(QWidget):
         self.events = []
         self.current_event_idx = 0
         self.event_plot.clear()
-        self.event_index_label.setText("No events extracted.")
+        self.set_event_details("No events extracted.")
+        self.set_event_count_label()
         self._set_event_controls_enabled(False)
         self._refresh_file_list()
         self.rebuild_traces_manager()
@@ -1031,9 +1150,11 @@ class EventExtractorPyQtGraph(QWidget):
     def on_send_to_tab1_clicked(self):
         """Hand the extracted events to Tab 1 as if it had loaded them itself.
 
-        Events go across at raw resolution with the estimated baseline removed:
-        Tab 1 expects zero-baselined traces with negative dips, and its duration
-        and charge columns assume one sample per microsecond.
+        Events go across either at raw resolution or decimated, per the "Send as"
+        choice, offset corrected so the padding before each event sits at zero:
+        Tab 1 expects zero-baselined traces with negative dips. The sample rate
+        and the padding are handed over in the matching sample space so that
+        Tab 1's durations, charges and event bounds all come out right.
         """
         plot1 = getattr(self.parent, "plot1", None)
         if plot1 is None:
@@ -1046,10 +1167,18 @@ class EventExtractorPyQtGraph(QWidget):
         if increment is None:
             return
 
+        downsampled = self.send_format_combo.currentText() == DOWNSAMPLED
         try:
-            traces = [event.raw_baseline_corrected() for event in self.events]
+            if downsampled:
+                traces = [event.ds_offset_corrected() for event in self.events]
+                factor = self.events[0].downsample_factor
+                increment *= factor
+                padding = self.events[0].lead_padding_ds
+            else:
+                traces = [event.raw_offset_corrected() for event in self.events]
+                padding = self.events[0].lead_padding_raw
         except ValueError as exc:
-            self.warning(f"Could not baseline correct the events: {exc}")
+            self.warning(f"Could not prepare the events: {exc}")
             return
 
         if not self._confirm_replace_tab1_data(plot1):
@@ -1068,13 +1197,9 @@ class EventExtractorPyQtGraph(QWidget):
         plot1.datapath = os.path.dirname(self.tdms_files[0])
         self.parent.datapath = plot1.datapath
         plot1.sample_rate_khz = round(1.0 / (increment * 1000.0), 6)
-        try:
-            rules = self.build_rules()
-            plot1.numpoints_start_end = (
-                rules["event padding"] * rules["decimate factor"]
-            )
-        except ValueError:
-            pass  # Tab 1 keeps its own default for the length-based bounds.
+        # Tab 1 trims this many samples off each end to find the event bounds, so
+        # it has to be the padding in the space the traces were sent in.
+        plot1.numpoints_start_end = padding
 
         # A fresh dataset: detach any previously open analysis file so that
         # pre-processing creates a new one, and let Tab 1 load again.
@@ -1084,7 +1209,10 @@ class EventExtractorPyQtGraph(QWidget):
         self.parent.load_button.setEnabled(True)
 
         plot1.on_traces_loaded()
-        self.set_status(f"Sent {len(traces)} event(s) to Tab 1.")
+        self.set_status(
+            f"Sent {len(traces)} event(s) to Tab 1 "
+            f"({self.send_format_combo.currentText().lower()}, offset corrected)."
+        )
         self.parent.tab_widget.setCurrentIndex(1)
 
     # -------------------------------
@@ -1097,6 +1225,30 @@ class EventExtractorPyQtGraph(QWidget):
     def re_init(self):
         """Called when the user switches back to this tab."""
         pass
+
+    def keyPressEvent(self, event):
+        """q/e step through traces, left/right through events.
+
+        Ignored while a parameter field has focus, so that typing a value is
+        never mistaken for navigation.
+        """
+        if isinstance(QApplication.focusWidget(), QLineEdit):
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        if key == Qt.Key.Key_Q:
+            self.on_prev_trace_clicked()
+        elif key == Qt.Key.Key_E:
+            self.on_next_trace_clicked()
+        elif key == Qt.Key.Key_Left:
+            self.on_prev_event_clicked()
+        elif key == Qt.Key.Key_Right:
+            self.on_next_event_clicked()
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
 
     def warning(self, msg):
         """Display warning message."""

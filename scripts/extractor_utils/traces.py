@@ -1,5 +1,6 @@
 from utils import get_data, decimate_no_transient
 import numpy as np
+from math import ceil
 from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
 from events import Event
@@ -161,16 +162,26 @@ class Trace:
         return self.baseline_removed < threshold
 
     def extract_event(self, name: str, sample_idx_start: int, sample_idx_end: int, padding: int) -> Event:
-        """`sample_idx_start`/`sample_idx_end`/`padding` are all in downsampled-space
-        indices; the raw-data window is scaled up by `downsample_factor` so it covers
-        the same physical time range.
+        """`sample_idx_start`/`sample_idx_end` are downsampled-space indices, while
+        `padding` is a number of raw samples; the raw-data window is scaled up by
+        `downsample_factor` so it covers the same physical time range.
+
+        The window has to start and end on a downsampled sample so that
+        downsampled sample k stays at raw sample k * downsample_factor, which is
+        what lets the event be baseline corrected at raw resolution later. The
+        padding is therefore rounded up to a whole number of downsampled samples.
 
         The event's arrays are copies rather than views: a slice would keep the
         whole multi-million sample trace alive, so `Trace.unload()` could never
         release anything once events had been extracted.
         """
-        ds_start = max(0, sample_idx_start-padding)
-        ds_end = sample_idx_end+padding
+        if self.downsampled is not None:
+            ds_padding = ceil(padding / self.downsample_factor)
+        else:
+            ds_padding = padding  # no downsampling, so already in raw samples
+        ds_start = max(0, sample_idx_start-ds_padding)
+        # get_lims gives inclusive bounds, so +1 to keep the event's last sample.
+        ds_end = sample_idx_end+1+ds_padding
         if self.downsampled is not None:
             ds_end = min(len(self.downsampled), ds_end)
         ds_locs = slice(ds_start, ds_end)
@@ -187,9 +198,14 @@ class Trace:
             bsln_removed = self.get_baseline_removed_data()[ds_locs].copy()
         else:
             bsln_removed = None
-        # Kept so the raw event can be baseline corrected later, after the
-        # parent trace (and its baseline) has been released.
-        baseline_ds = self.baseline[ds_locs].copy() if self.baseline is not None else None
+        # How much padding precedes the event in each representation, which is
+        # what the event needs to offset correct itself. Clamping at the start of
+        # the trace can leave less than was asked for.
+        lead_padding_ds = sample_idx_start - ds_start
+        if self.downsampled is not None:
+            lead_padding_raw = lead_padding_ds * self.downsample_factor
+        else:
+            lead_padding_raw = lead_padding_ds
         return Event(name,
                      self.name,
                      (sample_idx_start, sample_idx_end),
@@ -198,7 +214,8 @@ class Trace:
                      bsln_removed,
                      self.time_increment,
                      ds_time,
-                     baseline_ds)
+                     lead_padding_raw,
+                     lead_padding_ds)
 
         
     def __getitem__(self, sample_idx: int | slice) -> Any:
