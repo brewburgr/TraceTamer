@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -48,6 +49,8 @@ from traces import traces_manager_from_filelist
 _DEFAULT_RULES = EventRules([], [])
 _DEFAULT_MORPHOLOGICAL = MorphologicalEstimator().get_settings()
 _DEFAULT_RANK = RankEstimator().get_settings()
+_MORPHOLOGICAL_HELP = MorphologicalEstimator().get_descriptions()
+_RANK_HELP = RankEstimator().get_descriptions()
 
 MORPHOLOGICAL = "Morphological"
 RANK = "Rank"
@@ -60,6 +63,17 @@ BASELINE_CORRECTED = "Baseline corrected"
 # Parameter entry width. Fixed so that the value a field holds can never widen
 # the layout and push controls off-screen.
 _FIELD_MAX_WIDTH = 110
+
+# Help for the controls that are neither event rules nor estimator settings, and
+# so have nowhere in extractor_utils to be documented.
+_TIME_INCREMENT_HELP = (
+    "Seconds per raw sample, which every physical quantity downstream is "
+    "derived from. The reciprocal of the sample rate."
+)
+_ESTIMATOR_HELP = (
+    "The method used to estimate the baseline for each trace. "
+    "See the documentation for each estimator for details."
+)
 
 
 class EventExtractorPyQtGraph(QWidget):
@@ -158,6 +172,9 @@ class EventExtractorPyQtGraph(QWidget):
         increment_field.addWidget(self.time_increment_input)
         self.btn_get_increment = QPushButton("Get from file")
         increment_field.addWidget(self.btn_get_increment)
+        increment_field.addWidget(
+            self._help_icon("Time increment", _TIME_INCREMENT_HELP)
+        )
 
         increment_row = QFormLayout()
         increment_row.addRow("Time increment (s):", increment_field)
@@ -171,16 +188,42 @@ class EventExtractorPyQtGraph(QWidget):
         layout = QFormLayout(group)
 
         self.decimate_input = self._make_field(_DEFAULT_RULES["decimate factor"])
-        layout.addRow("Decimate factor:", self.decimate_input)
+        layout.addRow(
+            "Decimate factor:",
+            self._with_help(
+                self.decimate_input, self._rule_help("decimate factor", "Decimate factor")
+            ),
+        )
 
         self.threshold_input = self._make_field(_DEFAULT_RULES["threshold"])
-        layout.addRow("Threshold:", self.threshold_input)
+        layout.addRow(
+            "Threshold:",
+            self._with_help(self.threshold_input, self._rule_help("threshold", "Threshold")),
+        )
 
         self.dip_tolerance_input = self._make_field(_DEFAULT_RULES["dip tolerance"])
-        layout.addRow("Dip tolerance:", self.dip_tolerance_input)
+        layout.addRow(
+            "Dip tolerance:",
+            self._with_help(
+                self.dip_tolerance_input, self._rule_help("dip tolerance", "Dip tolerance")
+            ),
+        )
 
         self.event_padding_input = self._make_field(_DEFAULT_RULES["event padding"])
-        layout.addRow("Event padding (raw samples):", self.event_padding_input)
+        layout.addRow(
+            "Event padding (raw samples):",
+            self._with_help(
+                self.event_padding_input, self._rule_help("event padding", "Event padding")
+            ),
+        )
+
+        self.edge_sigma_input = self._make_field(_DEFAULT_RULES["edge noise sigma"])
+        layout.addRow(
+            "Edge noise sigma:",
+            self._with_help(
+                self.edge_sigma_input, self._rule_help("edge noise sigma", "Edge noise sigma")
+            ),
+        )
 
         return group
 
@@ -191,18 +234,35 @@ class EventExtractorPyQtGraph(QWidget):
 
         # Combo order sets the default estimator and must match the order the
         # pages are added to the stack, since the index drives both.
+        estimator_row = QHBoxLayout()
         self.estimator_combo = QComboBox()
         self.estimator_combo.addItems([RANK, MORPHOLOGICAL])
-        layout.addWidget(self.estimator_combo)
+        estimator_row.addWidget(self.estimator_combo)
+        estimator_row.addWidget(
+            self._help_icon("Baseline estimator", _ESTIMATOR_HELP)
+        )
+        layout.addLayout(estimator_row)
 
         self.estimator_stack = QStackedWidget()
 
         rank_page = QWidget()
         rank_form = QFormLayout(rank_page)
         self.rank_kernel_input = self._make_field(_DEFAULT_RANK["kernel_size"])
-        rank_form.addRow("Kernel size:", self.rank_kernel_input)
+        rank_form.addRow(
+            "Kernel size:",
+            self._with_help(
+                self.rank_kernel_input,
+                self._help_icon("Kernel size", _RANK_HELP["kernel_size"]),
+            ),
+        )
         self.rank_percentile_input = self._make_field(_DEFAULT_RANK["rank"])
-        rank_form.addRow("Percentile:", self.rank_percentile_input)
+        rank_form.addRow(
+            "Percentile:",
+            self._with_help(
+                self.rank_percentile_input,
+                self._help_icon("Percentile", _RANK_HELP["rank"]),
+            ),
+        )
         self.estimator_stack.addWidget(rank_page)
 
         morphological_page = QWidget()
@@ -210,11 +270,23 @@ class EventExtractorPyQtGraph(QWidget):
         self.morph_kernel_input = self._make_field(
             _DEFAULT_MORPHOLOGICAL["kernel_size"]
         )
-        morphological_form.addRow("Kernel size:", self.morph_kernel_input)
+        morphological_form.addRow(
+            "Kernel size:",
+            self._with_help(
+                self.morph_kernel_input,
+                self._help_icon("Kernel size", _MORPHOLOGICAL_HELP["kernel_size"]),
+            ),
+        )
         self.morph_smoothing_input = self._make_field(
             _DEFAULT_MORPHOLOGICAL["smoothing"]
         )
-        morphological_form.addRow("Smoothing:", self.morph_smoothing_input)
+        morphological_form.addRow(
+            "Smoothing:",
+            self._with_help(
+                self.morph_smoothing_input,
+                self._help_icon("Smoothing", _MORPHOLOGICAL_HELP["smoothing"]),
+            ),
+        )
         self.estimator_stack.addWidget(morphological_page)
 
         layout.addWidget(self.estimator_stack)
@@ -260,7 +332,9 @@ class EventExtractorPyQtGraph(QWidget):
         The detection actions sit next to the event plot they populate.
         """
         group = QGroupBox("Events")
-        layout = QHBoxLayout(group)
+        rows = QVBoxLayout(group)
+        layout = QHBoxLayout()
+        rows.addLayout(layout)
 
         # Labels are kept short so the bar does not set a minimum width that the
         # whole window then has to honour; the tooltips carry the full meaning.
@@ -323,8 +397,38 @@ class EventExtractorPyQtGraph(QWidget):
         )
         layout.addWidget(self.btn_send_to_tab1)
 
+        rows.addLayout(self._build_rejection_row())
         self._set_event_controls_enabled(False)
         return group
+
+    def _build_rejection_row(self):
+        """Rejection rules, under the detection buttons that apply them."""
+        layout = QHBoxLayout()
+
+        self.reject_kickouts_check = QCheckBox("Reject kickouts")
+        layout.addWidget(self.reject_kickouts_check)
+        layout.addWidget(self._rule_help("reject kickouts", "Reject kickouts"))
+
+        layout.addWidget(QLabel("range >"))
+        self.kickout_range_input = self._make_field(_DEFAULT_RULES["kickout range"])
+        layout.addWidget(self.kickout_range_input)
+        layout.addWidget(QLabel("nA"))
+        layout.addWidget(self._rule_help("kickout range", "Kickout range"))
+
+        layout.addWidget(self._vertical_separator())
+
+        self.skip_noisy_check = QCheckBox("Skip noisy traces")
+        layout.addWidget(self.skip_noisy_check)
+        layout.addWidget(self._rule_help("skip noisy traces", "Skip noisy traces"))
+
+        layout.addWidget(QLabel("noise >"))
+        self.noise_limit_input = self._make_field(_DEFAULT_RULES["noise limit"])
+        layout.addWidget(self.noise_limit_input)
+        layout.addWidget(QLabel("nA"))
+        layout.addWidget(self._rule_help("noise limit", "Noise limit"))
+
+        layout.addStretch(1)
+        return layout
 
     def _vertical_separator(self):
         """A sunken vertical rule used to group the controls bar."""
@@ -334,10 +438,43 @@ class EventExtractorPyQtGraph(QWidget):
         return line
 
     def _make_field(self, value):
-        """Parameter entry of fixed width, so its value cannot resize the layout."""
+        """Parameter entry of fixed width.
+
+        Fixed rather than merely capped, so that neither the value it holds nor
+        the space its row happens to have can change how wide it is.
+        """
         field = QLineEdit(str(value))
-        field.setMaximumWidth(_FIELD_MAX_WIDTH)
+        field.setFixedWidth(_FIELD_MAX_WIDTH)
         return field
+
+    def _help_icon(self, title, body):
+        """An information icon whose tooltip explains one control.
+
+        The tooltip is rich text so that Qt wraps it; as plain text a paragraph
+        would be laid out as a single unreadable line.
+        """
+        icon = QLabel()
+        pixmap = self.style().standardIcon(
+            QStyle.StandardPixmap.SP_MessageBoxInformation
+        ).pixmap(14, 14)
+        if pixmap.isNull():
+            icon.setText("ⓘ")  # circled latin small letter i
+        else:
+            icon.setPixmap(pixmap)
+        icon.setToolTip(f"<b>{title}</b><br>{body}")
+        return icon
+
+    def _rule_help(self, key, title=None):
+        """Help icon for an event rule, described in EventRules itself."""
+        return self._help_icon(title or key.capitalize(), _DEFAULT_RULES.descriptions[key])
+
+    def _with_help(self, widget, icon):
+        """Lay a control out with its help icon immediately to the right."""
+        row = QHBoxLayout()
+        row.addWidget(widget)
+        row.addWidget(icon)
+        row.addStretch(1)
+        return row
 
     def _make_status_label(self, text):
         """Status label that takes leftover space without ever demanding more.
@@ -395,12 +532,22 @@ class EventExtractorPyQtGraph(QWidget):
             "threshold",
             "dip tolerance",
             "event padding",
+            "edge noise sigma",
+            "reject kickouts",
+            "kickout range",
+            "skip noisy traces",
+            "noise limit",
         ]
         vals = [
             int(self.decimate_input.text()),
             float(self.threshold_input.text()),
-            float(self.dip_tolerance_input.text()),
+            int(self.dip_tolerance_input.text()),
             int(self.event_padding_input.text()),
+            float(self.edge_sigma_input.text()),
+            self.reject_kickouts_check.isChecked(),
+            float(self.kickout_range_input.text()),
+            self.skip_noisy_check.isChecked(),
+            float(self.noise_limit_input.text()),
         ]
         return EventRules(keys, vals)
 
@@ -1008,6 +1155,7 @@ class EventExtractorPyQtGraph(QWidget):
             return
 
         try:
+            extractor.reset_report()
             event_manager = extractor.process_trace(trace)
         except Exception as exc:
             self.warning(f"Event detection failed: {exc}")
@@ -1015,9 +1163,26 @@ class EventExtractorPyQtGraph(QWidget):
 
         self.set_events(event_manager)
         self.plot_trace_with_events(trace)
+        if extractor.skipped_traces:
+            self.set_status(
+                f"{self._trace_description(trace)}: skipped, baseline noise above "
+                f"the limit."
+            )
+            return
         self.set_status(
-            f"{self._trace_description(trace)}: {len(event_manager)} event(s) detected."
+            f"{self._trace_description(trace)}: {len(event_manager)} event(s) detected"
+            + self._rejection_summary(extractor)
+            + "."
         )
+
+    def _rejection_summary(self, extractor):
+        """The trailing clause reporting whatever a run threw away."""
+        parts = []
+        if extractor.rejected_kickouts:
+            parts.append(f"{extractor.rejected_kickouts} kickout(s) rejected")
+        if extractor.skipped_traces:
+            parts.append(f"{len(extractor.skipped_traces)} trace(s) skipped as noisy")
+        return (", " + ", ".join(parts)) if parts else ""
 
     def on_detect_all_traces_clicked(self):
         """Detect events across every selected trace, accumulating the results."""
@@ -1034,6 +1199,7 @@ class EventExtractorPyQtGraph(QWidget):
         progress.setModal(True)
         progress.show()
 
+        extractor.reset_report()
         event_manager = EventManager()
         cancelled = False
         failures = []
@@ -1066,6 +1232,7 @@ class EventExtractorPyQtGraph(QWidget):
         summary = f"{len(event_manager)} event(s) detected across {total} trace(s)"
         if cancelled:
             summary = f"Cancelled: {len(event_manager)} event(s) from the first {index + 1} trace(s)"
+        summary += self._rejection_summary(extractor)
         if failures:
             summary += f"; {len(failures)} trace(s) failed"
             self.warning("Some traces could not be processed:\n" + "\n".join(failures))

@@ -285,36 +285,74 @@ def traces_manager_from_filelist(files: list[str], lazy: bool = False) -> Traces
             manager.add_trace(Trace(get_data(file), file))
     return manager
 
-def gradient_descent_edge_refinement(data: np.ndarray, start: int, direction: int, tolerance: int = 2, smoothing: float = 5, maxsteps: int | None = None) -> int:
-        """Refine the start or end of an event by walking down the rising or falling
-        edge. Same algorithm as the peak detector's edge finder: step outward from
-        `start` in `direction` (-1 left, +1 right) over a gaussian-smoothed copy of
-        the current trace, tracking the sign of the local gradient. Once the
-        gradient has reversed for `tolerance` consecutive steps, the edge has
-        flattened out and that point is returned as the refined limit.
-        """
-        low, high = 0, len(data) - 1
-        start = int(start)
+def robust_noise_sigma(data: np.ndarray) -> tuple[float, float]:
+    """Level and noise spread of `data`, as a median and a scaled MAD.
 
-        grad = 0
-        strikes = 0
-        step = 0
-        while True:
-            step += 1
-            pos = start + direction * step
-            if pos < low or pos > high:
-                limit = high if direction > 0 else low
-                break
-            new_grad = np.sign(data[pos] - data[pos - direction])
-            if new_grad * grad < 0:
-                strikes += 1
-                if strikes >= tolerance:
-                    limit = pos - direction * tolerance
-                    break
-            else:
-                strikes = 0
-                grad = new_grad
+    The median absolute deviation is used because events occupy a small fraction
+    of a trace but dominate its standard deviation: on a typical trace the plain
+    standard deviation comes out more than a hundred times the actual noise.
+    """
+    level = float(np.median(data))
+    spread = 1.4826 * float(np.median(np.abs(data - level)))
+    return level, spread
 
-        if maxsteps is not None and abs(limit - start) > maxsteps:
-            limit = start + direction * maxsteps
-        return min(high, max(low, limit))
+
+def refine_edge_to_baseline(
+    data: np.ndarray,
+    seed: int,
+    direction: int,
+    baseline_window: int,
+    tolerance: int = 5,
+    n_sigma: float = 3.0,
+    maxsteps: int | None = None,
+) -> int:
+    """Walk an event limit outwards until the signal settles back to baseline.
+
+    `seed` is a detected limit and `direction` the way out of the event (-1 from
+    the start, +1 from the end). The baseline is measured from the
+    `baseline_window` samples immediately outside the seed - the leading padding
+    for a start edge, the lagging padding for an end edge - as a median and a
+    median-absolute-deviation spread. The walk then steps outwards and stops once
+    `tolerance` consecutive samples fall within `n_sigma` spreads of that level.
+
+    Returns the outermost sample still considered part of the event, so the
+    result can be used exactly like the seed it replaces. Thresholding catches an
+    event partway down its edge, so refinement only ever moves a limit outwards.
+    """
+    low, high = 0, len(data) - 1
+    seed = int(seed)  # get_lims yields numpy ints
+
+    # Baseline from the padding just outside the seed.
+    if direction < 0:
+        region = data[max(low, seed - baseline_window):seed]
+    else:
+        region = data[seed + 1:min(high, seed + baseline_window) + 1]
+    if region.size == 0:
+        return seed  # clamped against the end of the trace, nothing to measure
+
+    level, spread = robust_noise_sigma(region)
+    if spread <= 0:
+        # Noiseless or heavily quantised padding: fall back to a small fraction
+        # of the event's depth at the seed so the band is not zero-width.
+        spread = abs(float(data[seed]) - level) * 0.05
+    band = n_sigma * spread
+
+    settled = 0
+    step = 0
+    while True:
+        step += 1
+        pos = seed + direction * step
+        if pos < low or pos > high:
+            return max(low, min(high, pos - direction))  # ran out of trace
+        if maxsteps is not None and step > maxsteps:
+            return max(low, min(high, seed + direction * maxsteps))
+
+        if abs(float(data[pos]) - level) <= band:
+            settled += 1
+            if settled >= tolerance:
+                # First sample of the settled run is baseline; the event ends one
+                # sample inwards of it.
+                first_settled = pos - direction * (tolerance - 1)
+                return max(low, min(high, first_settled - direction))
+        else:
+            settled = 0

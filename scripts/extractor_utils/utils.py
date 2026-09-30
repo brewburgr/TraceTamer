@@ -48,9 +48,13 @@ def decimate_no_transient(x: np.ndarray, q: int, numtaps: int | None = None, mod
     return yp[trim:trim + out_len]
 
 def fix_gaps(candidates: np.ndarray, maxgap: int = 101) -> np.ndarray:
-    """Remove gaps in thresholded points to account for transient noise."""
-    if maxgap//2 == 0:
-        raise ValueError("maxgap must be odd")
+    """Remove gaps in thresholded points to account for transient noise.
+
+    `maxgap` must be odd so that the closing is centred on each sample; an even
+    width would shift the result by half a sample.
+    """
+    if maxgap % 2 == 0:
+        raise ValueError(f"maxgap must be odd, got {maxgap}")
     opened = binary_closing(candidates, structure=np.ones(maxgap))
     return opened
 

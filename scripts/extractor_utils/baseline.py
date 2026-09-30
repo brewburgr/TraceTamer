@@ -6,10 +6,15 @@ from math import floor
 class BaselineEstimator:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.settings: dict[str, Any] = {}
+        # One entry per setting, so each is documented where it is defined.
+        self.descriptions: dict[str, str] = {}
         self.name: str = "Placeholder Baseline Estimator"
 
     def get_settings(self) -> dict[str, Any]:
         return self.settings
+
+    def get_descriptions(self) -> dict[str, str]:
+        return self.descriptions
 
     def estimate_baseline(self, *args: Any) -> NoReturn:
         raise NotImplementedError(f"{self.__class__.__name__} does not implement estimate_baseline.")
@@ -25,6 +30,18 @@ class MorphologicalEstimator(BaselineEstimator):
         super().__init__()
         self.settings["kernel_size"] = kernel_size
         self.settings["smoothing"] = smoothing
+        self.descriptions = {
+            "kernel_size":
+                "Width, in downsampled samples, of the kernel of the closing morphological operation "
+                "causing the trace to close over the events. Must be comfortably wider than "
+                "the longest event, or the baseline will bend into it and that "
+                "event will be partly cancelled out.",
+            "smoothing":
+                "Gaussian blur applied to the baseline after the events have been "
+                "closed over, which removes the steps the closing leaves behind. "
+                "Larger gives a smoother baseline that follows sharp jumps less "
+                "closely.",
+        }
         self.name = "Morphological Estimator"
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
@@ -38,6 +55,19 @@ class RankEstimator(BaselineEstimator):
         super().__init__()
         self.settings["kernel_size"] = kernel_size
         self.settings["rank"] = percentile
+        self.descriptions = {
+            "kernel_size":
+                "Width, in downsampled samples, of the window slid along the "
+                "trace. Each output point is a percentile of the samples in one "
+                "window, so this must be wider than the longest event for the "
+                "baseline to step over it rather than follow it.",
+            "rank":
+                "Which percentile of each window becomes the baseline. 50 is the "
+                "median, which suits traces where events occupy little of the "
+                "window; raise it towards 100 when events are frequent enough to "
+                "drag the median down, so the baseline tracks the open-pore level "
+                "instead.",
+        }
         self.name = "Rank Estimator"
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:

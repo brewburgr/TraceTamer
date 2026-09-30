@@ -7,11 +7,65 @@ class EventRules(dict):
         self.valid_keys = ["dip tolerance",
                            "event padding",
                            "decimate factor",
-                           "threshold"]
-        self.defaults = {"dip tolerance": 100,
+                           "threshold",
+                           "edge noise sigma",
+                           "reject kickouts",
+                           "kickout range",
+                           "skip noisy traces",
+                           "noise limit"]
+        self.defaults = {"dip tolerance": 11,
                          "event padding": 250,
                          "decimate factor": 10,
-                         "threshold": -0.05}
+                         "threshold": -0.05,
+                         "edge noise sigma": 2.0,
+                         "reject kickouts": False,
+                         "kickout range": 10.0,
+                         "skip noisy traces": False,
+                         "noise limit": 0.02}
+        # Kept beside the defaults so a new rule is documented where it is
+        # defined, rather than only in whichever interface exposes it.
+        self.descriptions = {
+            "dip tolerance":
+                "How big the maximum gap can be, in downsampled space, between "
+                "samples meeting the thresholding criteria whilst being counted "
+                "as part of the same event. If multiple events are being conjoined, "
+                "lower it. If events are being split, raise it. Must be odd.",
+            "event padding":
+                "Raw samples kept either side of each detected event. This "
+                "also sets the number of samples used to determine the local noise "
+                "level. This is used to refine the end of an event as well, so keep "
+                "it at a sensible value (>100 at least).",
+            "decimate factor":
+                "How much the trace is downsampled before events are detected. "
+                "Note that this does not necessarily mean losing information! If your "
+                "signal is lowpass filtered at 50 kHz, and your sampling rate is 1 MHz, "
+                "decimating by a factor of 10 is information-preserving and removes "
+                "exogenous noise.",
+            "threshold":
+                "The level, in nA, that the baseline-corrected signal must fall "
+                "below for a sample to count as part of an event. More negative "
+                "finds only deeper blockades; closer to zero catches shallow ones "
+                "but risks triggering on noise.",
+            "edge noise sigma":
+                "The end of an event is refined by waiting for the signal to settle to "
+                "within (this value)x(noise) of the local baseline for several samples. "
+                "Setting this too low makes event limits spread out (longer events); "
+                "too high makes them narrow (shorter events).",
+            "reject kickouts":
+                "Discard events whose raw peak-to-peak range exceeds the kickout "
+                "range, rather than extracting them.",
+            "kickout range":
+                "Peak-to-peak range, in nA, above which an event is treated as a "
+                "kickout rather than a blockade. Measured on the raw samples "
+                "across the event itself, excluding its padding.",
+            "skip noisy traces":
+                "Detect no events at all in a trace whose baseline noise exceeds "
+                "the noise limit, instead of extracting unreliable events from it.",
+            "noise limit":
+                "Baseline noise, in nA, above which a whole trace is skipped. "
+                "Measured robustly (a scaled median absolute deviation) so that "
+                "the events themselves do not inflate it.",
+        }
         self.update(self.defaults)
         self._check_keys(keys)
         self.update(zip(keys, vals))
