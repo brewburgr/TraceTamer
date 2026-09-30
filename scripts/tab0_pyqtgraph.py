@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -73,6 +74,15 @@ _LAYOUT_GAP = 6
 
 # How many rejected events can be restored.
 _UNDO_DEPTH = 3
+
+# Keyboard shortcuts, as (keys, what they do), shown in the shortcuts panel.
+# `keyPressEvent` is what actually implements them; these are only the labels.
+_SHORTCUTS = [
+    ("q / e", "Previous / next trace"),
+    ("\u2190 / \u2192", "Previous / next event"),
+    ("r", "Reject event"),
+    ("z", "Undo rejection"),
+]
 
 # Help for the controls that are neither event rules nor estimator settings, and
 # so have nowhere in extractor_utils to be documented.
@@ -347,11 +357,41 @@ class EventExtractorPyQtGraph(QWidget):
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(_LAYOUT_GAP)
-        # Matches the 2:1 split of the plots above.
-        layout.addWidget(self._build_detection_panel(), stretch=2)
-        layout.addWidget(self._build_exploration_panel(), stretch=1)
+        # 3:2 between detection and exploration keeps the 2:1 proportion of the
+        # plots above; the shortcuts panel's 1 takes the slack detection leaves
+        # rather than eating into either of them.
+        layout.addWidget(self._build_shortcuts_panel(), stretch=1)
+        layout.addWidget(self._build_detection_panel(), stretch=3)
+        layout.addWidget(self._build_exploration_panel(), stretch=2)
         self._set_event_controls_enabled(False)
         return container
+
+    def _build_shortcuts_panel(self):
+        """The keyboard shortcuts, filling the slack the detection panel leaves.
+
+        Display only: the keys themselves are handled in `keyPressEvent`, so a
+        binding added there belongs in `_SHORTCUTS` too.
+
+        An Ignored horizontal policy keeps its contents out of the layout's
+        minimum, so the panel gives its space back as the window narrows rather
+        than widening the tab.
+        """
+        group = QGroupBox("Shortcuts")
+        group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        grid = QGridLayout(group)
+        self._tighten(grid)
+        grid.setHorizontalSpacing(_LAYOUT_GAP)
+        for row, (keys, action) in enumerate(_SHORTCUTS):
+            key_label = QLabel(f"<b>{keys}</b>")
+            grid.addWidget(key_label, row, 0)
+            # Status labels so a description clips instead of pushing the panel
+            # wider, and carries its full text as a tooltip if it does clip.
+            grid.addWidget(self._make_status_label(action), row, 1)
+        # Takes any height the panel has spare, keeping the rows together at the
+        # top rather than spread out.
+        grid.setRowStretch(len(_SHORTCUTS), 1)
+        grid.setColumnStretch(1, 1)
+        return group
 
     def _build_detection_panel(self):
         """Detecting events across traces, filtering them, and handing them on."""
@@ -430,13 +470,13 @@ class EventExtractorPyQtGraph(QWidget):
         reject_row = QHBoxLayout()
         self.btn_reject_event = QPushButton("Reject event")
         self.btn_reject_event.setToolTip(
-            "Remove the event on display from the set. Re-detecting the trace "
-            "brings it back."
+            "Remove the event on display from the set (r). Re-detecting the "
+            "trace brings it back."
         )
         reject_row.addWidget(self.btn_reject_event)
         self.btn_undo_reject = QPushButton("Undo")
         self.btn_undo_reject.setToolTip(
-            f"Restore the most recently rejected event. The last "
+            f"Restore the most recently rejected event (z). The last "
             f"{_UNDO_DEPTH} rejections can be undone."
         )
         reject_row.addWidget(self.btn_undo_reject)
@@ -1675,7 +1715,12 @@ class EventExtractorPyQtGraph(QWidget):
         pass
 
     def keyPressEvent(self, event):
-        """q/e step through traces, left/right through events.
+        """Keyboard equivalents for the navigation and rejection buttons.
+
+        The bindings are listed for the user in the shortcuts panel, built by
+        `_build_shortcuts_panel`; keep the two in step. Every handler below
+        already does nothing when there is nothing to act on, so a shortcut
+        pressed at the wrong moment is harmless.
 
         Ignored while a parameter field has focus, so that typing a value is
         never mistaken for navigation.
@@ -1693,6 +1738,10 @@ class EventExtractorPyQtGraph(QWidget):
             self.on_prev_event_clicked()
         elif key == Qt.Key.Key_Right:
             self.on_next_event_clicked()
+        elif key == Qt.Key.Key_R:
+            self.on_reject_event_clicked()
+        elif key == Qt.Key.Key_Z:
+            self.on_undo_reject_clicked()
         else:
             super().keyPressEvent(event)
             return
