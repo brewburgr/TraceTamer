@@ -61,9 +61,15 @@ RAW = "Raw"
 DOWNSAMPLED = "Downsampled"
 BASELINE_CORRECTED = "Baseline corrected"
 
-# Parameter entry width. Fixed so that the value a field holds can never widen
-# the layout and push controls off-screen.
-_FIELD_MAX_WIDTH = 110
+# Parameter entry widths. Fixed so that the value a field holds can never widen
+# the layout and push controls off-screen. Parameters are short numbers; the time
+# increment is the exception, holding a value like 9.9999999999997e-07.
+_FIELD_MAX_WIDTH = 60
+_WIDE_FIELD_WIDTH = 110
+
+# Gap used between panels, at the window edge, and inside the bottom panels, so
+# the spacing is uniform and the panels stay short enough to leave the plots room.
+_LAYOUT_GAP = 6
 
 # How many rejected events can be restored.
 _UNDO_DEPTH = 3
@@ -117,6 +123,10 @@ class EventExtractorPyQtGraph(QWidget):
     def setup_ui(self):
         """Build the tab layout: inputs and parameters on top, plots below."""
         main_layout = QVBoxLayout(self)
+        # Outer margin matched to the spacing between panels, so the edges of the
+        # window are no more generous than the gaps within it.
+        main_layout.setContentsMargins(_LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP)
+        main_layout.setSpacing(_LAYOUT_GAP)
 
         controls_layout = QHBoxLayout()
         controls_layout.addWidget(self._build_input_group(), stretch=2)
@@ -175,7 +185,7 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(self.file_list)
 
         increment_field = QHBoxLayout()
-        self.time_increment_input = self._make_field("1e-6")
+        self.time_increment_input = self._make_field("1e-6", _WIDE_FIELD_WIDTH)
         increment_field.addWidget(self.time_increment_input)
         self.btn_get_increment = QPushButton("Get from file")
         increment_field.addWidget(self.btn_get_increment)
@@ -300,7 +310,7 @@ class EventExtractorPyQtGraph(QWidget):
         return group
 
     def _build_run_group(self):
-        """Trace navigation, the full-trace view, and the per-trace previews."""
+        """Trace navigation and the choice of what the trace plot shows."""
         group = QGroupBox("Trace")
         layout = QHBoxLayout(group)
 
@@ -311,22 +321,15 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_next_trace.setToolTip("Next trace (e)")
         layout.addWidget(self.btn_next_trace)
 
+        # This combo and the checkbox beside it are the only things that decide
+        # what the trace plot contains, so what it shows always matches them.
         self.trace_view_combo = QComboBox()
-        self.trace_view_combo.addItems([BASELINE_CORRECTED, DOWNSAMPLED])
+        self.trace_view_combo.addItems([RAW, DOWNSAMPLED, BASELINE_CORRECTED])
+        self.trace_view_combo.setToolTip("Which version of the trace to plot")
         layout.addWidget(self.trace_view_combo)
 
-        layout.addWidget(self._vertical_separator())
-
-        self.btn_preview_baseline = QPushButton("Preview baseline")
-        self.btn_preview_baseline.setToolTip(
-            "Estimate the baseline and overlay it on the downsampled trace"
-        )
-        layout.addWidget(self.btn_preview_baseline)
-        self.btn_preview_corrected = QPushButton("Preview corrected")
-        self.btn_preview_corrected.setToolTip(
-            "Show the baseline corrected trace with the detection threshold"
-        )
-        layout.addWidget(self.btn_preview_corrected)
+        self.show_baseline_check = QCheckBox("Show baseline")
+        layout.addWidget(self.show_baseline_check)
 
         self.status_label = self._make_status_label("No files selected.")
         layout.addWidget(self.status_label, stretch=1)
@@ -334,37 +337,85 @@ class EventExtractorPyQtGraph(QWidget):
         return group
 
     def _build_output_group(self):
-        """Event detection, gallery navigation, and the hand-off to Tab 1.
+        """The two bottom panels: detection and hand-off, then event exploration.
 
-        The detection actions sit next to the event plot they populate.
+        Each sits under the plot it belongs with, so the controls that act on the
+        whole trace are beneath the trace and those that act on one event are
+        beneath the gallery.
         """
-        group = QGroupBox("Events")
-        rows = QVBoxLayout(group)
-        layout = QHBoxLayout()
-        rows.addLayout(layout)
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(_LAYOUT_GAP)
+        # Matches the 2:1 split of the plots above.
+        layout.addWidget(self._build_detection_panel(), stretch=2)
+        layout.addWidget(self._build_exploration_panel(), stretch=1)
+        self._set_event_controls_enabled(False)
+        return container
 
-        # Labels are kept short so the bar does not set a minimum width that the
+    def _build_detection_panel(self):
+        """Detecting events across traces, filtering them, and handing them on."""
+        group = QGroupBox("Detection and hand-off")
+        rows = QVBoxLayout(group)
+        self._tighten(rows)
+
+        detect_row = QHBoxLayout()
+        # Labels are kept short so a row does not set a minimum width that the
         # whole window then has to honour; the tooltips carry the full meaning.
         self.btn_detect_this_trace = QPushButton("Detect in trace")
         self.btn_detect_this_trace.setToolTip("Detect events in the current trace")
-        layout.addWidget(self.btn_detect_this_trace)
+        detect_row.addWidget(self.btn_detect_this_trace)
         self.btn_detect_all_traces = QPushButton("Detect in all")
         self.btn_detect_all_traces.setToolTip("Detect events in all loaded traces")
-        layout.addWidget(self.btn_detect_all_traces)
+        detect_row.addWidget(self.btn_detect_all_traces)
+        # Detection and hand-off report beside the buttons that cause it. The
+        # label yields space rather than claiming it, so it takes up the rest of
+        # the row without widening the panel.
+        self.detection_status_label = self._make_status_label("No files selected.")
+        detect_row.addWidget(self.detection_status_label, stretch=1)
+        rows.addLayout(detect_row)
 
-        layout.addWidget(self._vertical_separator())
+        rows.addLayout(self._build_rejection_row())
 
+        send_row = QHBoxLayout()
+        self.btn_send_to_tab1 = QPushButton("Send to Tab 1")
+        self.btn_send_to_tab1.setToolTip(
+            "Hand the extracted events to Tab 1 for loading and pre-processing"
+        )
+        send_row.addWidget(self.btn_send_to_tab1)
+        send_row.addWidget(QLabel("Send as:"))
+        self.send_format_combo = QComboBox()
+        self.send_format_combo.addItems([RAW, DOWNSAMPLED])
+        self.send_format_combo.setToolTip(
+            "Resolution the events are handed to Tab 1 in"
+        )
+        send_row.addWidget(self.send_format_combo)
+        send_row.addStretch(1)
+        rows.addLayout(send_row)
+        return group
+
+    def _build_exploration_panel(self):
+        """Browsing the detected events one at a time."""
+        group = QGroupBox("Event exploration")
+        rows = QVBoxLayout(group)
+        self._tighten(rows)
+
+        # Position first so that it survives when a long file name is clipped.
+        self.event_index_label = self._make_status_label("No events extracted.")
+        rows.addWidget(self.event_index_label)
+
+        browse_row = QHBoxLayout()
         self.btn_prev_event = QPushButton("< Prev")
         self.btn_prev_event.setToolTip("Previous event (left arrow)")
-        layout.addWidget(self.btn_prev_event)
+        browse_row.addWidget(self.btn_prev_event)
         self.btn_next_event = QPushButton("Next >")
         self.btn_next_event.setToolTip("Next event (right arrow)")
-        layout.addWidget(self.btn_next_event)
+        browse_row.addWidget(self.btn_next_event)
 
         self.event_view_combo = QComboBox()
         self.event_view_combo.addItems([RAW, DOWNSAMPLED])
         self.event_view_combo.setToolTip("Which representation of the event to show")
-        layout.addWidget(self.event_view_combo)
+        browse_row.addWidget(self.event_view_combo)
 
         # Inspection only: what gets sent to Tab 1 is always offset corrected.
         self.event_corrected_check = QCheckBox("Corrected")
@@ -372,44 +423,29 @@ class EventExtractorPyQtGraph(QWidget):
             "Show the event baseline corrected. Events are always sent to Tab 1 "
             "corrected, whatever this is set to."
         )
-        layout.addWidget(self.event_corrected_check)
+        browse_row.addWidget(self.event_corrected_check)
+        browse_row.addStretch(1)
+        rows.addLayout(browse_row)
 
-        # Kept out of the elastic label so the count is never squeezed away, but
-        # at a fixed width: a label that grew with the digits would widen the bar
-        # and resize the window as events were detected.
-        self.event_count_label = QLabel("0 / 0")
-        self.event_count_label.setFixedWidth(
-            QFontMetrics(self.event_count_label.font()).horizontalAdvance(
-                "99999 / 99999"
-            )
+        reject_row = QHBoxLayout()
+        self.btn_reject_event = QPushButton("Reject event")
+        self.btn_reject_event.setToolTip(
+            "Remove the event on display from the set. Re-detecting the trace "
+            "brings it back."
         )
-        layout.addWidget(self.event_count_label)
-
-        self.event_index_label = self._make_status_label("No events extracted.")
-        layout.addWidget(self.event_index_label, stretch=1)
-
-        layout.addWidget(self._vertical_separator())
-
-        layout.addWidget(QLabel("Send as:"))
-        self.send_format_combo = QComboBox()
-        self.send_format_combo.addItems([RAW, DOWNSAMPLED])
-        self.send_format_combo.setToolTip(
-            "Resolution the events are handed to Tab 1 in"
+        reject_row.addWidget(self.btn_reject_event)
+        self.btn_undo_reject = QPushButton("Undo")
+        self.btn_undo_reject.setToolTip(
+            f"Restore the most recently rejected event. The last "
+            f"{_UNDO_DEPTH} rejections can be undone."
         )
-        layout.addWidget(self.send_format_combo)
-
-        self.btn_send_to_tab1 = QPushButton("Send to Tab 1")
-        self.btn_send_to_tab1.setToolTip(
-            "Hand the extracted events to Tab 1 for loading and pre-processing"
-        )
-        layout.addWidget(self.btn_send_to_tab1)
-
-        rows.addLayout(self._build_rejection_row())
-        self._set_event_controls_enabled(False)
+        reject_row.addWidget(self.btn_undo_reject)
+        reject_row.addStretch(1)
+        rows.addLayout(reject_row)
         return group
 
     def _build_rejection_row(self):
-        """Rejection rules, under the detection buttons that apply them."""
+        """The automatic rejection rules applied while detecting."""
         layout = QHBoxLayout()
 
         self.reject_kickouts_check = QCheckBox("Reject kickouts")
@@ -434,26 +470,13 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(QLabel("nA"))
         layout.addWidget(self._rule_help("noise limit", "Noise limit"))
 
-        layout.addWidget(self._vertical_separator())
-
-        # Manual counterpart to the automatic rules to the left: this acts on the
-        # event on display rather than on everything detected.
-        self.btn_reject_event = QPushButton("Reject event")
-        self.btn_reject_event.setToolTip(
-            "Remove the event on display from the set. Re-detecting the trace "
-            "brings it back."
-        )
-        layout.addWidget(self.btn_reject_event)
-
-        self.btn_undo_reject = QPushButton("Undo")
-        self.btn_undo_reject.setToolTip(
-            f"Restore the most recently rejected event. The last "
-            f"{_UNDO_DEPTH} rejections can be undone."
-        )
-        layout.addWidget(self.btn_undo_reject)
-
         layout.addStretch(1)
         return layout
+
+    def _tighten(self, layout):
+        """Trim a panel's internal padding to the standard gap."""
+        layout.setContentsMargins(_LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP)
+        layout.setSpacing(_LAYOUT_GAP // 2)
 
     def _vertical_separator(self):
         """A sunken vertical rule used to group the controls bar."""
@@ -462,14 +485,14 @@ class EventExtractorPyQtGraph(QWidget):
         line.setFrameShadow(QFrame.Shadow.Sunken)
         return line
 
-    def _make_field(self, value):
+    def _make_field(self, value, width=_FIELD_MAX_WIDTH):
         """Parameter entry of fixed width.
 
         Fixed rather than merely capped, so that neither the value it holds nor
         the space its row happens to have can change how wide it is.
         """
         field = QLineEdit(str(value))
-        field.setFixedWidth(_FIELD_MAX_WIDTH)
+        field.setFixedWidth(width)
         return field
 
     def _help_icon(self, title, body):
@@ -537,8 +560,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_prev_trace.clicked.connect(self.on_prev_trace_clicked)
         self.btn_next_trace.clicked.connect(self.on_next_trace_clicked)
         self.trace_view_combo.currentIndexChanged.connect(self.on_trace_view_changed)
-        self.btn_preview_baseline.clicked.connect(self.on_preview_baseline_clicked)
-        self.btn_preview_corrected.clicked.connect(self.on_preview_corrected_clicked)
+        self.show_baseline_check.toggled.connect(self.on_trace_view_changed)
         self.btn_detect_this_trace.clicked.connect(self.on_detect_this_trace_clicked)
         self.btn_detect_all_traces.clicked.connect(self.on_detect_all_traces_clicked)
         self.btn_prev_event.clicked.connect(self.on_prev_event_clicked)
@@ -601,9 +623,21 @@ class EventExtractorPyQtGraph(QWidget):
         self._set_undo_enabled()
 
     def set_status(self, message):
-        """Update the status line, keeping the full text available on hover."""
+        """Report on the trace: files, navigation and previews."""
         self.status_label.setText(message)
         self.status_label.setToolTip(message)
+
+    def set_detection_status(self, message, with_total=True):
+        """Report on detection, rejection and the hand-off, beside those controls.
+
+        The running total of events the hand-off would carry is appended, since
+        every message that changes the set needs to state it and a second label
+        saying only that would repeat whatever this one already says.
+        """
+        if with_total and self.events:
+            message = f"{message}  {len(self.events)} to send."
+        self.detection_status_label.setText(message)
+        self.detection_status_label.setToolTip(message)
 
     def _refresh_file_list(self):
         self.file_list.clear()
@@ -614,8 +648,9 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_prev_trace.setEnabled(enabled)
         self.btn_next_trace.setEnabled(enabled)
         self.trace_view_combo.setEnabled(enabled)
-        self.btn_preview_baseline.setEnabled(enabled)
-        self.btn_preview_corrected.setEnabled(enabled)
+        self.show_baseline_check.setEnabled(
+            enabled and self.trace_view_combo.currentText() != BASELINE_CORRECTED
+        )
         self.btn_detect_this_trace.setEnabled(enabled)
         self.btn_detect_all_traces.setEnabled(enabled)
 
@@ -686,23 +721,59 @@ class EventExtractorPyQtGraph(QWidget):
         self.refresh_trace_plot()
 
     def refresh_trace_plot(self):
-        """Redraw the left plot.
+        """Redraw the trace plot. The only way the plot is ever drawn.
 
-        Once events exist, show the chosen representation with them highlighted so
-        detection can be checked trace by trace; before that, show the raw trace.
+        What appears is determined solely by the view combo and the show-baseline
+        checkbox, so the controls cannot disagree with the plot. Detection is
+        unaffected by the choice: it always works from the downsampled, baseline
+        corrected signal.
         """
-        if not self.events:
-            self.plot_current_trace()
-            return
+        view = self.trace_view_combo.currentText()
+        with_baseline = self.show_baseline_check.isChecked()
+        needs_baseline = with_baseline or view != RAW
 
         trace = self.current_trace()
+        self._reset_trace_plot()
         if trace is None:
             return
-        self.plot_trace_with_events(trace)
-        self.set_status(
-            f"{self._trace_description(trace)}: "
-            f"{len(self.events_in_trace(trace))} event(s) detected."
-        )
+        if needs_baseline:
+            trace = self.ensure_prepared(trace)
+            if trace is None:
+                return
+
+        try:
+            samples, timebase = self.trace_view_data(trace, view)
+        except Exception as exc:
+            self.warning(f"Could not read {os.path.basename(trace.get_name())}: {exc}")
+            return
+
+        self.trace_plot.plot(timebase, samples, pen="b", name=view)
+        described = [view.lower()]
+
+        if with_baseline and view != BASELINE_CORRECTED:
+            # Estimated in downsampled space, so drawn on its own timebase; both
+            # are in seconds, so it overlays the raw trace correctly too.
+            self.trace_plot.plot(
+                trace.get_timebase(downsampled=True),
+                trace.baseline,
+                pen="r",
+                name="Baseline",
+            )
+            described.append("baseline shown")
+
+        if view == BASELINE_CORRECTED:
+            # The threshold is compared against this signal and no other.
+            self.add_threshold_line()
+            threshold = self.read_threshold()
+            if threshold is not None:
+                described.append(f"threshold {threshold:g}")
+
+        found = self.events_in_trace(trace) if self.events else []
+        if found:
+            self.draw_event_overlays(found)
+            described.append(f"{len(found)} event(s)")
+
+        self.set_status(f"{self._trace_description(trace)} - {', '.join(described)}.")
 
     def _reset_trace_plot(self):
         """Clear the trace plot and its legend entries together."""
@@ -710,7 +781,7 @@ class EventExtractorPyQtGraph(QWidget):
         if legend is not None:
             legend.clear()
         self.trace_plot.clear()
-        # Cleared along with everything else; rebuilt by plot_trace_with_events.
+        # Cleared along with everything else; rebuilt by refresh_trace_plot.
         self.current_event_region = None
         self.current_event_arrow = None
         self.threshold_line = None
@@ -721,24 +792,8 @@ class EventExtractorPyQtGraph(QWidget):
             f"{os.path.basename(trace.get_name())}"
         )
 
-    def plot_current_trace(self):
-        """Draw the current trace against its timebase."""
-        trace = self.current_trace()
-        self._reset_trace_plot()
-        if trace is None:
-            return
-
-        try:
-            data = trace.get_data()
-        except Exception as exc:
-            self.warning(f"Could not read {os.path.basename(trace.get_name())}: {exc}")
-            return
-
-        self.trace_plot.plot(trace.get_timebase(), data, pen="b", name="Raw")
-        self.set_status(f"{self._trace_description(trace)} ({len(data)} samples)")
-
     # -------------------------------
-    # Baseline preview
+    # Baseline estimation
     # -------------------------------
     def prepare_current_trace(self):
         """Downsample the current trace and estimate and remove its baseline.
@@ -766,24 +821,6 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Could not estimate the baseline: {exc}")
             return None
         return trace
-
-    def on_preview_baseline_clicked(self):
-        """Overlay the estimated baseline on the downsampled trace."""
-        trace = self.prepare_current_trace()
-        if trace is None:
-            return
-
-        timebase = trace.get_timebase(downsampled=True)
-        self._reset_trace_plot()
-        self.trace_plot.plot(
-            timebase, trace.get_downsampled(), pen="b", name="Downsampled"
-        )
-        self.trace_plot.plot(timebase, trace.baseline, pen="r", name="Baseline")
-        self.set_status(
-            f"{self._trace_description(trace)}: baseline from "
-            f"{self.estimator_combo.currentText().lower()} estimator, "
-            f"decimated by {trace.downsample_factor}."
-        )
 
     # -------------------------------
     # Event detection
@@ -847,28 +884,18 @@ class EventExtractorPyQtGraph(QWidget):
             return trace
         return self.prepare_current_trace()
 
-    def trace_view_data(self, trace):
-        """Samples for the full-trace representation chosen in the combo."""
-        if self.trace_view_combo.currentText() == DOWNSAMPLED:
-            return trace.get_downsampled()
-        return trace.get_baseline_removed_data()
+    def trace_view_data(self, trace, view):
+        """Samples and matching timebase for one of the three trace views."""
+        if view == RAW:
+            return trace.get_data(), trace.get_timebase()
+        timebase = trace.get_timebase(downsampled=True)
+        if view == DOWNSAMPLED:
+            return trace.get_downsampled(), timebase
+        return trace.get_baseline_removed_data(), timebase
 
-    def plot_trace_with_events(self, trace):
-        """Show the chosen full-trace representation with detected events shaded."""
-        trace = self.ensure_prepared(trace)
-        if trace is None:
-            return
-
-        self._reset_trace_plot()
-        self.trace_plot.plot(
-            trace.get_timebase(downsampled=True),
-            self.trace_view_data(trace),
-            pen="b",
-            name=self.trace_view_combo.currentText(),
-        )
-        if self.trace_view_combo.currentText() == BASELINE_CORRECTED:
-            self.add_threshold_line()
-        for event in self.events_in_trace(trace):
+    def draw_event_overlays(self, found):
+        """Shade the detected events and mark the one on display."""
+        for event in found:
             region = pg.LinearRegionItem(
                 self._event_span(event),
                 movable=False,
@@ -1004,10 +1031,10 @@ class EventExtractorPyQtGraph(QWidget):
         samples = event.ds_offset_corrected() if corrected else event.ds
         return samples, event.time_increment_ds
 
-    def set_event_count_label(self):
-        """Show which event is selected out of how many were detected."""
+    def event_position(self):
+        """Position of the displayed event within the set, e.g. "3 / 70"."""
         selected = self.current_event_idx + 1 if self.events else 0
-        self.event_count_label.setText(f"{selected} / {len(self.events)}")
+        return f"{selected} / {len(self.events)}"
 
     def set_event_details(self, message):
         """Update the event provenance line, which clips when the bar is tight."""
@@ -1018,7 +1045,6 @@ class EventExtractorPyQtGraph(QWidget):
         """Draw the selected event in the chosen representation."""
         self.event_plot.clear()
         self.update_current_event_highlight()
-        self.set_event_count_label()
         if not self.events:
             self.set_event_details("No events extracted.")
             return
@@ -1049,7 +1075,8 @@ class EventExtractorPyQtGraph(QWidget):
             )
 
         self.set_event_details(
-            f"{event.name} - {os.path.basename(event.file)} samples "
+            f"{self.event_position()} - {event.name}, "
+            f"{os.path.basename(event.file)} samples "
             f"{event.file_idx_start}-{event.file_idx_end}"
         )
 
@@ -1088,27 +1115,6 @@ class EventExtractorPyQtGraph(QWidget):
         if threshold is None or self.threshold_line is None:
             return  # mid-edit, or no line on display
         self.threshold_line.setValue(threshold)
-
-    def on_preview_corrected_clicked(self):
-        """Show the baseline corrected trace with the detection threshold."""
-        trace = self.prepare_current_trace()
-        if trace is None:
-            return
-
-        self._reset_trace_plot()
-        self.trace_plot.plot(
-            trace.get_timebase(downsampled=True),
-            trace.get_baseline_removed_data(),
-            pen="b",
-            name="Baseline corrected",
-        )
-        self.add_threshold_line()
-
-        threshold = self.read_threshold()
-        self.set_status(
-            f"{self._trace_description(trace)}: baseline corrected"
-            + (f", threshold {threshold:g}." if threshold is not None else ".")
-        )
 
     # -------------------------------
     # Handlers
@@ -1150,7 +1156,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.current_event_idx = 0
         self.event_plot.clear()
         self.set_event_details("No events extracted.")
-        self.set_event_count_label()
+        self.set_detection_status("No files selected.", with_total=False)
         self._set_event_controls_enabled(False)
         self._refresh_file_list()
         self.rebuild_traces_manager()
@@ -1225,14 +1231,14 @@ class EventExtractorPyQtGraph(QWidget):
             detected_traces={self.current_trace_idx},
             rules=self.detection_settings(extractor),
         )
-        self.plot_trace_with_events(trace)
+        self.refresh_trace_plot()
         if extractor.skipped_traces:
-            self.set_status(
+            self.set_detection_status(
                 f"{self._trace_description(trace)}: skipped, baseline noise above "
                 f"the limit."
             )
             return
-        self.set_status(
+        self.set_detection_status(
             f"{self._trace_description(trace)}: {len(event_manager)} event(s) detected"
             + self._rejection_summary(extractor)
             + "."
@@ -1296,7 +1302,7 @@ class EventExtractorPyQtGraph(QWidget):
         )
         trace = self.current_trace()
         if trace is not None:
-            self.plot_trace_with_events(trace)
+            self.refresh_trace_plot()
 
         summary = f"{len(event_manager)} event(s) detected across {total} trace(s)"
         if cancelled:
@@ -1305,7 +1311,7 @@ class EventExtractorPyQtGraph(QWidget):
         if failures:
             summary += f"; {len(failures)} trace(s) failed"
             self.warning("Some traces could not be processed:\n" + "\n".join(failures))
-        self.set_status(summary + ".")
+        self.set_detection_status(summary + ".")
 
     def trace_index_for(self, event):
         """Position in the traces manager of the trace `event` came from."""
@@ -1334,7 +1340,7 @@ class EventExtractorPyQtGraph(QWidget):
             return
         if self.current_event_idx == 0:
             if not self.extend_to_previous_trace():
-                self.set_status("Already at the first event.")
+                self.set_detection_status("Already at the first event.")
             return
         self.show_event(self.current_event_idx - 1)
 
@@ -1344,7 +1350,7 @@ class EventExtractorPyQtGraph(QWidget):
             return
         if self.current_event_idx >= len(self.events) - 1:
             if not self.extend_to_next_trace():
-                self.set_status("Already at the last event.")
+                self.set_detection_status("Already at the last event.")
             return
         self.show_event(self.current_event_idx + 1)
 
@@ -1464,7 +1470,7 @@ class EventExtractorPyQtGraph(QWidget):
             positions = {id(event): index for index, event in enumerate(self.events)}
             landing = [positions[id(event)] for event in added]
             self.show_event(max(landing) if land_on_last else min(landing))
-            self.set_status(
+            self.set_detection_status(
                 f"{self._trace_description(trace)}: {len(added)} event(s) detected"
                 + self._rejection_summary(extractor)
                 + "."
@@ -1477,7 +1483,7 @@ class EventExtractorPyQtGraph(QWidget):
                 if extractor.skipped_traces
                 else "no events detected"
             )
-            self.set_status(
+            self.set_detection_status(
                 f"{self._trace_description(trace)}: {reason}"
                 + self._rejection_summary(extractor)
                 + ". Press again for the next trace."
@@ -1506,10 +1512,9 @@ class EventExtractorPyQtGraph(QWidget):
             self.current_event_idx = 0
             self._set_event_controls_enabled(False)
             self.event_plot.clear()
-            self.set_event_count_label()
             self.set_event_details("No events left.")
             self.refresh_trace_plot()
-            self.set_status("Rejected the last remaining event.")
+            self.set_detection_status("Rejected the last remaining event.")
             return
 
         # Hold position so the next event takes its place, or step back if the
@@ -1517,7 +1522,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.current_event_idx = min(self.current_event_idx, len(self.events) - 1)
         self.refresh_trace_plot()
         self.plot_current_event()
-        self.set_status(f"Rejected {event.name}. {len(self.events)} event(s) left.")
+        self.set_detection_status(f"Rejected {event.name}.")
 
     def on_undo_reject_clicked(self):
         """Restore the most recently rejected event and show it."""
@@ -1542,20 +1547,26 @@ class EventExtractorPyQtGraph(QWidget):
         self.current_event_idx = restored
         self.refresh_trace_plot()
         self.plot_current_event()
-        self.set_status(
-            f"Restored {self.events[restored].name}. {len(self.events)} event(s)."
-        )
+        self.set_detection_status(f"Restored {self.events[restored].name}.")
 
     def on_event_view_changed(self):
         """Redraw the current event in the newly selected representation."""
         self.plot_current_event()
 
     def on_trace_view_changed(self):
-        """Redraw the full trace in the newly selected representation."""
-        trace = self.current_trace()
-        if trace is None:
-            return
-        self.plot_trace_with_events(trace)
+        """Redraw the trace plot to match the view controls."""
+        # The baseline has already been subtracted from the corrected trace, so
+        # there is nothing meaningful to overlay on it.
+        corrected = self.trace_view_combo.currentText() == BASELINE_CORRECTED
+        self.show_baseline_check.setEnabled(
+            self.btn_next_trace.isEnabled() and not corrected
+        )
+        self.show_baseline_check.setToolTip(
+            "Already subtracted from the baseline corrected trace"
+            if corrected
+            else "Overlay the estimated baseline on the trace"
+        )
+        self.refresh_trace_plot()
 
     # -------------------------------
     # Hand-off to Tab 1
@@ -1645,9 +1656,10 @@ class EventExtractorPyQtGraph(QWidget):
         self.parent.load_button.setEnabled(True)
 
         plot1.on_traces_loaded()
-        self.set_status(
+        self.set_detection_status(
             f"Sent {len(traces)} event(s) to Tab 1 "
-            f"({self.send_format_combo.currentText().lower()}, offset corrected)."
+            f"({self.send_format_combo.currentText().lower()}, offset corrected).",
+            with_total=False,
         )
         self.parent.tab_widget.setCurrentIndex(1)
 

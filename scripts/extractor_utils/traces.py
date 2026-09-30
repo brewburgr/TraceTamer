@@ -315,9 +315,10 @@ def refine_edge_to_baseline(
     median-absolute-deviation spread. The walk then steps outwards and stops once
     `tolerance` consecutive samples fall within `n_sigma` spreads of that level.
 
-    Returns the outermost sample still considered part of the event, so the
-    result can be used exactly like the seed it replaces. Thresholding catches an
-    event partway down its edge, so refinement only ever moves a limit outwards.
+    Returns the first sample at which the signal has settled, so the event
+    limit encloses the whole of its edge. The result can be used exactly like the
+    seed it replaces. Thresholding catches an event partway down its edge, so
+    refinement only ever moves a limit outwards.
     """
     low, high = 0, len(data) - 1
     seed = int(seed)  # get_lims yields numpy ints
@@ -350,9 +351,10 @@ def refine_edge_to_baseline(
         if abs(float(data[pos]) - level) <= band:
             settled += 1
             if settled >= tolerance:
-                # First sample of the settled run is baseline; the event ends one
-                # sample inwards of it.
+                # The run's first sample is where the signal reached baseline;
+                # the limit sits there so the edge is enclosed rather than cut
+                # one sample short.
                 first_settled = pos - direction * (tolerance - 1)
-                return max(low, min(high, first_settled - direction))
+                return max(low, min(high, first_settled))
         else:
             settled = 0
