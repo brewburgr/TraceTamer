@@ -166,6 +166,10 @@ class EventManager:
     def add_event(self, event: Event) -> None:
         self.events[event.name] = event
 
+    def remove_event(self, name: str) -> Event | None:
+        """Drop the named event, returning it so the caller can restore it."""
+        return self.events.pop(name, None)
+
     def __len__(self) -> int:
         return len(self.events)
 

@@ -2,6 +2,7 @@
 
 import os
 import sys
+from collections import deque
 
 import numpy as np
 from nptdms import TdmsFile
@@ -64,6 +65,9 @@ BASELINE_CORRECTED = "Baseline corrected"
 # the layout and push controls off-screen.
 _FIELD_MAX_WIDTH = 110
 
+# How many rejected events can be restored.
+_UNDO_DEPTH = 3
+
 # Help for the controls that are neither event rules nor estimator settings, and
 # so have nowhere in extractor_utils to be documented.
 _TIME_INCREMENT_HELP = (
@@ -96,6 +100,9 @@ class EventExtractorPyQtGraph(QWidget):
         # Extraction results
         self.event_manager = None
         self.events = []
+        self.detected_traces = set()
+        self.event_rules = None
+        self.rejected_events = deque(maxlen=_UNDO_DEPTH)
         self.current_event_idx = 0
         self.current_event_region = None
         self.current_event_arrow = None
@@ -427,6 +434,24 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(QLabel("nA"))
         layout.addWidget(self._rule_help("noise limit", "Noise limit"))
 
+        layout.addWidget(self._vertical_separator())
+
+        # Manual counterpart to the automatic rules to the left: this acts on the
+        # event on display rather than on everything detected.
+        self.btn_reject_event = QPushButton("Reject event")
+        self.btn_reject_event.setToolTip(
+            "Remove the event on display from the set. Re-detecting the trace "
+            "brings it back."
+        )
+        layout.addWidget(self.btn_reject_event)
+
+        self.btn_undo_reject = QPushButton("Undo")
+        self.btn_undo_reject.setToolTip(
+            f"Restore the most recently rejected event. The last "
+            f"{_UNDO_DEPTH} rejections can be undone."
+        )
+        layout.addWidget(self.btn_undo_reject)
+
         layout.addStretch(1)
         return layout
 
@@ -520,6 +545,8 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_next_event.clicked.connect(self.on_next_event_clicked)
         self.event_view_combo.currentIndexChanged.connect(self.on_event_view_changed)
         self.event_corrected_check.toggled.connect(self.on_event_view_changed)
+        self.btn_reject_event.clicked.connect(self.on_reject_event_clicked)
+        self.btn_undo_reject.clicked.connect(self.on_undo_reject_clicked)
         self.btn_send_to_tab1.clicked.connect(self.on_send_to_tab1_clicked)
 
     # -------------------------------
@@ -570,6 +597,8 @@ class EventExtractorPyQtGraph(QWidget):
         self.event_corrected_check.setEnabled(enabled)
         self.send_format_combo.setEnabled(enabled)
         self.btn_send_to_tab1.setEnabled(enabled)
+        self.btn_reject_event.setEnabled(enabled)
+        self._set_undo_enabled()
 
     def set_status(self, message):
         """Update the status line, keeping the full text available on hover."""
@@ -610,7 +639,12 @@ class EventExtractorPyQtGraph(QWidget):
         """Rebuild the (lazy) traces manager from the current file selection.
 
         Nothing is read from disk here: each trace loads itself when first used.
+
+        Adding files re-sorts the list, so the recorded trace positions no longer
+        mean what they did and are dropped; the events themselves are keyed by
+        file name and stay valid.
         """
+        self.detected_traces = set()
         if not self.tdms_files:
             self.traces_manager = None
             self.current_trace_idx = 0
@@ -767,10 +801,34 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Invalid parameter: {exc}")
             return None
 
-    def set_events(self, event_manager):
-        """Adopt a freshly detected set of events and refresh the event view."""
+    def detection_settings(self, extractor):
+        """Everything that affects detection, for comparing one run against another.
+
+        The baseline estimator is not part of the rules but changes detection just
+        as much, so it is folded in here.
+        """
+        estimator = extractor.baseline_estimator
+        return {
+            **dict(extractor.rules),
+            "estimator": estimator.name,
+            **{f"estimator {k}": v for k, v in estimator.get_settings().items()},
+        }
+
+    def set_events(self, event_manager, detected_traces=(), rules=None):
+        """Adopt a freshly detected set of events and refresh the event view.
+
+        `detected_traces` records which traces the set covers, so that browsing
+        past the last event knows which file to reach for next. `rules` records
+        the settings the events were found with, so that the set is never
+        extended under different ones.
+        """
         self.event_manager = event_manager
         self.events = list(event_manager.events.values())
+        self.detected_traces = set(detected_traces)
+        self.event_rules = dict(rules) if rules is not None else None
+        # Held events belong to the set being replaced, so they are not offered
+        # for restoring into this one.
+        self.rejected_events.clear()
         self.current_event_idx = 0
         self._set_event_controls_enabled(bool(self.events))
         self.plot_current_event()
@@ -1088,6 +1146,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.tdms_files = []
         self.event_manager = None
         self.events = []
+        self.detected_traces = set()
         self.current_event_idx = 0
         self.event_plot.clear()
         self.set_event_details("No events extracted.")
@@ -1161,7 +1220,11 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Event detection failed: {exc}")
             return
 
-        self.set_events(event_manager)
+        self.set_events(
+            event_manager,
+            detected_traces={self.current_trace_idx},
+            rules=self.detection_settings(extractor),
+        )
         self.plot_trace_with_events(trace)
         if extractor.skipped_traces:
             self.set_status(
@@ -1224,7 +1287,13 @@ class EventExtractorPyQtGraph(QWidget):
                 break
         progress.close()
 
-        self.set_events(event_manager)
+        # Everything visited counts as covered, including traces that yielded
+        # nothing, so browsing forward does not reach back for them.
+        self.set_events(
+            event_manager,
+            detected_traces=range(index + 1),
+            rules=self.detection_settings(extractor),
+        )
         trace = self.current_trace()
         if trace is not None:
             self.plot_trace_with_events(trace)
@@ -1260,22 +1329,222 @@ class EventExtractorPyQtGraph(QWidget):
         self.plot_current_event()
 
     def on_prev_event_clicked(self):
-        """Step to the previous event, stopping at the first."""
+        """Step back, detecting the previous trace once past the first event."""
         if not self.events:
             return
         if self.current_event_idx == 0:
-            self.set_status("Already at the first event.")
+            if not self.extend_to_previous_trace():
+                self.set_status("Already at the first event.")
             return
         self.show_event(self.current_event_idx - 1)
 
     def on_next_event_clicked(self):
-        """Step to the next event, stopping at the last."""
+        """Step to the next event, detecting the next trace once past the last."""
         if not self.events:
             return
         if self.current_event_idx >= len(self.events) - 1:
-            self.set_status("Already at the last event.")
+            if not self.extend_to_next_trace():
+                self.set_status("Already at the last event.")
             return
         self.show_event(self.current_event_idx + 1)
+
+    def next_undetected_trace(self):
+        """Index of the first trace after the detected ones, or None if none remain.
+
+        Counted from the trace the last event came from, so it does not matter
+        whether the trace plot has since been moved by hand.
+        """
+        if not self.events or self.traces_manager is None:
+            return None
+        last = self.trace_index_for(self.events[-1])
+        if last is None:
+            return None
+        # Traces already holding events are identified by name, so that adding
+        # files (which reorders the list) can never cause one to be detected
+        # twice; the index set additionally covers traces that yielded nothing.
+        detected_names = {event.file for event in self.events}
+        for index in range(last + 1, len(self.tdms_files)):
+            trace = self.traces_manager[index]
+            if index in self.detected_traces or trace.get_name() in detected_names:
+                continue
+            return index
+        return None
+
+    def previous_undetected_trace(self):
+        """Index of the last trace before the detected ones, or None if none remain."""
+        if not self.events or self.traces_manager is None:
+            return None
+        first = self.trace_index_for(self.events[0])
+        if first is None:
+            return None
+        detected_names = {event.file for event in self.events}
+        for index in range(first - 1, -1, -1):
+            trace = self.traces_manager[index]
+            if index in self.detected_traces or trace.get_name() in detected_names:
+                continue
+            return index
+        return None
+
+    def reorder_events(self):
+        """Sort the event set by trace then position, renumbering to match.
+
+        A trace detected by browsing backwards contributes events that belong
+        before the ones already held, so detection order is not the order they
+        should be browsed in. Names are reassigned so that an event's label
+        agrees with where it sits in the gallery.
+        """
+        order = {name: index for index, name in enumerate(self.tdms_files)}
+        ordered = sorted(
+            self.events,
+            key=lambda event: (order.get(event.file, 0), event.file_idx_start),
+        )
+        manager = EventManager()
+        for event in ordered:
+            event.name = f"Event {len(manager) + 1}"
+            manager.add_event(event)
+        self.event_manager = manager
+        self.events = ordered
+
+    def extend_to_next_trace(self):
+        """Detect the next trace and step into its first event."""
+        return self.extend_with_trace(self.next_undetected_trace())
+
+    def extend_to_previous_trace(self):
+        """Detect the previous trace and step into its last event."""
+        return self.extend_with_trace(
+            self.previous_undetected_trace(), land_on_last=True
+        )
+
+    def extend_with_trace(self, trace_index, land_on_last=False):
+        """Detect one more trace into the current set and step into its events.
+
+        Lets the user browse off either end of a trace straight into the
+        neighbouring one without returning to the detect button. Only one trace
+        is processed per press, so a run of traces holding no events cannot
+        freeze the window. Returns False when there is nothing left to detect.
+        """
+        if trace_index is None:
+            return False
+
+        extractor = self.build_extractor()
+        increment = self.read_time_increment()
+        if extractor is None or increment is None:
+            return False
+
+        # One event set must mean one set of settings: extending it under changed
+        # ones would silently mix events found under different rules.
+        settings = self.detection_settings(extractor)
+        if self.event_rules is not None and settings != self.event_rules:
+            changed = sorted(
+                key for key, value in settings.items()
+                if self.event_rules.get(key) != value
+            )
+            self.warning(
+                "Detection settings have changed since these events were found "
+                f"({', '.join(changed)}). Re-detect to apply them."
+            )
+            return True  # handled: do not fall through to the end-of-set message
+
+        trace = self.traces_manager[trace_index]
+        trace.set_time_increment(increment)
+        known = len(self.event_manager.events)
+        try:
+            extractor.reset_report()
+            extractor.process_trace(trace, self.event_manager)
+        except Exception as exc:
+            self.warning(f"Event detection failed: {exc}")
+            return False
+
+        self.detected_traces.add(trace_index)
+        added = list(self.event_manager.events.values())[known:]
+        self.events = list(self.event_manager.events.values())
+        self.reorder_events()
+
+        if added:
+            positions = {id(event): index for index, event in enumerate(self.events)}
+            landing = [positions[id(event)] for event in added]
+            self.show_event(max(landing) if land_on_last else min(landing))
+            self.set_status(
+                f"{self._trace_description(trace)}: {len(added)} event(s) detected"
+                + self._rejection_summary(extractor)
+                + "."
+            )
+        else:
+            # Nothing here to move on to; show the trace so it is clear why.
+            self.show_trace(trace_index)
+            reason = (
+                "skipped, baseline noise above the limit"
+                if extractor.skipped_traces
+                else "no events detected"
+            )
+            self.set_status(
+                f"{self._trace_description(trace)}: {reason}"
+                + self._rejection_summary(extractor)
+                + ". Press again for the next trace."
+            )
+        return True
+
+    def _set_undo_enabled(self):
+        """Offer undo only while there is something to restore, and say how much."""
+        depth = len(self.rejected_events)
+        self.btn_undo_reject.setEnabled(bool(depth))
+        self.btn_undo_reject.setText(f"Undo ({depth})" if depth else "Undo")
+
+    def on_reject_event_clicked(self):
+        """Drop the event on display from the set, keeping it for undo."""
+        if not self.events:
+            return
+
+        event = self.events[self.current_event_idx]
+        self.event_manager.remove_event(event.name)
+        self.rejected_events.append(event)
+        self.events = list(self.event_manager.events.values())
+        self.reorder_events()
+        self._set_undo_enabled()
+
+        if not self.events:
+            self.current_event_idx = 0
+            self._set_event_controls_enabled(False)
+            self.event_plot.clear()
+            self.set_event_count_label()
+            self.set_event_details("No events left.")
+            self.refresh_trace_plot()
+            self.set_status("Rejected the last remaining event.")
+            return
+
+        # Hold position so the next event takes its place, or step back if the
+        # rejected one was at the end.
+        self.current_event_idx = min(self.current_event_idx, len(self.events) - 1)
+        self.refresh_trace_plot()
+        self.plot_current_event()
+        self.set_status(f"Rejected {event.name}. {len(self.events)} event(s) left.")
+
+    def on_undo_reject_clicked(self):
+        """Restore the most recently rejected event and show it."""
+        if not self.rejected_events:
+            return
+        if self.event_manager is None:
+            return
+
+        event = self.rejected_events.pop()
+        # Appended to the list rather than added to the manager: names are
+        # reassigned on every reorder, so this event's old name almost certainly
+        # belongs to a different event now and adding it by name would evict that
+        # one. reorder_events rebuilds the manager from the list.
+        self.events = self.events + [event]
+        self.reorder_events()
+        self._set_undo_enabled()
+        self._set_event_controls_enabled(True)
+
+        restored = next(
+            (index for index, held in enumerate(self.events) if held is event), 0
+        )
+        self.current_event_idx = restored
+        self.refresh_trace_plot()
+        self.plot_current_event()
+        self.set_status(
+            f"Restored {self.events[restored].name}. {len(self.events)} event(s)."
+        )
 
     def on_event_view_changed(self):
         """Redraw the current event in the newly selected representation."""
