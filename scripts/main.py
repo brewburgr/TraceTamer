@@ -76,6 +76,33 @@ class App(QMainWindow):
 
         # Create Tab Widget
         self.tab_widget = QTabWidget()
+        self.tab_widget.setDocumentMode(False)
+
+        self.tab_widget.tabBar().setStyleSheet("""
+            QTabBar::tab {
+                background: #2f2f31;
+                color: #c8c8c8;
+                padding: 5px 11px;
+                margin-right: 2px;
+                border: 1px solid #454545;
+                border-bottom: none;
+            }
+
+            QTabBar::tab:selected {
+                background: #3b3b3f;
+                color: #f2f2f2;
+            }
+
+            QTabBar::tab:hover:!selected:!disabled {
+                background: #36363a;
+                color: #e0e0e0;
+            }
+
+            QTabBar::tab:disabled {
+                background: #2b2b2d;
+                color: #7f7f7f;
+            }
+        """)
         layout.addWidget(self.tab_widget)
 
         # Create 5 tabs
@@ -85,11 +112,11 @@ class App(QMainWindow):
         self.tab3 = QWidget()
         self.tab4 = QWidget()
 
-        self.tab_widget.addTab(self.tab0, "Event extraction")
-        self.tab_widget.addTab(self.tab1, "Load and Histogram")
-        self.tab_widget.addTab(self.tab2, "2D Representation")
-        self.tab_widget.addTab(self.tab3, "Class overview & Peak analysis")
-        self.tab_widget.addTab(self.tab4, "Single event viewer")
+        self.tab_widget.addTab(self.tab0, "Tab 0: Event extraction")
+        self.tab_widget.addTab(self.tab1, "Tab 1: Histograms, HDF5 creation")
+        self.tab_widget.addTab(self.tab2, "Tab 2: 2D Representation")
+        self.tab_widget.addTab(self.tab3, "Tab 3: Class overview & Peak analysis")
+        self.tab_widget.addTab(self.tab4, "Tab 4: Single event viewer")
 
         # Add tab0 content
         self.tab0_layout = QVBoxLayout(self.tab0)
@@ -494,10 +521,12 @@ class App(QMainWindow):
         # Define the full path in the HDF5 structure
         table_path = f"/peak_data/{text}"
         try:
-            context = nullcontext(hf_path) if _staged else staged_hdf_save(hf_path, source=hf_path)
-            with context as working_path, pd.HDFStore(
-                working_path, mode="r+"
-            ) as store:
+            context = (
+                nullcontext(hf_path)
+                if _staged
+                else staged_hdf_save(hf_path, source=hf_path)
+            )
+            with context as working_path, pd.HDFStore(working_path, mode="r+") as store:
                 hdf_peak_df = peaks.prepare_peak_df_for_hdf(df)
                 store.put(table_path, hdf_peak_df, format="table", data_columns=True)
                 source = self.plot3 if self.current_tab == 3 else self.plot4
@@ -608,14 +637,20 @@ class App(QMainWindow):
             root = hdf.root.program_attributes.active_categories
             for number in category_ids:
                 node = root._f_get_child(f"cat_{number}")
-                backups[number] = (node._v_title, {
-                    key: node._v_attrs[key] for key in node._v_attrs._f_list("user")
-                })
+                backups[number] = (
+                    node._v_title,
+                    {key: node._v_attrs[key] for key in node._v_attrs._f_list("user")},
+                )
         key = "/trace_metadata/trace_metadata_table"
         with pd.HDFStore(self.hdf_filepath, mode="a") as store:
             original = store[key]
             try:
-                store.put(key, metadata_df.loc[:, original.columns], format="table", data_columns=True)
+                store.put(
+                    key,
+                    metadata_df.loc[:, original.columns],
+                    format="table",
+                    data_columns=True,
+                )
             except Exception:
                 store.put(key, original, format="table", data_columns=True)
                 raise
@@ -640,8 +675,11 @@ class App(QMainWindow):
     def delete_empty_categories(self, metadata_df):
         """Remove unused numbered categories; preserve built-in category/view entries."""
         occupied = set(metadata_df["category"].dropna())
-        empty = [number for number, *_ in (self.get_categories() or [])
-                 if 1 <= number <= 9 and number not in occupied]
+        empty = [
+            number
+            for number, *_ in (self.get_categories() or [])
+            if 1 <= number <= 9 and number not in occupied
+        ]
         self.delete_categories(empty, metadata_df)
         return empty
 
@@ -804,16 +842,24 @@ class App(QMainWindow):
                     self.plot1.write_settings_to_hdf(working_path)
                     if include_peaks:
                         source = getattr(self, f"plot{self.current_tab}")
-                        peak_name = getattr(source, "peak_df_name", None) or "peak_df_tab4"
+                        peak_name = (
+                            getattr(source, "peak_df_name", None) or "peak_df_tab4"
+                        )
                         if self.save_peak_df(name=peak_name, _staged=True) is False:
                             raise OSError("Peak data could not be saved.")
                     with pd.HDFStore(working_path, mode="a") as store:
                         plot = getattr(self, f"plot{self.current_tab}", None)
-                        df = getattr(plot, "metadata_df", None) if self.current_tab else None
+                        df = (
+                            getattr(plot, "metadata_df", None)
+                            if self.current_tab
+                            else None
+                        )
                         if df is not None:
                             store.put(
-                                "/trace_metadata/trace_metadata_table", df,
-                                format="table", data_columns=True,
+                                "/trace_metadata/trace_metadata_table",
+                                df,
+                                format="table",
+                                data_columns=True,
                             )
                 finally:
                     self.hdf_filepath = original_path
@@ -853,7 +899,9 @@ class App(QMainWindow):
             if not getattr(self, "_closing_after_clustering", False):
                 self._closing_after_clustering = True
                 plot2.cancel_clustering()
-                plot2.clustering_progress.setLabelText("Finishing clustering before closing...")
+                plot2.clustering_progress.setLabelText(
+                    "Finishing clustering before closing..."
+                )
                 plot2.clustering_progress.setCancelButton(None)
                 plot2.clustering_progress.show()
                 plot2.clustering_thread.finished.connect(self._close_after_clustering)
