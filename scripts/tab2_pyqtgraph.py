@@ -2,11 +2,13 @@ import sys
 import os
 import datetime
 import importlib.util
+import json
 import numpy as np
 import pandas as pd
 import tables as tb
 from sklearn.decomposition import PCA
-from sklearn.manifold import TSNE
+from sklearn.manifold import Isomap, TSNE
+from sklearn.cluster import DBSCAN, HDBSCAN, KMeans
 from PyQt6.QtWidgets import (
     QInputDialog,
     QFileDialog,
@@ -24,6 +26,8 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QSplitter,
     QProgressDialog,
+    QSpinBox,
+    QSizePolicy,
 )
 from PyQt6.QtGui import QFont, QColor, QPen, QBrush
 from PyQt6.QtCore import (
@@ -32,6 +36,7 @@ from PyQt6.QtCore import (
     pyqtSlot,
     QObject,
     QThread,
+    QTimer,
     QPointF,
     QRectF,
     QPoint,
@@ -46,7 +51,7 @@ from shapely.geometry import Point
 
 def available_embedding_methods():
     """Return embedding methods in preferred order for installed packages."""
-    methods = ["t-SNE", "PCA"]
+    methods = ["t-SNE", "Isomap", "PCA"]
     if importlib.util.find_spec("phate") is not None:
         methods.insert(0, "PHATE")
     return methods
@@ -74,6 +79,67 @@ class EmbeddingWorker(QObject):
                 self.finished.emit(None)
             else:
                 self.failed.emit(str(exc))
+
+
+class ClusteringWorker(QObject):
+    """Fit the displayed coordinates without blocking event review."""
+
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, estimator, data):
+        super().__init__()
+        self.estimator = estimator
+        self.data = data
+        self.cancelled = False
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            labels = self.estimator.fit_predict(self.data)
+            self.finished.emit(None if self.cancelled else labels)
+        except Exception as exc:
+            if self.cancelled:
+                self.finished.emit(None)
+            else:
+                self.failed.emit(str(exc))
+
+
+def clustering_category_plan(labels, method, slots, category_cap):
+    """Map clusters to available category numbers, reserving the last for noise."""
+    labels = np.asarray(labels)
+    if labels.ndim != 1 or not np.issubdtype(labels.dtype, np.integer):
+        raise ValueError("Clustering must return one integer label per event.")
+    if not 1 <= category_cap <= len(slots):
+        raise ValueError("The category limit exceeds the available category slots.")
+    clusters, counts = np.unique(labels[labels >= 0], return_counts=True)
+    names = {}
+    prefix = method.lower()
+    if method in ("DBSCAN", "HDBSCAN"):
+        # Retain the largest groups, with deterministic ordering for equal sizes.
+        order = np.lexsort((clusters, -counts))
+        clusters = clusters[order][:category_cap - 1]
+        assigned = np.full(len(labels), slots[-1], dtype=int)
+        names[slots[-1]] = f"{prefix}_trash"
+    elif method == "KMeans":
+        if (labels < 0).any() or len(clusters) > category_cap:
+            raise ValueError("KMeans returned more clusters than the category limit.")
+        assigned = np.empty(len(labels), dtype=int)
+    else:
+        raise ValueError(f"Unknown clustering method: {method}")
+    for number, (cluster, category) in enumerate(zip(clusters, slots), 1):
+        assigned[labels == cluster] = category
+        names[category] = f"{prefix}_{number}"
+    return assigned, names
+
+
+def normalize_clustering_coordinates(coordinates):
+    """Scale each included axis to 0–1, mapping constant axes to zero."""
+    coordinates = np.asarray(coordinates, dtype=float)
+    minimum = coordinates.min(axis=0)
+    span = coordinates.max(axis=0) - minimum
+    return np.divide(coordinates - minimum, span,
+                     out=np.zeros_like(coordinates), where=span > 0)
 
 
 class CustomViewBox(pg.ViewBox):
@@ -347,7 +413,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.markersize = 5
         self.scatterplots = []
 
-        # Mouse interaction modes: 0=Normal, 1=Lasso, 2=Click single points
+        # Mouse modes: 0=navigation, 1=multi-event, 2=single-event selection
         self.interaction_mode = 0
 
         # Create the main layout
@@ -400,14 +466,14 @@ class TraceVisualizerPyQtGraph(QWidget):
         """
         Set up the UI components for the main window (PyQt6 version):
         - Left side: large scatter plot + dimension selectors
-        - Right side: top row with categories, controls, and t-SNE parameters
+        - Right side: controls, categories, and dimensionality reduction
                     bottom row for trace plot + max traces text field + Reset View button
         """
 
         # Create a splitter for left (scatter plot) and right (controls + trace)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setStretchFactor(0, 15)  # left side - make wider
-        self.splitter.setStretchFactor(1, 0)  # right side
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
         self.main_layout.addWidget(self.splitter)
 
         # =========================================================================
@@ -461,12 +527,15 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.right_layout = QVBoxLayout(self.right_widget)
 
         # -------------------------------------------------------------------------
-        # TOP ROW: Horizontal layout (Categories, Controls, t-SNE)
+        # TOP ROW: Controls, Categories, Dimensionality Reduction
         # -------------------------------------------------------------------------
         self.top_right_layout = QHBoxLayout()
+        self.top_right_layout.setSpacing(8)
+        self.top_right_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # ~~~~~~ Categories Group ~~~~~~
         self.categories_group = QGroupBox("Categories")
+        self.categories_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.categories_layout = QVBoxLayout(self.categories_group)
 
         self.categories_scroll = QWidget()
@@ -477,22 +546,29 @@ class TraceVisualizerPyQtGraph(QWidget):
         # Category checkboxes get added dynamically to categories_scroll_layout
         self.categories_layout.addWidget(self.categories_scroll)
         # Add Categories group to the top row
-        self.top_right_layout.addWidget(self.categories_group)
+        self.categories_group.setMinimumWidth(250)
+        self.categories_group.setMaximumWidth(320)
 
         # ~~~~~~ Controls Group ~~~~~~
         self.controls_group = QGroupBox("Controls")
-        self.controls_group.setMaximumWidth(160)
+        self.controls_group.setMaximumWidth(260)
+        self.controls_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         controls_layout = QVBoxLayout(self.controls_group)
+        controls_layout.setSpacing(6)
+        controls_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        # Selection mode label
+        # Interaction mode label
         self.lasso_mode_label = QLabel(
-            "Cycle between Normal/\nLasso-multi-select/\nClick-single-select\n(press F):"
+            "Interaction mode (F):"
+        )
+        self.lasso_mode_label.setToolTip(
+            "Press F to cycle through navigation, multi-event selection and single-event selection."
         )
         self.lasso_mode_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         controls_layout.addWidget(self.lasso_mode_label)
 
-        # Mode selection button (cycles through Normal/Lasso/Click)
-        self.btn_lasso = QPushButton("Normal")
+        # Mode selection button (cycles through navigation/multi/single selection)
+        self.btn_lasso = QPushButton("Navigation")
         self.btn_lasso.setCheckable(False)  # Not checkable anymore
         self.btn_lasso.setStyleSheet(
             "background-color: lightblue; color: black;"
@@ -507,6 +583,8 @@ class TraceVisualizerPyQtGraph(QWidget):
         # Zoom/Pan sub-group
         self.zoom_group = QGroupBox("Zoom/Pan")
         zoom_layout = QGridLayout(self.zoom_group)
+        zoom_layout.setContentsMargins(6, 6, 6, 6)
+        zoom_layout.setSpacing(4)
 
         self.btn_pan_up = QPushButton("↑")
         self.btn_pan_up.clicked.connect(self.pan_up)
@@ -532,35 +610,34 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.btn_pan_right.clicked.connect(self.pan_right)
         zoom_layout.addWidget(self.btn_pan_right, 1, 2)
 
-        # REMOVE reset_view button here; we place it at bottom instead
-
-        controls_layout.addWidget(self.zoom_group)
-
-        self.btn_show_additional_controls = QPushButton("Show Additional Controls")
+        self.btn_show_additional_controls = QPushButton("Show key controls")
         self.btn_show_additional_controls.clicked.connect(self.show_additional_controls)
-        controls_layout.addWidget(self.btn_show_additional_controls)
-
-        # (3) Reset view button at the bottom
         self.btn_reset_view = QPushButton("Reset view (r)")
         self.btn_reset_view.clicked.connect(self.set_axes)
-        # Add with optional alignment (e.g. center):
-        controls_layout.addWidget(self.btn_reset_view, 0, Qt.AlignmentFlag.AlignLeft)
-        self.top_right_layout.addWidget(self.controls_group)
+        view_buttons_layout = QHBoxLayout()
+        view_buttons_layout.setSpacing(4)
+        view_buttons_layout.addWidget(self.btn_reset_view)
+        view_buttons_layout.addWidget(self.btn_show_additional_controls)
+        self.top_right_layout.addWidget(self.controls_group, 0, Qt.AlignmentFlag.AlignTop)
+        self.top_right_layout.addWidget(self.categories_group, 0, Qt.AlignmentFlag.AlignTop)
 
-        # ~~~~~~ Dimensionality reduction + marker-size controls ~~~~~~
+        # ~~~~~~ Dimensionality reduction + clustering dialog button ~~~~~~
         self.col_3_layout = QVBoxLayout()
 
         self.tsne_group = QGroupBox("Dimensionality Reduction")
-        self.tsne_group.setMaximumWidth(190)
+        self.tsne_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.tsne_group.setMaximumWidth(300)
         tsne_layout = QVBoxLayout(self.tsne_group)
 
         self.embedding_method_combo = QComboBox()
         self.embedding_method_combo.addItems(available_embedding_methods())
+        self.embedding_method_combo.setCurrentText("t-SNE")
         tsne_layout.addWidget(self.embedding_method_combo)
 
         dimensions_layout = QHBoxLayout()
         dimensions_layout.addWidget(QLabel("Number of dimensions:"))
         self.embedding_dimensions_box = QLineEdit("2")
+        self.embedding_dimensions_box.setMaximumWidth(70)
         dimensions_layout.addWidget(self.embedding_dimensions_box)
         tsne_layout.addLayout(dimensions_layout)
 
@@ -588,6 +665,8 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.pertext_label,
         ]
         self.embedding_parameter_boxes = [self.lrbox, self.eebox, self.perbox]
+        for box in self.embedding_parameter_boxes:
+            box.setMaximumWidth(70)
 
         # Category filtering applies to every method.
         self.selected_only_check = QCheckBox("only selected categories")
@@ -627,7 +706,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         )
         tsne_layout.addWidget(self.btn_parameter_explanation)
 
-        self.btn_run_method = QPushButton("Run PHATE")
+        self.btn_run_method = QPushButton("Run t-SNE")
         self.btn_run_method.clicked.connect(self.run_embedding)
         tsne_layout.addWidget(self.btn_run_method)
         self.embedding_method_combo.currentTextChanged.connect(
@@ -638,23 +717,30 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.col_3_layout.addWidget(self.tsne_group)
 
         # Marker size controls
-        marker_size_box = QGroupBox("Marker Size")
-        marker_size_layout = QHBoxLayout(marker_size_box)
-        marker_size_layout.setContentsMargins(4, 2, 4, 2)
+        marker_size_layout = QHBoxLayout()
         marker_size_layout.setSpacing(3)
         self.btn_marker_decrease = QPushButton("-")
         self.btn_marker_decrease.setMaximumWidth(45)
         self.btn_marker_decrease.clicked.connect(self.decrease_marker_size)
         marker_size_layout.addWidget(self.btn_marker_decrease)
+        marker_size_layout.addWidget(QLabel("Marker size"), 0, Qt.AlignmentFlag.AlignCenter)
 
         self.btn_marker_increase = QPushButton("+")
         self.btn_marker_increase.setMaximumWidth(45)
         self.btn_marker_increase.clicked.connect(self.increase_marker_size)
         marker_size_layout.addWidget(self.btn_marker_increase)
-        self.col_3_layout.addWidget(marker_size_box)
+        controls_layout.addLayout(marker_size_layout)
+        controls_layout.addLayout(view_buttons_layout)
+        controls_layout.addWidget(self.zoom_group)
 
         self.top_right_layout.addLayout(self.col_3_layout)
-        # Add the top layout (Categories + Controls + t-SNE) to the right panel
+        self.setup_clustering_controls()
+        self.btn_open_clustering = QPushButton("Clustering")
+        self.btn_open_clustering.clicked.connect(self.open_clustering_dialog)
+        self.col_3_layout.addWidget(self.btn_open_clustering)
+        self.col_3_layout.addStretch()
+        self.top_right_layout.addStretch(1)
+        # Add the top controls to the right panel.
         self.right_layout.addLayout(self.top_right_layout)
 
         # -------------------------------------------------------------------------
@@ -663,38 +749,40 @@ class TraceVisualizerPyQtGraph(QWidget):
         bottom_layout = QVBoxLayout()
 
         # (1) Horizontal layout for max-traces label/field
-        max_traces_layout = QHBoxLayout()
+        max_traces_layout = QGridLayout()
         self.max_traces_label = QLabel(
-            "Number of maximum plotted traces\n(increasing slows selection):"
+            "Number of maximum plotted events\n(increasing slows selection):"
         )
-        max_traces_layout.addWidget(self.max_traces_label)
+        max_traces_layout.addWidget(self.max_traces_label, 0, 0)
         self.max_traces_box = QLineEdit("100")
-        max_traces_layout.addWidget(self.max_traces_box)
+        self.max_traces_box.setMaximumWidth(70)
+        max_traces_layout.addWidget(self.max_traces_box, 0, 1)
         # Trace-speedup controls
-        plot_speedup_layout = QHBoxLayout()
-        self.plotspeeduptext_label = QLabel("Trace speedup:")
-        max_traces_layout.addWidget(self.plotspeeduptext_label)
+        self.plotspeeduptext_label = QLabel("Event plot speedup:")
+        max_traces_layout.addWidget(self.plotspeeduptext_label, 0, 2)
         self.plotspeedupbox = QLineEdit("10")
-        max_traces_layout.addWidget(self.plotspeedupbox)
+        self.plotspeedupbox.setMaximumWidth(70)
+        max_traces_layout.addWidget(self.plotspeedupbox, 0, 3)
 
         # Trace type dropdown
-        self.trace_type_label = QLabel("Trace type:")
-        max_traces_layout.addWidget(self.trace_type_label)
+        self.trace_type_label = QLabel("Event data:")
+        max_traces_layout.addWidget(self.trace_type_label, 1, 0)
         self.trace_type_combo = QComboBox()
-        self.trace_type_combo.addItem("No processed traces available")
+        self.trace_type_combo.addItem("No processed events available")
         self.trace_type_combo.currentTextChanged.connect(self.on_trace_type_changed)
-        max_traces_layout.addWidget(self.trace_type_combo)
+        self.trace_type_combo.setMinimumContentsLength(15)
+        self.trace_type_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        max_traces_layout.addWidget(self.trace_type_combo, 1, 1)
 
         # Length cutoff for trace plot
         self.length_cutoff_label = QLabel("Length cutoff plot:")
-        max_traces_layout.addWidget(self.length_cutoff_label)
+        max_traces_layout.addWidget(self.length_cutoff_label, 1, 2)
         # Default to 0.5 * threshold (assume threshold around 1000, so default 500)
         default_cutoff = int(getattr(self.parent.plot1, "threshold", 1500) * 0.6)
         self.length_cutoff_box = QLineEdit(str(default_cutoff))
         self.length_cutoff_box.textChanged.connect(self.on_length_cutoff_changed)
-        max_traces_layout.addWidget(self.length_cutoff_box)
-
-        controls_layout.addLayout(plot_speedup_layout)
+        self.length_cutoff_box.setMaximumWidth(70)
+        max_traces_layout.addWidget(self.length_cutoff_box, 1, 3)
 
         bottom_layout.addLayout(max_traces_layout)
 
@@ -703,7 +791,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.trace_view_widget.setBackground("w")
         self.trace_view_widget.setAntialiasing(True)
         self.trace_view_item = self.trace_view_widget.getPlotItem()
-        self.trace_view_item.setTitle("Selected Traces")
+        self.trace_view_item.setTitle("Selected Events")
 
         # Configure trace plot axes for black text and inside ticks
         self.trace_view_item.getAxis("left").setPen("k")
@@ -719,10 +807,13 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         bottom_layout.addWidget(self.trace_view_widget, 1)
 
-        self.right_layout.addLayout(bottom_layout)
+        self.right_layout.addLayout(bottom_layout, 1)
 
         # Put the right widget in the splitter
         self.splitter.addWidget(self.right_widget)
+        self.left_widget.setMinimumWidth(250)
+        self.right_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.splitter.setSizes([1000, 1000])
 
         # =========================================================================
         # LASSO & INTERACTIONS
@@ -761,6 +852,16 @@ class TraceVisualizerPyQtGraph(QWidget):
             vb.menu = pg.ViewBoxMenu(vb)
             vb.menu.setEnabled(True)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_initial_split_applied", False):
+            self._initial_split_applied = True
+            QTimer.singleShot(0, self._set_initial_split)
+
+    def _set_initial_split(self):
+        half = max(1, (self.splitter.width() - self.splitter.handleWidth()) // 2)
+        self.splitter.setSizes([half, half])
+
     def initial_init(self):
         """
         Loads the DataFrame, sets up the checkboxes from program_attributes/active_categories,
@@ -779,8 +880,8 @@ class TraceVisualizerPyQtGraph(QWidget):
 
             self.refresh_trace_type_combo(initialize=True)
             selected_trace_type = self.trace_type_combo.currentText()
-            if selected_trace_type == "No processed traces available":
-                self.warning("No 2D trace arrays found in the HDF file.")
+            if selected_trace_type == "No processed events available":
+                self.warning("No 2D event arrays found in the HDF file.")
                 self.initialized = False
                 return
             self.traces = self.parent.load_processed_traces(
@@ -823,7 +924,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             # 4) Setup the scatter plots, etc.
             self.update_scatterface(setaxes=True)
             self.scatter_plot_item.setTitle(
-                f"2D Representation of All Traces (n={len(self.traces)})"
+                f"2D Representation of All Events (n={len(self.traces)})"
             )
             self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
             self.initialized = True
@@ -852,8 +953,8 @@ class TraceVisualizerPyQtGraph(QWidget):
             return
         self.refresh_trace_type_combo()
         selected_trace_type = self.trace_type_combo.currentText()
-        if selected_trace_type == "No processed traces available":
-            self.warning("No 2D trace arrays found in the HDF file.")
+        if selected_trace_type == "No processed events available":
+            self.warning("No 2D event arrays found in the HDF file.")
             return
         self.traces = self.parent.load_processed_traces(trace_type=selected_trace_type)
         print(self.labeldim1, self.labeldim2)
@@ -925,11 +1026,14 @@ class TraceVisualizerPyQtGraph(QWidget):
     def init_checkboxes(self):
         """
         Create checkboxes for each category from HDF attributes
-        Arrange them in a 2-column layout
+        Arrange them in one column with readable names.
         """
         # Clear existing checkboxes
-        for i in reversed(range(self.categories_scroll_layout.count())):
-            self.categories_scroll_layout.itemAt(i).widget().deleteLater()
+        while self.categories_scroll_layout.count():
+            item = self.categories_scroll_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
 
         self.checkboxes = []
 
@@ -939,7 +1043,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.warning("No categories found in HDF.")
             return
 
-        # Create a grid layout for 2-column arrangement
+        # One category per row, with its colour indicator beside its name.
         category_grid = QGridLayout()
         category_grid.setHorizontalSpacing(10)
         category_grid.setVerticalSpacing(5)
@@ -948,7 +1052,9 @@ class TraceVisualizerPyQtGraph(QWidget):
         for idx, [cat_id, disp_name, is_active] in enumerate(cat_list):
             # Create checkbox
             checkbox = QCheckBox(disp_name)
-            checkbox.setChecked(is_active)
+            checkbox.setProperty("category_name", disp_name)
+            checkbox.setToolTip(disp_name)
+            checkbox.setChecked(bool(is_active))
             checkbox.stateChanged.connect(
                 lambda state, c=cat_id: self.checkbox_handler(c, state)
             )
@@ -986,9 +1092,9 @@ class TraceVisualizerPyQtGraph(QWidget):
             container = QWidget()
             container.setLayout(indicator_layout)
 
-            # Calculate grid position (2 columns)
+            # Keep every category in the same column.
             row = idx
-            category_grid.addWidget(container, row, 1)
+            category_grid.addWidget(container, row, 0)
 
             # Store checkbox
             self.checkboxes.append((cat_id, checkbox))
@@ -1011,14 +1117,11 @@ class TraceVisualizerPyQtGraph(QWidget):
             cat_count = (self.metadata_df["category"] == cat_id).sum()
 
             # Update checkbox text
-            current_text = checkbox.text()
-            if " (n=" in current_text:
-                base_text = current_text.split(" (n=")[0]
-            else:
-                base_text = current_text
-            if len(base_text) > 10:
-                base_text = base_text[:10] + ".."
+            base_text = checkbox.property("category_name") or checkbox.text().split(" (n=")[0]
+            if len(base_text) > 20:
+                base_text = base_text[:20] + "…"
             checkbox.setText(f"{base_text} (n={cat_count})")
+        self.update_clustering_capacity()
 
     def checkbox_handler(self, cat_id, state):
         """
@@ -1092,9 +1195,9 @@ class TraceVisualizerPyQtGraph(QWidget):
     def toggle_interaction_mode(self):
         """
         Cycle through three interaction modes:
-        0 = Normal (pan/zoom/right-click menu)
-        1 = Lasso selection
-        2 = Click single points
+        0 = Navigation (pan/zoom/right-click menu)
+        1 = Multi-event selection
+        2 = Single-event selection
         """
         # Clear selected points and regions when switching modes
         self.parent.selected = []
@@ -1117,7 +1220,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             # Normal mode - standard navigation
             self.lasso.set_active(False)
             self.lasso.is_selecting = False
-            self.btn_lasso.setText("Normal")
+            self.btn_lasso.setText("Navigation")
             self.btn_lasso.setStyleSheet("background-color: lightblue; color: black;")
 
             # Restore default cursor
@@ -1134,7 +1237,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         elif self.interaction_mode == 1:
             # Lasso selection mode
             self.lasso.set_active(True)
-            self.btn_lasso.setText("Lasso")
+            self.btn_lasso.setText("Multi-event selection")
             self.btn_lasso.setStyleSheet("background-color: lightgreen; color: black;")
 
             # Change cursor to indicate drawing mode
@@ -1151,7 +1254,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             # Click single points mode
             self.lasso.set_active(False)
             self.lasso.is_selecting = False
-            self.btn_lasso.setText("Click single points")
+            self.btn_lasso.setText("Single-event selection")
             self.btn_lasso.setStyleSheet("background-color: lightyellow; color: black;")
 
             # Restore default cursor
@@ -1301,7 +1404,7 @@ class TraceVisualizerPyQtGraph(QWidget):
 
             # If no traces selected, exit early
             if not hasattr(self.parent, "selected") or not self.parent.selected:
-                self.trace_view_item.setTitle("Selected traces (n=0)")
+                self.trace_view_item.setTitle("Selected events (n=0)")
                 return
 
             # Convert to integer array once for efficiency
@@ -1324,15 +1427,15 @@ class TraceVisualizerPyQtGraph(QWidget):
 
             # Exit early if no valid indices
             if len(valid_indices) == 0:
-                self.trace_view_item.setTitle("Selected traces (n=0)")
+                self.trace_view_item.setTitle("Selected events (n=0)")
                 return
 
             # Display all traces
             display_indices = valid_indices
             if len(display_indices) == 1:
-                trace_title = f"Selected trace (n={len(valid_indices)}), index={display_indices[0]}"
+                trace_title = f"Selected event (n={len(valid_indices)}), index={display_indices[0]}"
             else:
-                trace_title = f"Selected traces (n={len(valid_indices)})"
+                trace_title = f"Selected events (n={len(valid_indices)})"
 
             # Calculate line width once
             line_width = 1
@@ -1764,7 +1867,7 @@ class TraceVisualizerPyQtGraph(QWidget):
                     self.scatter_plot_item.removeItem(label)
                 self.point_labels = []
 
-        # Toggle interaction mode with 'f' key (cycles through Normal/Lasso/Click)
+        # Cycle through navigation/multi-event/single-event modes with F.
         elif key == Qt.Key.Key_F:
             self.toggle_interaction_mode()
 
@@ -1919,6 +2022,405 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.zoom_out_x()
         self.zoom_out_y()
 
+    def setup_clustering_controls(self):
+        """Keep clustering options in a reusable dialog outside the main layout."""
+        self.clustering_dialog = QDialog(self)
+        self.clustering_dialog.setWindowTitle("Clustering")
+        self.clustering_dialog.setMinimumWidth(420)
+        dialog_layout = QVBoxLayout(self.clustering_dialog)
+        self.clustering_group = QGroupBox("Clustering")
+        dialog_layout.addWidget(self.clustering_group)
+        layout = QVBoxLayout(self.clustering_group)
+        self.clustering_method_combo = QComboBox()
+        self.clustering_method_combo.addItems(["DBSCAN", "HDBSCAN", "KMeans"])
+        self.clustering_method_combo.setCurrentText("HDBSCAN")
+        layout.addWidget(self.clustering_method_combo)
+        count_row = QHBoxLayout()
+        self.clustering_count_label = QLabel("Number of categories\n(max 9):")
+        self.clustering_count_label.setWordWrap(True)
+        count_row.addWidget(self.clustering_count_label)
+        self.clustering_count_box = QSpinBox()
+        self.clustering_count_box.setRange(1, 9)
+        self.clustering_count_box.setValue(3)
+        count_row.addWidget(self.clustering_count_box)
+        layout.addLayout(count_row)
+        parameters = QGridLayout()
+        self.clustering_parameter_labels = []
+        self.clustering_parameter_boxes = []
+        for row in range(3):
+            label, box = QLabel(), QLineEdit()
+            box.setMaximumWidth(85)
+            parameters.addWidget(label, row, 0)
+            parameters.addWidget(box, row, 1)
+            self.clustering_parameter_labels.append(label)
+            self.clustering_parameter_boxes.append(box)
+        layout.addLayout(parameters)
+        self.clustering_selected_only_check = QCheckBox("only selected categories")
+        self.clustering_selected_only_check.setChecked(True)
+        self.clustering_selected_only_check.toggled.connect(self.update_clustering_capacity)
+        layout.addWidget(self.clustering_selected_only_check)
+        self.clustering_reuse_empty_check = QCheckBox("use && delete empty categories")
+        self.clustering_reuse_empty_check.setChecked(True)
+        self.clustering_reuse_empty_check.setToolTip(
+            "Reuse empty numbered categories (1–9) and delete unused ones after clustering. "
+            "Uncheck to preserve empty category definitions."
+        )
+        self.clustering_reuse_empty_check.toggled.connect(self.update_clustering_capacity)
+        layout.addWidget(self.clustering_reuse_empty_check)
+        self.clustering_normalize_check = QCheckBox("Normalize axes")
+        self.clustering_normalize_check.setChecked(False)
+        self.clustering_normalize_check.setToolTip(
+            "Scale X and Y independently to 0–1 using the included events. "
+            "Only the clustering input changes; displayed and stored coordinates stay unchanged. "
+            "Constant axes become zero. Manual centres then use normalized coordinates."
+        )
+        layout.addWidget(self.clustering_normalize_check)
+        self.clustering_count_box.setToolTip(
+            "DBSCAN/HDBSCAN: maximum categories, including trash. "
+            "KMeans: requested number of clusters."
+        )
+        self.clustering_selected_only_check.setToolTip(
+            "Use events in the checked category boxes and fill currently empty "
+            "category numbers 1–9. Uncheck to reassign all finite plotted events using 0–9."
+        )
+        self.btn_clustering_explanation = QPushButton("Parameter explanation")
+        self.btn_clustering_explanation.clicked.connect(self.show_clustering_parameter_explanation)
+        layout.addWidget(self.btn_clustering_explanation)
+        self.btn_run_clustering = QPushButton()
+        self.btn_run_clustering.clicked.connect(self.run_clustering)
+        layout.addWidget(self.btn_run_clustering)
+        self.btn_delete_empty_categories = QPushButton("Delete empty categories")
+        self.btn_delete_empty_categories.clicked.connect(self.delete_empty_categories)
+        layout.addWidget(self.btn_delete_empty_categories)
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.clustering_dialog.close)
+        dialog_layout.addWidget(close_button)
+        self.clustering_method_combo.currentTextChanged.connect(self.on_clustering_method_changed)
+        self.on_clustering_method_changed(self.clustering_method_combo.currentText())
+
+    def open_clustering_dialog(self):
+        self.update_clustering_capacity()
+        self.clustering_dialog.show()
+        self.clustering_dialog.raise_()
+        self.clustering_dialog.activateWindow()
+
+    def delete_empty_categories(self):
+        if self.clustering_is_running() or self.embedding_is_running():
+            self.warning("Wait for clustering or dimensionality reduction to finish.")
+            return
+        try:
+            self.parent.delete_empty_categories(self.metadata_df)
+            self.init_checkboxes()
+        except Exception as exc:
+            self.warning(f"Could not delete empty categories: {exc}")
+
+    def clustering_slots(self):
+        """Empty numbered categories can be reused without moving other events."""
+        if not self.clustering_selected_only_check.isChecked():
+            return list(range(10))
+        metadata = getattr(self, "metadata_df", None)
+        occupied = set(metadata["category"].dropna()) if metadata is not None else set()
+        if not self.clustering_reuse_empty_check.isChecked() and self.parent.hdf_filepath:
+            occupied.update(number for number, *_ in (self.parent.get_categories() or []))
+        return [number for number in range(1, 10) if number not in occupied]
+
+    def update_clustering_capacity(self, *_args):
+        if not hasattr(self, "clustering_count_box"):
+            return
+        maximum = len(self.clustering_slots())
+        self.clustering_count_label.setText(f"Number of categories\n(max {maximum}):")
+        self.clustering_count_box.setRange(1 if maximum else 0, maximum)
+        self.clustering_count_box.setEnabled(maximum > 0)
+        self.btn_run_clustering.setEnabled(
+            maximum > 0 and not self.clustering_is_running() and not self.embedding_is_running()
+        )
+
+    def on_clustering_method_changed(self, method):
+        parameters = {
+            "DBSCAN": [("eps:", "0.5"), ("min_samples:", "5"), ("metric:", "euclidean")],
+            "HDBSCAN": [("min_cluster_size:", "5"), ("min_samples:", "None"), ("Selection method:", "eom")],
+            "KMeans": [("init:", "k-means++"), ("n_init:", "10"), ("max_iter:", "300")],
+        }
+        for label, box, (text, default) in zip(
+            self.clustering_parameter_labels, self.clustering_parameter_boxes, parameters[method]
+        ):
+            label.setText(text)
+            box.setText(default)
+        self.btn_run_clustering.setText(f"Run {method}")
+        self.update_clustering_capacity()
+
+    def show_clustering_parameter_explanation(self):
+        method = self.clustering_method_combo.currentText()
+        explanations = {
+            "DBSCAN": (
+                "eps\nNeighbourhood radius in the current X/Y coordinate units. "
+                "This is the main control: increasing it connects more points. Must be above zero.\n\n"
+                "min_samples\nMinimum neighbourhood population, including the point itself. "
+                "Larger values require denser groups and usually leave more noise. Positive integer.\n\n"
+                "metric\nDistance measure, usually euclidean. Alternatives include manhattan "
+                "and chebyshev. Precomputed distances are unavailable for plotted coordinates."
+            ),
+            "HDBSCAN": (
+                "min_cluster_size\nSmallest group considered a cluster. Smaller groups become "
+                "noise. Integer of at least 2.\n\n"
+                "min_samples\nControls density conservatism. Larger values usually classify "
+                "more points as noise. Positive integer, or None to use min_cluster_size.\n\n"
+                "cluster_selection_method\neom favours persistent groups; leaf extracts "
+                "finer groups from the hierarchy."
+            ),
+            "KMeans": (
+                "init\nk-means++ spreads initial centres across the data; random selects "
+                "starting events randomly. Manual centres can be entered as [[x, y], ...], "
+                "one centre per requested category, with n_init set to 1 or auto.\n\n"
+                "n_init\nNumber of restarts; the best fit is kept. More restarts improve "
+                "stability. Positive integer or auto. Default 10.\n\n"
+                "max_iter\nMaximum iterations per restart. Positive integer. Default 300."
+            ),
+        }
+        common = (
+            "\n\nClustering uses the two currently selected plot axes. Normalize axes "
+            "scales each axis independently to 0–1 using only included events; constant "
+            "axes become zero. This affects only the clustering input; displayed and stored "
+            "coordinates stay unchanged. Manual centres must then use normalized coordinates. "
+            "Events without finite X/Y coordinates keep their assignments.\n\n"
+            "Only selected categories uses the checked category boxes and currently empty "
+            "numbers 1–9. Otherwise, all finite events are reassigned using numbers 0–9.\n\n"
+            "For DBSCAN/HDBSCAN, the category cap includes trash. The last available number "
+            "is reserved for noise and excess clusters; the largest clusters are kept. "
+            "KMeans uses the requested number of clusters.\n\n"
+            "Use & delete empty categories reuses empty numbers 1–9 and removes unused "
+            "numbered categories after clustering. The separate cleanup button removes "
+            "empty numbered categories immediately. Built-in entries are preserved."
+        )
+        QMessageBox.information(self, f"{method} parameter explanation", explanations[method] + common)
+
+    def build_clustering_estimator(self, method, category_count, event_count):
+        first, second, third = [box.text().strip() for box in self.clustering_parameter_boxes]
+        if method == "DBSCAN":
+            eps, min_samples = float(first), int(second)
+            if not np.isfinite(eps) or eps <= 0 or min_samples < 1:
+                raise ValueError("eps must be finite and positive; min_samples must be a positive integer.")
+            if not third or third == "precomputed":
+                raise ValueError("Choose a distance metric for X/Y coordinates, such as euclidean.")
+            return DBSCAN(eps=eps, min_samples=min_samples, metric=third)
+        if method == "HDBSCAN":
+            min_cluster_size = int(first)
+            min_samples = None if second.lower() == "none" else int(second)
+            if min_cluster_size < 2 or (min_samples is not None and min_samples < 1):
+                raise ValueError("min_cluster_size must be at least 2; min_samples must be positive or None.")
+            if min_samples is not None and min_samples > event_count:
+                raise ValueError("min_samples cannot exceed the number of included events.")
+            if third not in ("eom", "leaf"):
+                raise ValueError("cluster_selection_method must be eom or leaf.")
+            return HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples,
+                           cluster_selection_method=third)
+        if method == "KMeans":
+            if category_count > event_count:
+                raise ValueError("The number of clusters cannot exceed the number of included events.")
+            n_init = "auto" if second.lower() == "auto" else int(second)
+            max_iter = int(third)
+            if (n_init != "auto" and n_init < 1) or max_iter < 1:
+                raise ValueError("n_init must be positive or auto; max_iter must be positive.")
+            init = first
+            if first not in ("k-means++", "random"):
+                try:
+                    init = np.asarray(json.loads(first), dtype=float)
+                except (ValueError, TypeError) as exc:
+                    raise ValueError("init must be k-means++, random, or a list of [x, y] centres.") from exc
+                if init.shape != (category_count, 2) or not np.isfinite(init).all():
+                    raise ValueError("Provide one finite [x, y] centre per requested category.")
+                if n_init not in (1, "auto"):
+                    raise ValueError("Use n_init = 1 or auto with manual centres.")
+            return KMeans(n_clusters=category_count, init=init, n_init=n_init,
+                          max_iter=max_iter, random_state=0)
+        raise ValueError(f"Unknown clustering method: {method}")
+
+    def run_clustering(self):
+        """Cluster the current two displayed axes and only the requested events."""
+        if self.clustering_is_running() or self.embedding_is_running():
+            self.warning("Wait for the current clustering or dimensionality reduction to finish.")
+            return
+        method = self.clustering_method_combo.currentText()
+        try:
+            coordinates = np.column_stack((self.dataset_lowdim1, self.dataset_lowdim2)).astype(float)
+            if coordinates.shape != (len(self.metadata_df), 2):
+                raise ValueError("The displayed coordinates and event metadata must have matching rows.")
+            selected_only = self.clustering_selected_only_check.isChecked()
+            selected_categories = [number for number, box in self.checkboxes if box.isChecked()]
+            scope = (self.metadata_df["category"].isin(selected_categories).to_numpy()
+                     if selected_only else np.ones(len(coordinates), dtype=bool))
+            included = scope & np.isfinite(coordinates).all(axis=1)
+            if not included.any():
+                raise ValueError("No included events have finite coordinates on both current axes.")
+            slots = self.clustering_slots()
+            count = self.clustering_count_box.value()
+            if not 1 <= count <= len(slots):
+                raise ValueError("No free categories are available, or the requested limit is too large.")
+            estimator = self.build_clustering_estimator(method, count, int(included.sum()))
+        except (AttributeError, TypeError, ValueError) as exc:
+            self.warning(f"Invalid {method} settings: {exc}")
+            return
+        if not selected_only:
+            existing = {number for number, *_ in self.parent.get_categories()}
+            occupied = set(self.metadata_df["category"].dropna())
+            if (existing | occupied) & set(range(1, 10)):
+                reply = QMessageBox.question(
+                    self, "Override previous assignments?",
+                    "Categories 1–9 already exist. Clustering all events will override "
+                    "their previous assignments and reuse category numbers 0–9.\n\nContinue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+        excluded = int((scope & ~included).sum())
+        message = f"Running {method} on the current 2D representation..."
+        if excluded:
+            message += f"\nKeeping assignments for {excluded} event(s) without finite coordinates."
+        self.clustering_progress = QProgressDialog(message, "Cancel", 0, 0, self)
+        self.clustering_progress.setWindowTitle(f"Running {method}...")
+        self.clustering_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.clustering_progress.setAutoClose(False)
+        self.clustering_progress.setAutoReset(False)
+        self.pending_clustering = {
+            "method": method, "included": included.copy(), "slots": slots, "count": count,
+            "index": self.metadata_df.index.copy(), "categories": self.metadata_df["category"].copy(),
+            "coordinates": coordinates.copy(), "axes": (self.labeldim1, self.labeldim2),
+            "path": self.parent.hdf_filepath,
+            "delete_empty": self.clustering_reuse_empty_check.isChecked(),
+        }
+        self.clustering_thread = QThread(self)
+        clustering_input = coordinates[included].copy()
+        if self.clustering_normalize_check.isChecked():
+            clustering_input = normalize_clustering_coordinates(clustering_input)
+        self.clustering_worker = ClusteringWorker(estimator, clustering_input)
+        self.clustering_worker.moveToThread(self.clustering_thread)
+        self.clustering_thread.started.connect(self.clustering_worker.run)
+        self.clustering_worker.finished.connect(self.clustering_finished)
+        self.clustering_worker.failed.connect(self.clustering_failed)
+        self.clustering_progress.canceled.connect(self.cancel_clustering)
+        self.clustering_thread.finished.connect(self.clustering_worker.deleteLater)
+        self.clustering_thread.finished.connect(self.clustering_thread_stopped)
+        self.btn_run_clustering.setEnabled(False)
+        self.btn_run_method.setEnabled(False)
+        self.clustering_progress.show()
+        self.clustering_thread.start()
+
+    def clustering_is_running(self):
+        thread = getattr(self, "clustering_thread", None)
+        if thread is None:
+            return False
+        try:
+            return thread.isRunning()
+        except RuntimeError:
+            self.clustering_thread = None
+            self.clustering_worker = None
+            return False
+
+    def cancel_clustering(self):
+        worker = getattr(self, "clustering_worker", None)
+        if worker is not None:
+            worker.cancelled = True
+        progress = getattr(self, "clustering_progress", None)
+        if progress is not None:
+            progress.close()
+
+    @pyqtSlot(object)
+    def clustering_finished(self, labels):
+        try:
+            if labels is not None and not self.clustering_worker.cancelled:
+                self.apply_clustering_result(labels)
+        except Exception as exc:
+            self.warning(f"Clustering failed: {exc}")
+        finally:
+            self.finish_clustering_thread()
+
+    @pyqtSlot(str)
+    def clustering_failed(self, message):
+        try:
+            if not self.clustering_worker.cancelled:
+                self.warning(f"Clustering failed: {message}")
+        finally:
+            self.finish_clustering_thread()
+
+    def finish_clustering_thread(self):
+        self.clustering_progress.close()
+        thread = getattr(self, "clustering_thread", None)
+        if thread is not None:
+            thread.quit()
+
+    @pyqtSlot()
+    def clustering_thread_stopped(self):
+        thread = self.clustering_thread
+        self.clustering_thread = None
+        self.clustering_worker = None
+        self.pending_clustering = None
+        self.btn_run_method.setEnabled(not self.embedding_is_running())
+        self.update_clustering_capacity()
+        if thread is not None:
+            thread.deleteLater()
+
+    def apply_clustering_result(self, labels):
+        """Commit only if the source events and displayed coordinates still match."""
+        pending = self.pending_clustering
+        coordinates = np.column_stack((self.dataset_lowdim1, self.dataset_lowdim2)).astype(float)
+        if (self.parent.hdf_filepath != pending["path"] or
+                not self.metadata_df.index.equals(pending["index"]) or
+                not self.metadata_df["category"].equals(pending["categories"]) or
+                (self.labeldim1, self.labeldim2) != pending["axes"] or
+                not np.array_equal(coordinates, pending["coordinates"], equal_nan=True)):
+            raise ValueError("The events or representation changed while clustering. Run it again.")
+        labels = np.asarray(labels)
+        if labels.shape != (int(pending["included"].sum()),):
+            raise ValueError("Clustering returned the wrong number of event labels.")
+        assigned, names = clustering_category_plan(
+            labels, pending["method"], pending["slots"], pending["count"]
+        )
+        # Use the existing category groups and attributes; no clustering schema is added.
+        with tb.open_file(pending["path"], mode="r+") as hdf:
+            root = hdf.root.program_attributes.active_categories
+            previous = {}
+            try:
+                for number, name in names.items():
+                    key = f"cat_{number}"
+                    if key in root:
+                        node = root._f_get_child(key)
+                        previous[number] = (node._v_attrs.display_name, node._v_attrs.active)
+                    else:
+                        previous[number] = None
+                        node = hdf.create_group(root, key, f"Category {number}")
+                    node._v_attrs.display_name = f"{number}: {name}"
+                    node._v_attrs.active = True
+            except Exception:
+                for number, attributes in previous.items():
+                    key = f"cat_{number}"
+                    if attributes is None:
+                        if key in root:
+                            hdf.remove_node(root, key)
+                    else:
+                        node = root._f_get_child(key)
+                        node._v_attrs.display_name, node._v_attrs.active = attributes
+                raise
+        updated = self.metadata_df.copy(deep=True)
+        updated.loc[pending["included"], "category"] = assigned
+        try:
+            if pending["delete_empty"]:
+                self.parent.delete_empty_categories(updated)
+        except Exception:
+            with tb.open_file(pending["path"], mode="r+") as hdf:
+                root = hdf.root.program_attributes.active_categories
+                for number, attributes in previous.items():
+                    if attributes is None:
+                        hdf.remove_node(root, f"cat_{number}")
+                    else:
+                        node = root._f_get_child(f"cat_{number}")
+                        node._v_attrs.display_name, node._v_attrs.active = attributes
+            raise
+        self.metadata_df = updated
+        self.init_checkboxes()
+        self.update_scatterface()
+        self.update_trace()
+
     def on_embedding_method_changed(self, method):
         """Show the relevant parameters and defaults for the chosen method."""
         parameters = {
@@ -1931,6 +2433,11 @@ class TraceVisualizerPyQtGraph(QWidget):
                 ("Neighbours:", "20"),
                 ("Decay:", "10"),
                 ("Diffusion time:", "auto"),
+            ],
+            "Isomap": [
+                ("Neighbours:", "5"),
+                ("Metric:", "minkowski"),
+                ("Eigen solver:", "auto"),
             ],
         }
         show_parameters = method != "PCA"
@@ -1980,6 +2487,23 @@ class TraceVisualizerPyQtGraph(QWidget):
                 "Controls how far information flows through the data. Short times show "
                 "local detail; longer times (>10) create a smoother, simpler overall shape.\n"
                 "Options: auto or a positive whole number. Usually use auto; try 5-50 manually."
+            ),
+            "Isomap": (
+                "Neighbours\n"
+                "Sets how many nearby points are connected. Low values can reveal a "
+                "curved shape but may split it; high values make the result smoother and flatter.\n"
+                "Sensible range: 5-30. It must be lower than the number of included events.\n\n"
+                "Metric\n"
+                "Chooses how the distance between traces is measured. Changing it "
+                "changes which points are connected and can reshape the map.\n"
+                "Common options: minkowski, euclidean, manhattan, cosine and chebyshev.\n\n"
+                "Eigen solver\n"
+                "Chooses the calculation used to make the final coordinates. It "
+                "usually changes speed more than shape.\n"
+                "Options: auto, arpack or dense. Usually use auto.\n\n"
+                "Isomap preserves distances along the neighbour graph; its coordinates "
+                "are not interchangeable with PHATE coordinates. Large datasets can "
+                "require substantial memory."
             ),
             "PCA": (
                 "PCA has no extra algorithm settings in this simplified version.\n"
@@ -2031,18 +2555,20 @@ class TraceVisualizerPyQtGraph(QWidget):
         else:
             starts = pd.Series(dtype=float)
         start = starts.median()
-        if "Event duration (us)" in metadata:
-            durations = pd.to_numeric(metadata["Event duration (us)"], errors="coerce")
-        elif {"start", "stop"}.issubset(metadata.columns):
+        if {"start", "stop"}.issubset(metadata.columns):
             durations = pd.to_numeric(
                 metadata["stop"], errors="coerce"
             ) - pd.to_numeric(metadata["start"], errors="coerce")
+        elif "Event duration (us)" in metadata:
+            durations = pd.to_numeric(
+                metadata["Event duration (us)"], errors="coerce"
+            ) / misc.us_per_sample(self.parent.sample_rate_khz)
         else:
             durations = pd.Series(dtype=float)
         duration = durations.median()
 
         region_start = 0 if pd.isna(start) else max(0, int(round(start)))
-        region_width = 1 if pd.isna(duration) else max(1, int(round(0.1 * duration)))
+        region_width = 1 if pd.isna(duration) else max(1, int(round(0.15 * duration)))
         self.weighting_start_box.setText(str(region_start))
         self.weighting_width_box.setText(str(region_width))
         self.weighting_factor_box.setText("7")
@@ -2080,6 +2606,20 @@ class TraceVisualizerPyQtGraph(QWidget):
                 init="random",
                 method="exact" if dimension_count > 3 else "barnes_hut",
                 verbose=0,
+            )
+        elif method == "Isomap":
+            neighbours = int(first)
+            if not 1 <= neighbours < sample_count:
+                raise ValueError(
+                    f"Neighbours must be between 1 and {sample_count - 1}."
+                )
+            if third not in {"auto", "arpack", "dense"}:
+                raise ValueError("Eigen solver must be auto, arpack or dense.")
+            return Isomap(
+                n_components=dimension_count,
+                n_neighbors=neighbours,
+                metric=second,
+                eigen_solver=third,
             )
         elif method == "PHATE":
             neighbours = int(first)
@@ -2146,6 +2686,9 @@ class TraceVisualizerPyQtGraph(QWidget):
 
     def run_embedding(self):
         """Run the dimensionality-reduction method selected in the dropdown."""
+        if self.clustering_is_running():
+            self.warning("Wait for clustering to finish.")
+            return
         if self.embedding_is_running():
             self.warning("An embedding is already running.")
             return
@@ -2172,9 +2715,9 @@ class TraceVisualizerPyQtGraph(QWidget):
             common_row_count = min(len(data), len(category_mask))
             reply = QMessageBox.warning(
                 self,
-                "Trace/metadata mismatch",
-                "The trace and metadata row counts do not match "
-                f"({len(data)} traces, {len(category_mask)} metadata rows).\n\n"
+                "Event/metadata mismatch",
+                "The event and metadata row counts do not match "
+                f"({len(data)} events, {len(category_mask)} metadata rows).\n\n"
                 f"Continue using the first {common_row_count} matching rows? "
                 "The longer input will be truncated for this embedding only.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -2190,13 +2733,13 @@ class TraceVisualizerPyQtGraph(QWidget):
         sample_count = int(included.sum())
         if sample_count < 2:
             self.warning(
-                f"{method} needs at least two finite selected traces; "
-                f"{excluded_nonfinite} trace(s) contained NaN or infinite values."
+                f"{method} needs at least two finite selected events; "
+                f"{excluded_nonfinite} event(s) contained NaN or infinite values."
             )
             return
         if dimension_count >= sample_count:
             self.warning(
-                f"Number of dimensions must be below the {sample_count} finite traces."
+                f"Number of dimensions must be below the {sample_count} finite events."
             )
             return
         if method == "PCA" and dimension_count > data.shape[1]:
@@ -2215,12 +2758,12 @@ class TraceVisualizerPyQtGraph(QWidget):
             return
 
         exclusion_message = (
-            f"\nExcluded {excluded_nonfinite} trace(s) containing NaN/inf."
+            f"\nExcluded {excluded_nonfinite} event(s) containing NaN/inf."
             if excluded_nonfinite
             else ""
         )
         self.progress_dialog = QProgressDialog(
-            f"Running {method}. This may take a while...{exclusion_message}",
+            f"Running {method}...{exclusion_message}",
             "Cancel",
             0,
             0,
@@ -2250,6 +2793,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.btn_run_method.setEnabled(False)
         self.progress_dialog.show()
         self.embedding_thread.start()
+        self.update_clustering_capacity()
 
     def cancel_embedding(self):
         """Mark a running embedding as cancelled without blocking the GUI."""
@@ -2301,6 +2845,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.embedding_thread = None
         self.embedding_worker = None
         self.pending_embedding = None
+        self.update_clustering_capacity()
         if thread is not None:
             thread.deleteLater()
 
@@ -2425,6 +2970,9 @@ class TraceVisualizerPyQtGraph(QWidget):
         Called when the user switches away from Tab2.
         Save changes and clean up.
         """
+        self.clustering_dialog.close()
+        if self.clustering_is_running():
+            self.cancel_clustering()
         if self.embedding_is_running():
             self.cancel_embedding()
         if hasattr(self, "embedding_result"):
@@ -2433,10 +2981,11 @@ class TraceVisualizerPyQtGraph(QWidget):
         # Save the metadata DataFrame
         hf_path = self.parent.hdf_filepath
         if hf_path:
-            self.parent.save_hdf()
+            return self.parent.save_hdf()
+        return True
 
     def show_additional_controls(self, event=None):
-        text = "Additional controls: \n p: print all selected indices. \n Esc: clear highlighted areas \n w: zoom in y \n s: zoom out y \n d: zoom in x \n a: zoom out x"
+        text = "Key controls: \n p: print all selected indices. \n Esc: clear highlighted areas \n w: zoom in y \n s: zoom out y \n d: zoom in x \n a: zoom out x"
 
         self.warning(text)
 
@@ -2467,7 +3016,7 @@ class TraceVisualizerPyQtGraph(QWidget):
                 else:
                     self.trace_type_combo.setCurrentIndex(0)
         else:
-            self.trace_type_combo.addItem("No processed traces available")
+            self.trace_type_combo.addItem("No processed events available")
         self.trace_type_combo.blockSignals(False)
 
     def on_trace_type_changed(self, trace_type):
@@ -2476,7 +3025,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         Reloads the selected 2D array directly by label.
         """
         try:
-            if trace_type == "No processed traces available":
+            if trace_type == "No processed events available":
                 return
             self.traces = self.parent.load_processed_traces(trace_type=trace_type)
             print(f"Loaded trace type: {trace_type}")

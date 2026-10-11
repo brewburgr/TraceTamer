@@ -138,7 +138,7 @@ class SingleEventViewer(QWidget):
             # Ensure we have the latest data from parent
             self._sync_with_parent()
 
-        self.edit_goto.setPlaceholderText(f"Trace ID, currently  #{self.trace_idx}")
+        self.edit_goto.setPlaceholderText(f"Event ID, currently  #{self.trace_idx}")
         self.load_data()
         self.plot_trace()
         self.peakaddeddeleted = False
@@ -147,7 +147,7 @@ class SingleEventViewer(QWidget):
     def switch_trace(self, trace_idx):
         """Lightweight trace switching without reloading dataframes"""
         self.trace_idx = trace_idx
-        self.edit_goto.setPlaceholderText(f"Trace ID, currently  #{self.trace_idx}")
+        self.edit_goto.setPlaceholderText(f"Event ID, currently  #{self.trace_idx}")
         self.load_data()
         self.plot_trace()
         self.peakaddeddeleted = False
@@ -160,7 +160,7 @@ class SingleEventViewer(QWidget):
         catnames = [x[1] for x in cats]
         # remove current items
         self.combo_select.clear()
-        self.combo_select.addItems(["All traces", "Currently selected"] + catnames)
+        self.combo_select.addItems(["All events", "Currently selected"] + catnames)
         if init_combo is not None:
             if init_combo < 2:
                 self.combo_select.setCurrentIndex(init_combo)
@@ -186,27 +186,27 @@ class SingleEventViewer(QWidget):
         self.layout.addLayout(top_row)
 
         # 1) Button: Previous trace
-        self.btn_back = QPushButton("(<-/Q) Prev")
+        self.btn_back = QPushButton("(<-/Q) Previous event")
         self.btn_back.clicked.connect(self.on_prev_trace)
         top_row.addWidget(self.btn_back)
 
-        # 2) Dropdown: "All traces", "Current category", "Currently selected"
+        # 2) Dropdown: "All events", "Current category", "Currently selected"
         self.combo_select = QComboBox()
         self.combo_select.currentIndexChanged.connect(self.on_combo_change)
         top_row.addWidget(self.combo_select)
         # trigger selection once
 
         self.trace_source_combo = QComboBox()
-        self.trace_source_combo.currentTextChanged.connect(
+        self.trace_source_combo.currentIndexChanged.connect(
             self.on_trace_source_changed
         )
-        top_row.addWidget(QLabel("Trace source:"))
+        top_row.addWidget(QLabel("Event source:"))
         top_row.addWidget(self.trace_source_combo)
         self.refresh_trace_source_combo(default_text=self.trace_source)
 
         # 3) Textfield + "Go" button
         self.edit_goto = QLineEdit()
-        self.edit_goto.setPlaceholderText(f"Trace ID, current {self.trace_idx}")
+        self.edit_goto.setPlaceholderText(f"Event ID, current {self.trace_idx}")
         top_row.addWidget(self.edit_goto)
         self.edit_goto.returnPressed.connect(self.on_goto_trace)
 
@@ -230,7 +230,7 @@ class SingleEventViewer(QWidget):
         top_row.addWidget(self.check_hide)
 
         # 4) Button: Next trace
-        self.btn_forward = QPushButton("Next (->/E)")
+        self.btn_forward = QPushButton("Next event (->/E)")
         self.btn_forward.clicked.connect(self.on_next_trace)
         top_row.addWidget(self.btn_forward)
 
@@ -286,7 +286,7 @@ class SingleEventViewer(QWidget):
         bottom_row.addWidget(self.label)
 
         # recalculate start stop
-        self.btn_recalc = QPushButton("Recalculate start/ \n end of trace (all)")
+        self.btn_recalc = QPushButton("Event limit detection\n(all events)")
         self.btn_recalc.clicked.connect(self.recalc)
         bottom_row.addWidget(self.btn_recalc)
 
@@ -303,7 +303,7 @@ class SingleEventViewer(QWidget):
         bottom_row.addWidget(self.btn_reset_view)
 
         # 4) Checkbox: "Auto-update on trace-switch" checked by default
-        self.check_auto_update = QCheckBox("Auto-update on trace-/tab-switch")
+        self.check_auto_update = QCheckBox("Auto-update on event/tab change")
         self.check_auto_update.setChecked(True)
         bottom_row.addWidget(self.check_auto_update)
 
@@ -384,7 +384,7 @@ class SingleEventViewer(QWidget):
                 attributes = peaks.load_peak_attributes(
                     store, self.peak_df_name, raw_df
                 )
-                self.peak_df = peaks.normalize_peak_df(raw_df)
+                self.peak_df = peaks.normalize_saved_peak_df(store, raw_df)
                 self.peak_fit_df = peaks.load_peak_fit_df(
                     store, self.peak_df_name
                 )
@@ -464,12 +464,15 @@ class SingleEventViewer(QWidget):
         self.trace_source = source
         self.trace_source_combo.blockSignals(True)
         self.trace_source_combo.clear()
-        self.trace_source_combo.addItems(sources)
-        self.trace_source_combo.setCurrentText(source)
+        for name in sources:
+            self.trace_source_combo.addItem("Raw events" if name == "Raw traces" else name, name)
+        self.trace_source_combo.setCurrentIndex(self.trace_source_combo.findData(source))
         self.trace_source_combo.blockSignals(False)
 
     def on_trace_source_changed(self, source):
         """Reload the current event from the selected raw/denoised source."""
+        if isinstance(source, int):
+            source = self.trace_source_combo.currentData()
         if not source or source == self.trace_source:
             return
         self.trace_source = source
@@ -515,14 +518,8 @@ class SingleEventViewer(QWidget):
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         # Identify peak boundaries for the chosen trace (just an example)
-        offsetval = self.metadata_df.at[self.trace_idx, "cut_start"]
         startval = self.metadata_df.at[self.trace_idx, "start"]
-        try:
-            self.offset = int(offsetval) if pd.notna(offsetval) else int(startval)
-        except (TypeError, ValueError):
-            self.offset = 0
-        self.offset = min(max(self.offset, 0), max(len(self.trace) - 1, 0))
-        self.metadata_df.at[self.trace_idx, "cut_start"] = self.offset
+        self.offset = peaks.trace_cut_start(self.metadata_df, self.trace_idx)
 
         try:
             self.start = int(startval) if pd.notna(startval) else 0
@@ -531,11 +528,10 @@ class SingleEventViewer(QWidget):
         self.start = min(max(self.start, 0), max(len(self.trace) - 1, 0))
         self.metadata_df.at[self.trace_idx, "start"] = self.start
         stopval = self.metadata_df.at[self.trace_idx, "stop"]
-        if isinstance(stopval, (int, float)) and not np.isnan(stopval):
-            self.event_end = int(stopval)
-        else:
+        try:
+            self.event_end = int(stopval) if pd.notna(stopval) else len(self.trace) - 1
+        except (TypeError, ValueError, OverflowError):
             self.event_end = len(self.trace) - 1
-            self.metadata_df.at[self.trace_idx, "stop"] = self.event_end
         self.event_end = min(
             max(self.event_end, self.start + 1), max(len(self.trace) - 1, 0)
         )
@@ -543,8 +539,7 @@ class SingleEventViewer(QWidget):
         indices = [self.start, self.event_end]
         labels = ["start", "stop"]
         trace_peak_mask = self.peak_df["trace_id"] == self.trace_idx
-        if "Dataset" in self.peak_df:
-            trace_peak_mask &= self.peak_df["Dataset"] == self.trace_source
+        trace_peak_mask &= peaks.peak_dataset_mask(self.peak_df, self.trace_source)
         bigaussian_mask = peaks.bigaussian_status_mask(self.peak_df)
         self.bigaussian_peak_indices = self.peak_df[
             trace_peak_mask & bigaussian_mask
@@ -599,13 +594,9 @@ class SingleEventViewer(QWidget):
         self.bigaussian_working_peaks = self.peak_df.loc[
             self.bigaussian_peak_indices
         ].copy()
-        if "peak_position" in self.bigaussian_working_peaks:
-            self.bigaussian_working_peaks["peak_position"] = (
-                self.bigaussian_working_peaks["peak_position"].astype(float)
-            )
         fit_rows = self.peak_fit_df[
             (self.peak_fit_df["trace_id"] == self.trace_idx)
-            & (self.peak_fit_df["Dataset"] == self.trace_source)
+            & peaks.peak_dataset_mask(self.peak_fit_df, self.trace_source)
         ] if not self.peak_fit_df.empty else pd.DataFrame()
         self.bigaussian_working_fit = (
             fit_rows.iloc[-1].copy() if not fit_rows.empty else None
@@ -616,11 +607,13 @@ class SingleEventViewer(QWidget):
         end = self.data_list[1]["pos"][0]
         self.metadata_df.at[self.trace_idx, "start"] = start
         self.metadata_df.at[self.trace_idx, "stop"] = end
-        self.metadata_df.at[self.trace_idx, "Event duration (us)"] = end - start
+        self.metadata_df.at[self.trace_idx, "Event duration (us)"] = misc.samples_to_us(
+            end - start, self.parent.sample_rate_khz
+        )
         cut_trace = self.trace[start:end]
         mean_ = cut_trace.mean()
         peak_ = cut_trace.min()
-        ECD = -(end - start) * mean_
+        ECD = misc.charge_deficit_fC(mean_, end - start, self.parent.sample_rate_khz)
         self.metadata_df.at[self.trace_idx, "Mean event current (nA)"] = mean_
         self.metadata_df.at[self.trace_idx, "Peak current value (nA)"] = peak_
         self.metadata_df.at[self.trace_idx, "Event charge deficit (fC)"] = ECD
@@ -687,6 +680,7 @@ class SingleEventViewer(QWidget):
                         mask = (self.peak_df["trace_id"] == self.trace_idx) & (
                             self.peak_df["peak_id"] == int(peak_id_internal)
                         )
+                        mask &= peaks.peak_dataset_mask(self.peak_df, self.trace_source)
                         # Ensure we handle NaN values properly
                         mask = mask.fillna(False) if hasattr(mask, "fillna") else mask
                         dfslice = self.peak_df.loc[mask]
@@ -729,7 +723,9 @@ class SingleEventViewer(QWidget):
                 # print(left_pos, right_pos, maxheight)
                 peak_pos = np.argmin(ycut)
                 # print(peak_pos)
-                integral = misc.calc_integral(ycut)
+                integral = misc.calc_integral(
+                    ycut, misc.us_per_sample(self.parent.sample_rate_khz)
+                )
                 # Set the values we know
                 if update:
                     # get minimum value of trace in peak region
@@ -752,7 +748,8 @@ class SingleEventViewer(QWidget):
             if len(mini_data) == 0:
                 # remove all peaks for this trace
                 self.peak_df = self.peak_df[
-                    self.peak_df["trace_id"] != self.trace_idx
+                    ~((self.peak_df["trace_id"] == self.trace_idx)
+                      & peaks.peak_dataset_mask(self.peak_df, self.trace_source))
                 ].copy()
             else:
                 # Create mini_df with the same columns as peak_df
@@ -764,6 +761,7 @@ class SingleEventViewer(QWidget):
                 # Handle NaN values in trace_id column properly
                 try:
                     mask = self.peak_df["trace_id"] != self.trace_idx
+                    mask |= ~peaks.peak_dataset_mask(self.peak_df, self.trace_source)
                     # Ensure NaN values are handled - keep rows where trace_id is NaN
                     mask = mask | self.peak_df["trace_id"].isna()
                     peak_df2 = self.peak_df[mask].copy()
@@ -789,10 +787,12 @@ class SingleEventViewer(QWidget):
                     print(f"Debug: peak_df dtypes: {self.peak_df.dtypes}")
                     # Fallback to original method if there's an error
                     peak_df2 = self.peak_df[
-                        self.peak_df["trace_id"] != self.trace_idx
+                        ~((self.peak_df["trace_id"] == self.trace_idx)
+                          & peaks.peak_dataset_mask(self.peak_df, self.trace_source))
                     ].copy()
                     self.peak_df = pd.concat([peak_df2, mini_df], ignore_index=True)
 
+        self.peak_df = peaks.normalize_peak_df(self.peak_df)
         # Ensure the parent's peak_df is also updated
         self.parent.plot3.peak_df = self.peak_df.copy()
 
@@ -812,7 +812,7 @@ class SingleEventViewer(QWidget):
         self.dragging = False
 
         # put ID of trace in title
-        self.plot_item.setTitle(f"Trace {self.trace_idx}")
+        self.plot_item.setTitle(f"Event {self.trace_idx}")
 
         # Create the scatter item
         self.scatter_plot = pg.ScatterPlotItem()
@@ -899,7 +899,7 @@ class SingleEventViewer(QWidget):
             return
         fit_rows = self.peak_fit_df[
             (self.peak_fit_df["trace_id"] == self.trace_idx)
-            & (self.peak_fit_df["Dataset"] == self.trace_source)
+            & peaks.peak_dataset_mask(self.peak_fit_df, self.trace_source)
         ]
         if fit_rows.empty:
             return
@@ -1126,7 +1126,7 @@ class SingleEventViewer(QWidget):
                 peak["fit_amplitude"],
                 self.bigaussian_working_peaks.at[peak_index, "fit_sigma_left"],
                 self.bigaussian_working_peaks.at[peak_index, "fit_sigma_right"],
-            )
+            ) * misc.us_per_sample(self.parent.sample_rate_khz)
             self.bigaussian_working_peaks.at[
                 peak_index, "edit_status"
             ] = "bigaussian_width_override"
@@ -1141,9 +1141,6 @@ class SingleEventViewer(QWidget):
             )
         elif kind == "peak_apex":
             peak_index = self.bigaussian_drag["peak_index"]
-            self.bigaussian_working_peaks["peak_position"] = (
-                self.bigaussian_working_peaks["peak_position"].astype(float)
-            )
             peak = self.bigaussian_working_peaks.loc[peak_index]
             x_relative = min(
                 max(x_display - self.offset, float(fit_row["core_start"])),
@@ -1156,7 +1153,7 @@ class SingleEventViewer(QWidget):
             sign = -1.0 if fit_row.get("polarity", "down") == "down" else 1.0
             amplitude = max(abs(y_value - baseline_y), np.finfo(float).eps)
             self.bigaussian_working_peaks.at[peak_index, "fit_center"] = x_relative
-            self.bigaussian_working_peaks.at[peak_index, "peak_position"] = x_relative
+            self.bigaussian_working_peaks.at[peak_index, "peak_position"] = int(round(x_relative))
             self.bigaussian_working_peaks.at[peak_index, "fit_amplitude"] = amplitude
             self.bigaussian_working_peaks.at[peak_index, "peak_heights"] = amplitude
             self.bigaussian_working_peaks.at[
@@ -1165,7 +1162,7 @@ class SingleEventViewer(QWidget):
                 amplitude,
                 peak["fit_sigma_left"],
                 peak["fit_sigma_right"],
-            )
+            ) * misc.us_per_sample(self.parent.sample_rate_khz)
             self.bigaussian_working_peaks.at[
                 peak_index, "edit_status"
             ] = "bigaussian_full_override"
@@ -1242,6 +1239,7 @@ class SingleEventViewer(QWidget):
         )
         fit_args = dict(parameters)
         fit_args["n_peaks"] = None
+        fit_args["sample_rate_khz"] = self.parent.sample_rate_khz
         fit_args["event_start"] = self.metadata_df.at[self.trace_idx, "start"]
         fit_args["event_end"] = self.metadata_df.at[self.trace_idx, "stop"]
         new_peaks, new_fit, _overlay = peaks.fit_bigaussian_trace(
@@ -1288,11 +1286,11 @@ class SingleEventViewer(QWidget):
         """Commit interactive fit edits when switching/updating, like markers."""
         replace_mask = (
             (self.peak_df["trace_id"] == self.trace_idx)
-            & (self.peak_df["Dataset"] == self.trace_source)
+            & peaks.peak_dataset_mask(self.peak_df, self.trace_source)
             & peaks.bigaussian_status_mask(self.peak_df)
         )
         old_indices = self.peak_df.index[replace_mask].tolist()
-        working_peaks = self.bigaussian_working_peaks.sort_values(
+        working_peaks = peaks.normalize_peak_df(self.bigaussian_working_peaks).sort_values(
             ["peak_id", "peak_position"]
         ).reset_index(drop=True)
         for column in working_peaks.columns:
@@ -1331,7 +1329,7 @@ class SingleEventViewer(QWidget):
             )
         fit_mask = (
             (self.peak_fit_df["trace_id"] == self.trace_idx)
-            & (self.peak_fit_df["Dataset"] == self.trace_source)
+            & peaks.peak_dataset_mask(self.peak_fit_df, self.trace_source)
         )
         fit_indices = self.peak_fit_df.index[fit_mask].tolist()
         if self.bigaussian_working_fit is not None:
@@ -1364,6 +1362,8 @@ class SingleEventViewer(QWidget):
         elif fit_indices:
             self.peak_fit_df.drop(index=fit_indices, inplace=True)
             self.peak_fit_df.reset_index(drop=True, inplace=True)
+        self.peak_df = peaks.normalize_peak_df(self.peak_df)
+        self.peak_fit_df = peaks.normalize_integer_columns(self.peak_fit_df, ("trace_id",))
         self._sync_bigaussian_state()
 
     def _default_peak_attributes(self, peak_rows):
@@ -1415,8 +1415,7 @@ class SingleEventViewer(QWidget):
         if not hasattr(self, "peak_df") or self.peak_df.empty:
             return pd.DataFrame()
         mask = self.peak_df["trace_id"] == self.trace_idx
-        if "Dataset" in self.peak_df:
-            mask &= self.peak_df["Dataset"] == self.trace_source
+        mask &= peaks.peak_dataset_mask(self.peak_df, self.trace_source)
         rows = self.peak_df.loc[mask]
         if not getattr(self, "bigaussian_working_peaks", pd.DataFrame()).empty:
             rows = pd.concat(
@@ -1887,11 +1886,12 @@ class SingleEventViewer(QWidget):
         """Recalculate peak positions/heights/integrals for ALL traces robustly."""
 
         # 1) Work over actual trace_ids that have peaks
-        trace_ids = sorted(self.peak_df["trace_id"].unique())
+        source_mask = peaks.peak_dataset_mask(self.peak_df, self.trace_source)
+        trace_ids = sorted(self.peak_df.loc[source_mask, "trace_id"].dropna().unique())
         self.traces = self.load_trace_bundle()
         for trace_id in trace_ids:
             # 2) Ensure the raw trace exists
-            key = f"trace_{trace_id}"
+            key = f"trace_{int(trace_id)}"
             if key not in self.traces:
                 # No raw signal for this trace_id; skip
                 continue
@@ -1905,20 +1905,14 @@ class SingleEventViewer(QWidget):
             if category in (11, 12):
                 continue
 
-            # 4) Read cut_start safely (don't cast to int until it's validated)
-            cut_start = self.metadata_df.at[trace_id, "cut_start"]
-            # If you also have 'start', you might want: offset = cut_start - start
-            # For now, keep your current convention: indices are in raw frame, add cut_start to slice, subtract it back for position.
-            if pd.isna(cut_start):
-                offset = 0
-            else:
-                # cast at the end to avoid NaN -> ValueError
-                offset = int(cut_start)
+            # Saved indices are relative to cut_start, even when start moved.
+            offset = peaks.trace_cut_start(self.metadata_df, trace_id)
 
             # 5) Select peaks for this trace
             #    Use .loc on index ids (peak rows) to avoid chained assignment traps
             peak_idx = self.peak_df.index[
                 (self.peak_df["trace_id"] == trace_id)
+                & source_mask
                 & ~peaks.bigaussian_status_mask(self.peak_df)
             ]
 
@@ -1952,7 +1946,9 @@ class SingleEventViewer(QWidget):
                 maxheight = -float(np.min(ycut))
 
                 # Integral as provided by your helper
-                integral = misc.calc_integral(ycut)
+                integral = misc.calc_integral(
+                    ycut, misc.us_per_sample(self.parent.sample_rate_khz)
+                )
 
                 # Write results:
                 # - peak_position in ORIGINAL frame (your previous behaviour): local_min in cut + li - offset
@@ -1968,6 +1964,7 @@ class SingleEventViewer(QWidget):
                     local_min_idx + li
                 )  # == original + offset
 
+        self.peak_df = peaks.normalize_peak_df(self.peak_df)
         print("Updated peak positions/heights/integrals for all traces.")
 
     def on_mouse_moved(self, pos):
@@ -1995,7 +1992,7 @@ class SingleEventViewer(QWidget):
         You may want to update the trace_idx based on the new choice.
         """
         choice = self.combo_select.currentText()
-        if choice == "All traces":
+        if choice == "All events":
             # load number of traces from
             self.trace_indices = list(range(len(self.metadata_df)))
         elif choice == "Currently selected":
@@ -2011,7 +2008,7 @@ class SingleEventViewer(QWidget):
                     break
         if len(self.trace_indices) == 0:
             self.combo_select.setCurrentIndex(0)
-            self.warning("No traces found in this category.")
+            self.warning("No events found in this category.")
             return
         if self.trace_idx not in self.trace_indices:
             self.trace_idx = self.trace_indices[0]
@@ -2020,7 +2017,7 @@ class SingleEventViewer(QWidget):
     def on_prev_trace(self):
         """
         Decrease trace_idx based on self.combo_select choice.
-        If "All traces": just do trace_idx -= 1
+        If "All events": just do trace_idx -= 1
         If "Current category": use some logic to find the previous ID in that category
         If "Currently selected": possibly do nothing or show a warning
         Then call re_init(new_idx) to load the new trace.
@@ -2096,13 +2093,13 @@ class SingleEventViewer(QWidget):
             return
         entered = self.edit_goto.text().strip()
         if not entered.isdigit():
-            self.warning("Please enter a valid integer trace ID.")
+            self.warning("Please enter a valid integer event ID.")
             return
         new_idx = int(entered)
         # optional guard checks
         max_traces = len(self.metadata_df)
         if new_idx < 0 or new_idx >= max_traces:
-            self.warning(f"Trace index out of range (0 to {max_traces-1}).")
+            self.warning(f"Event index out of range (0 to {max_traces-1}).")
             return
         self.trace_idx = new_idx
         # update text field
@@ -2237,7 +2234,7 @@ class SingleEventViewer(QWidget):
         return bool(
             (
                 (self.peak_df["trace_id"] == self.trace_idx)
-                & (self.peak_df["Dataset"] == self.trace_source)
+                & peaks.peak_dataset_mask(self.peak_df, self.trace_source)
                 & peaks.bigaussian_status_mask(self.peak_df)
             ).any()
         )
@@ -2392,7 +2389,7 @@ class SingleEventViewer(QWidget):
 
     def recalc(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("Recalculate Start/Stop")
+        dialog.setWindowTitle("Event limit detection")
 
         layout = QVBoxLayout(dialog)
 
@@ -2442,7 +2439,7 @@ class SingleEventViewer(QWidget):
         layout.addWidget(group_stop)
 
         # Trial button
-        btn_trial = QPushButton("Trial on current trace")
+        btn_trial = QPushButton("Trial on current event")
         btn_trial.clicked.connect(
             lambda: self._apply_recalc(
                 trial_only=True, current_only=False, dialog=None  # no close
@@ -2546,7 +2543,9 @@ class SingleEventViewer(QWidget):
             else:
                 self.metadata_df.at[tid, "start"] = new_start
                 self.metadata_df.at[tid, "stop"] = new_stop
-                self.metadata_df.at[tid, "Event duration (us)"] = new_stop - new_start
+                self.metadata_df.at[tid, "Event duration (us)"] = misc.samples_to_us(
+                    new_stop - new_start, self.parent.sample_rate_khz
+                )
 
         if dialog:
             dialog.accept()
@@ -2570,28 +2569,34 @@ class SingleEventViewer(QWidget):
             if save_to_hdf:
                 # Save to HDF file (only when explicitly requested)
                 if self.peak_df_name and self.peak_df_name != "":
-                    self.parent.save_peak_df(name=self.peak_df_name)
+                    if self.parent.save_peak_df(name=self.peak_df_name) is False:
+                        return False
                 else:
                     # If no name set, use default tab4 name
                     self.peak_df_name = "peak_df_tab4"
                     self.parent.plot3.peak_df_name = "peak_df_tab4"
-                    self.parent.save_peak_df(name="peak_df_tab4")
+                    if self.parent.save_peak_df(name="peak_df_tab4") is False:
+                        return False
 
                 print(f"Successfully saved peak_df to HDF: {self.peak_df_name}")
             else:
                 print(
                     f"Updated parent peak_df reference: {self.peak_df_name} (not saved to HDF yet)"
                 )
+            return True
 
         except Exception as e:
             self.warning(f"Error updating peak_df: {e}")
+            return False
 
     def on_exit(self):
         """Called when exiting tab4 - ensure all changes are saved"""
         # First save any pending changes if auto-update is enabled
         if self.check_auto_update.isChecked():
             self.update_df()
-            self._save_peak_df_to_hdf()
+            if self._save_peak_df_to_hdf(save_to_hdf=False) is False:
+                return False
+            save_peaks = True
         else:
             # Ask user if they want to save changes
             reply = QMessageBox.question(
@@ -2602,19 +2607,24 @@ class SingleEventViewer(QWidget):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self.update_df()
-                self._save_peak_df_to_hdf()
+                if self._save_peak_df_to_hdf(save_to_hdf=False) is False:
+                    return False
+            save_peaks = reply == QMessageBox.StandardButton.Yes
 
         # Always save metadata changes to parent
         self.parent.plot3.metadata_df = self.metadata_df.copy()
 
         # Save the complete HDF file (includes both metadata and peak data)
         try:
-            self.parent.save_hdf()
+            if self.parent.save_hdf(include_peaks=save_peaks) is False:
+                return False
             print("Tab4 exit: Saved complete HDF file (metadata + peak data)")
         except Exception as e:
             self.warning(f"Error saving HDF file on exit: {e}")
+            return False
 
         print("Tab4 exit: All changes saved successfully")
+        return True
 
     def warning(self, msg):
         print("Warning:", msg)
@@ -2627,15 +2637,18 @@ class SingleEventViewer(QWidget):
             self.update_df()
 
             # Save peak_df to HDF file and sync with parent
-            self._save_peak_df_to_hdf()
+            if self._save_peak_df_to_hdf(save_to_hdf=False) is False:
+                return False
 
             # Also save metadata by calling parent's save method
             try:
                 # Save the complete HDF file which includes metadata
-                self.parent.save_hdf()
+                if self.parent.save_hdf(include_peaks=True) is False:
+                    return False
                 print("Manual update: Saved complete HDF file including metadata")
             except Exception as e:
-                print(f"Warning: Could not save HDF file during manual update: {e}")
+                self.warning(f"Could not save HDF file during manual update: {e}")
+                return False
 
             # Show success message to user
             QMessageBox.information(

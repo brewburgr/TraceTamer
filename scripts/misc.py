@@ -644,7 +644,25 @@ def find_local_extrema_indices(
     return local_max_idx, local_min_idx
 
 
-def calc_integral(trace_fraction):
+def us_per_sample(sample_rate_khz):
+    """Duration of one sample in microseconds."""
+    return 1000.0 / sample_rate_khz
+
+
+def samples_to_us(n_samples, sample_rate_khz):
+    """Convert a number of samples to a duration in microseconds."""
+    return n_samples * us_per_sample(sample_rate_khz)
+
+
+def charge_deficit_fC(mean_current_nA, n_samples, sample_rate_khz):
+    """Event charge deficit: mean blockade current (nA) times duration (us) gives fC.
+
+    Negated so that a negative-going blockade yields a positive deficit.
+    """
+    return -mean_current_nA * samples_to_us(n_samples, sample_rate_khz)
+
+
+def calc_integral(trace_fraction, us_per_sample=1.0):
     # Calculate the integral of the trace fraction between the two peaks
     # calculate area of trapezoid between first and last position, linear interpolation
     point0 = [0, trace_fraction[0]]
@@ -657,7 +675,8 @@ def calc_integral(trace_fraction):
     # if diff is negative, set it to 0
     if diff < 0:
         diff = 0
-    return diff
+    # The sums above are in (nA x samples); scale to (nA x us) = fC.
+    return diff * us_per_sample
 
 
 from matplotlib.ticker import MaxNLocator

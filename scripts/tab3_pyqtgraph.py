@@ -19,10 +19,11 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QProgressDialog,
     QDialog,
+    QDialogButtonBox,
 )
 from PyQt6.QtCore import Qt, QEvent
 from PyQt6.QtGui import QPalette, QColor
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
 import matplotlib.widgets as widgets
 import matplotlib.text as mtext
@@ -267,7 +268,7 @@ class ClassVisualizer(QWidget):
                 attributes = peaks.load_peak_attributes(
                     store, self.peak_df_name, raw_df
                 )
-                self.peak_df = peaks.normalize_peak_df(raw_df)
+                self.peak_df = peaks.normalize_saved_peak_df(store, raw_df)
                 self.peak_fit_df = peaks.load_peak_fit_df(
                     store, self.peak_df_name
                 )
@@ -285,12 +286,6 @@ class ClassVisualizer(QWidget):
             if child.widget():
                 child.widget().deleteLater()
         self.catbuttons = []
-
-        # Remove any previous rename button from qt_buttons list
-        if hasattr(self, "rename_button"):
-            if self.rename_button in self.qt_buttons:
-                self.qt_buttons.remove(self.rename_button)
-
         self.setup_category_buttons()
         # Re-display
         self.traces = self.load_trace_source(self.trace_source)
@@ -389,7 +384,7 @@ class ClassVisualizer(QWidget):
         self.top_controls_layout.addWidget(self.dna_level_checkbox)
 
         # Padding text box
-        padding_label = QLabel("Shorten trace by _ points (start&end):")
+        padding_label = QLabel("Shorten event by _ points (start&end):")
         self.padding_textbox = QLineEdit("50")
         self.padding_textbox.returnPressed.connect(self.display_traces)
         self.top_controls_layout.addWidget(padding_label)
@@ -433,7 +428,7 @@ class ClassVisualizer(QWidget):
 
         # Visible trace source dropdown
         self.trace_source_combo = QComboBox()
-        self.trace_source_combo.currentTextChanged.connect(self.on_trace_source_changed)
+        self.trace_source_combo.currentIndexChanged.connect(self.on_trace_source_changed)
         self.bottom_controls_layout.addWidget(self.trace_source_combo)
         self.refresh_trace_source_combo(default_text="Raw traces")
 
@@ -445,7 +440,7 @@ class ClassVisualizer(QWidget):
 
         # Increase traces button
         self.increase_button = QPushButton(
-            f"show {(self.sqrtnum_traces_to_show+1)**2}\ntraces"
+            f"show {(self.sqrtnum_traces_to_show+1)**2}\nevents"
         )
         self.increase_button.clicked.connect(self.increase_traces)
         self.qt_buttons.append(self.increase_button)
@@ -453,7 +448,7 @@ class ClassVisualizer(QWidget):
 
         # Decrease traces button
         self.decrease_button = QPushButton(
-            f"show {(self.sqrtnum_traces_to_show-1)**2}\ntraces"
+            f"show {(self.sqrtnum_traces_to_show-1)**2}\nevents"
         )
         self.decrease_button.clicked.connect(self.decrease_traces)
         self.qt_buttons.append(self.decrease_button)
@@ -480,6 +475,12 @@ class ClassVisualizer(QWidget):
         self.qt_buttons.append(self.next_button)
         self.bottom_controls_layout.addWidget(self.next_button)
 
+        # Last page button
+        self.last_page_button = QPushButton("Last page")
+        self.last_page_button.clicked.connect(self.last_page)
+        self.qt_buttons.append(self.last_page_button)
+        self.bottom_controls_layout.addWidget(self.last_page_button)
+
         # Set up focus management after all widgets are created
         if hasattr(self, "canvas"):  # Only if canvas exists
             self.setup_focus_management()
@@ -490,7 +491,7 @@ class ClassVisualizer(QWidget):
             return
 
         current_text = (
-            default_text or self.trace_source_combo.currentText() or "Raw traces"
+            default_text or self.trace_source_combo.currentData() or "Raw traces"
         )
         self.trace_source_combo.blockSignals(True)
         self.trace_source_combo.clear()
@@ -501,9 +502,10 @@ class ClassVisualizer(QWidget):
                 [name for name in self.denoised_list if name != "Raw traces"]
             )
 
-        self.trace_source_combo.addItems(sources)
+        for source in sources:
+            self.trace_source_combo.addItem("Raw events" if source == "Raw traces" else source, source)
         if current_text in sources:
-            self.trace_source_combo.setCurrentText(current_text)
+            self.trace_source_combo.setCurrentIndex(self.trace_source_combo.findData(current_text))
         else:
             self.trace_source_combo.setCurrentIndex(0)
 
@@ -511,6 +513,8 @@ class ClassVisualizer(QWidget):
 
     def on_trace_source_changed(self, loadname):
         """Reload the trace bundle when the visible source combo changes."""
+        if isinstance(loadname, int):
+            loadname = self.trace_source_combo.currentData()
         self.re_init(loadname=loadname)
 
     def setup_category_buttons(self):
@@ -530,6 +534,10 @@ class ClassVisualizer(QWidget):
                 child.widget().deleteLater()
         self.catbuttons = []
         # Add text "category" on top of buttons
+        for name in ("rename_button", "delete_category_button"):
+            old_button = getattr(self, name, None)
+            if old_button in self.qt_buttons:
+                self.qt_buttons.remove(old_button)
         category_label = QLabel("Categories:")
         self.category_layout.addWidget(category_label)
 
@@ -556,6 +564,12 @@ class ClassVisualizer(QWidget):
 
         # Add stretch to push rename button to bottom
         self.category_layout.addStretch()
+
+        self.delete_category_button = QPushButton("Delete/move current\ncategory")
+        self.delete_category_button.setEnabled(self.current_category not in (11, 12, None))
+        self.delete_category_button.clicked.connect(self.delete_current_category)
+        self.category_layout.addWidget(self.delete_category_button)
+        self.qt_buttons.append(self.delete_category_button)
 
         # Add rename button at the bottom of the category panel
         self.rename_button = QPushButton("Rename Current\nCategory")
@@ -770,6 +784,7 @@ class ClassVisualizer(QWidget):
         """
         oldcat = self.current_category
         self.current_category = cat_id
+        self.delete_category_button.setEnabled(cat_id not in (11, 12))
 
         # Re-color old/new category buttons
         cat_list = self.parent.get_categories()
@@ -795,6 +810,67 @@ class ClassVisualizer(QWidget):
 
         # Ensure canvas gets focus after category change
         self.canvas.setFocus()
+
+    def choose_category_destination(self, choices):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Move events and delete category")
+        layout = QVBoxLayout(dialog)
+        count = int(self.metadata_df["category"].eq(self.current_category).sum())
+        layout.addWidget(QLabel(f"Move all {count} events to:"))
+        destination = QComboBox()
+        for number, name, *_ in choices:
+            destination.addItem(name, number)
+        layout.addWidget(destination)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return destination.currentData()
+        return None
+
+    def delete_current_category(self):
+        source = self.current_category
+        categories = self.parent.get_categories() or []
+        if source in (None, 11, 12) or source not in {number for number, *_ in categories}:
+            self.warning("Select an event category to delete.")
+            return
+        affected = self.metadata_df["category"].eq(source)
+        choices = [category for category in categories if category[0] not in (source, 11, 12)]
+        destination = None
+        if affected.any():
+            if not choices:
+                self.warning("Create another category to receive these events first.")
+                return
+            destination = self.choose_category_destination(choices)
+            if destination is None:
+                return
+            if destination not in {number for number, *_ in choices}:
+                self.warning("Choose an existing event category as the destination.")
+                return
+        updated = self.metadata_df.copy(deep=True)
+        if destination is not None:
+            updated.loc[affected, "category"] = destination
+        try:
+            self.parent.delete_categories([source], updated)
+        except Exception as exc:
+            self.warning(f"Could not delete category: {exc}")
+            return
+        self.metadata_df = updated
+        remaining = [number for number, *_ in categories if number != source]
+        self.current_category = destination if destination is not None else next(
+            (number for number in remaining if number not in (11, 12)),
+            remaining[0] if remaining else None,
+        )
+        self.parent.selected = []
+        self.current_page = 0
+        self.setup_category_buttons()
+        if self.current_category is not None:
+            self.on_change_category(self.current_category)
+        else:
+            self.empty_category()
 
     def rename_current_category(self):
         """
@@ -899,10 +975,10 @@ class ClassVisualizer(QWidget):
 
         # Update button labels
         self.increase_button.setText(
-            f"show {(self.sqrtnum_traces_to_show+1)**2}\ntraces"
+            f"show {(self.sqrtnum_traces_to_show+1)**2}\nevents"
         )
         self.decrease_button.setText(
-            f"show {(self.sqrtnum_traces_to_show-1)**2}\ntraces"
+            f"show {(self.sqrtnum_traces_to_show-1)**2}\nevents"
         )
 
     def increase_traces(self, event):
@@ -933,6 +1009,18 @@ class ClassVisualizer(QWidget):
         # Ensure canvas keeps focus
         self.canvas.setFocus()
 
+    def last_page(self, event):
+        """Jump to the final non-empty page for the current category."""
+        page_size = self.sqrtnum_traces_to_show**2
+        if self.total_traces > self.traceoffset:
+            self.current_page = (
+                self.total_traces - self.traceoffset - 1
+            ) // page_size
+        else:
+            self.current_page = 0
+        self.display_traces(replot_only=True)
+        self.canvas.setFocus()
+
     def shown_numbers(self):
         """
         Displays "Traces X-Y out of Z" in the bottom-right corner, where X/Y are
@@ -951,7 +1039,7 @@ class ClassVisualizer(QWidget):
         self.numbertext = self.fig.text(
             0.81,
             0.02,
-            f"Traces {lowerbound}-{upperbound} out of {self.total_traces}",
+            f"Events {lowerbound}-{upperbound} out of {self.total_traces}",
             ha="center",
         )
         self.texts.append(self.numbertext)
@@ -1239,17 +1327,15 @@ class ClassVisualizer(QWidget):
         """
         # get the indices where trace_idx is present in the trace_id column in df
         trace_mask = self.peak_df["trace_id"] == trace_idx
-        if "Dataset" in self.peak_df:
-            trace_mask &= self.peak_df["Dataset"] == getattr(
-                self, "trace_source", "Raw traces"
-            )
+        trace_mask &= peaks.peak_dataset_mask(
+            self.peak_df, getattr(self, "trace_source", "Raw traces")
+        )
         bigaussian_mask = peaks.bigaussian_status_mask(self.peak_df)
         bigaussian_indices = self.peak_df.index[trace_mask & bigaussian_mask]
         peak_indices = self.peak_df.index[trace_mask & ~bigaussian_mask]
         if len(bigaussian_indices):
             self.color_bigaussian_peaks(trace_idx, bigaussian_indices, ax)
-        offset = self.metadata_df.at[trace_idx, "cut_start"]
-        offset = 0 if pd.isna(offset) else int(offset)
+        offset = peaks.trace_cut_start(self.metadata_df, trace_idx)
         colors = peaks.peak_colors(len(peak_indices))
         for i, p in enumerate(peak_indices):
             leftindex = int(self.peak_df.at[p, "left_index"] + offset)
@@ -1287,15 +1373,16 @@ class ClassVisualizer(QWidget):
             return
         fit_rows = fit_df[
             (fit_df["trace_id"] == trace_idx)
-            & (fit_df["Dataset"] == getattr(self, "trace_source", "Raw traces"))
+            & peaks.peak_dataset_mask(
+                fit_df, getattr(self, "trace_source", "Raw traces")
+            )
         ]
         if fit_rows.empty:
             return
         fit_row = fit_rows.iloc[-1]
         peak_rows = self.peak_df.loc[peak_indices]
         successful = peak_rows[peak_rows["fit_status"] == "success"]
-        offset = self.metadata_df.at[trace_idx, "cut_start"]
-        offset = 0 if pd.isna(offset) else int(offset)
+        offset = peaks.trace_cut_start(self.metadata_df, trace_idx)
         local_x = np.arange(
             int(fit_row["core_start"]), int(fit_row["core_end"]) + 1,
             dtype=float,
@@ -1391,7 +1478,7 @@ class ClassVisualizer(QWidget):
 
         padding_remove = int(self.padding_textbox.text())
         if (2 * padding_remove) > len(rawtrace):
-            self.warning("point removal too large for trace. Please reduce padding.")
+            self.warning("point removal too large for event. Please reduce padding.")
 
         # slice + pad
         rawtrace_cut = rawtrace[padding_remove : len(rawtrace) - padding_remove]
@@ -1498,7 +1585,7 @@ class ClassVisualizer(QWidget):
     def recalculate_metadata(self, event=None):
         # create progress bar:
         progress = QProgressDialog(
-            "Loading all traces ...",
+            "Loading all events ...",
             "Cancel",
             0,
             2,
@@ -1526,7 +1613,9 @@ class ClassVisualizer(QWidget):
                 cut_trace = trace[start:end]
                 mean_ = cut_trace.mean()
                 peak_ = cut_trace.min()
-                ECD = -(end - start) * mean_
+                ECD = misc.charge_deficit_fC(
+                    mean_, end - start, self.parent.sample_rate_khz
+                )
                 self.metadata_df.at[i, "Mean event current (nA)"] = mean_
                 self.metadata_df.at[i, "Peak current value (nA)"] = peak_
                 self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD
@@ -1558,7 +1647,7 @@ class ClassVisualizer(QWidget):
         - self.plot_trace(...) to do the actual plotting logic
         """
         progress = QProgressDialog(
-            "Loading all traces ...",
+            "Loading all events ...",
             "Cancel",
             0,
             2,
@@ -1638,7 +1727,7 @@ class ClassVisualizer(QWidget):
             self.warning("No HDF path. Skipping exit_tab save.")
             return
         # delete checkboxes
-        self.parent.save_hdf()
+        return self.parent.save_hdf()
 
     def warning(self, msg):
         """Wrapper to display warning messages."""
@@ -1654,9 +1743,9 @@ class ClassVisualizer(QWidget):
         if not self.parent.tab4active:
             self.parent.init_tab4(traceindex, 2)
             # switch to the tab
-            self.parent.tab_widget.setCurrentIndex(3)
+            self.parent.tab_widget.setCurrentIndex(4)
             self.parent.plot4.re_init(traceindex, 2, initial_init=True)
         else:
             # switch to tab 4
-            self.parent.tab_widget.setCurrentIndex(3)
+            self.parent.tab_widget.setCurrentIndex(4)
             self.parent.plot4.re_init(traceindex, 2, initial_init=True)

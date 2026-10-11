@@ -7,6 +7,7 @@ import tables as tb
 import os
 from collections import deque
 from datetime import datetime
+from dataclasses import dataclass
 
 from PyQt6.QtWidgets import (
     QDialog,
@@ -43,6 +44,34 @@ def available_filter_methods():
     if importlib.util.find_spec("pywt") is not None:
         methods.insert(0, "Stationary wavelet")
     return methods
+
+
+@dataclass(frozen=True)
+class TraceDenoiser:
+    """The same filters used by the denoising dialog, for a full recording."""
+
+    method: str
+    cutoff_khz: float = 50
+    order: int = 5
+    wavelet: str = "bior1.5"
+    level: int = 4
+    threshold_mode: str = "garrote"
+
+    def __call__(self, trace, time_increment):
+        if self.method == "Stationary wavelet":
+            return stationary_wavelet_denoise(
+                trace, wavelet=self.wavelet, level=self.level,
+                threshold_mode=self.threshold_mode,
+            )
+        sample_rate = 1.0 / time_increment
+        cutoff = self.cutoff_khz * 1000
+        if not np.isfinite(cutoff) or not 0 < cutoff < sample_rate / 2:
+            raise ValueError("Denoising cutoff must be positive and below half the raw sample rate.")
+        if not 1 <= self.order <= 40:
+            raise ValueError("Denoising order must be between 1 and 40.")
+        designer = {"Bessel": bessel, "Butterworth": butter}[self.method]
+        b, a = designer(self.order, cutoff, btype="low", analog=False, fs=sample_rate)
+        return lfilter(b, a, trace)
 
 
 def stationary_wavelet_denoise(
@@ -158,42 +187,23 @@ class DenoisingDialog(QDialog):
         self.trace = self.traces[self.trace_idx].copy()
         self.trace_denoised = False
         filter_name = self.filter_dropdown.currentText()
-        if filter_name == "Bessel":
+        if filter_name in ("Bessel", "Butterworth"):
             try:
                 sample_freq_khz = self.parent.sample_rate_khz
             except:
                 self.warning("Sample rate not found.")
             self.trace_denoised = True
-            b, a = bessel(
-                self.order_slider.value(),
-                self.freq_slider.value() * 1000,
-                btype="low",
-                analog=False,
-                fs=sample_freq_khz * 1000,
-            )
-            self.trace = lfilter(b, a, self.trace)
-        elif filter_name == "Butterworth":
-            try:
-                sample_freq_khz = self.parent.sample_rate_khz
-            except:
-                self.warning("Sample rate not found.")
-            self.trace_denoised = True
-            b, a = butter(
-                self.order_slider.value(),
-                self.freq_slider.value() * 1000,
-                btype="low",
-                analog=False,
-                fs=sample_freq_khz * 1000,
-            )
-            self.trace = lfilter(b, a, self.trace)
+            self.trace = TraceDenoiser(
+                filter_name, cutoff_khz=self.freq_slider.value(), order=self.order_slider.value(),
+            )(self.trace, 1.0 / (sample_freq_khz * 1000))
         elif self.filter_dropdown.currentText() == "Stationary wavelet":
             self.trace_denoised = True
-            self.trace = stationary_wavelet_denoise(
-                self.trace,
+            self.trace = TraceDenoiser(
+                filter_name,
                 wavelet=self.wavelet_dropdown.currentText(),
                 level=self.swt_level_slider.value(),
                 threshold_mode=self.swt_threshold_dropdown.currentData(),
-            )
+            )(self.trace, None)
         self.x = list(range(len(self.trace)))
         self.y = self.trace
         """if self.metadata_df is None or len(self.metadata_df) == 0:

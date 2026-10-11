@@ -7,6 +7,33 @@ import misc
 from matplotlib import cm
 
 PEAK_FIT_SUFFIX = "_fits"
+PEAK_INTEGER_COLUMNS = ("trace_id", "peak_id", "peak_position", "peak_position_updated")
+
+
+def normalize_integer_columns(df, columns):
+    """Keep IDs and discrete sample positions as integers, including blanks."""
+    df = df.copy()
+    for column in columns:
+        if column not in df:
+            continue
+        values = pd.to_numeric(df[column], errors="raise")
+        if column.startswith("peak_position"):
+            values = values.round()
+        elif values.dropna().mod(1).ne(0).any():
+            raise ValueError(f"{column} must contain whole-number IDs")
+        mask_column = f"_{column}_missing"
+        if mask_column in df:
+            values = values.astype("Int64").mask(df.pop(mask_column).astype(bool))
+        df[column] = values.astype("Int64" if values.isna().any() else "int64")
+    return df
+
+
+def store_integer_column(df, column):
+    """Encode optional blanks using a mask because HDF tables lack nullable ints."""
+    missing = df[column].isna()
+    if missing.any():
+        df[f"_{column}_missing"] = missing.astype(np.int8)
+    df[column] = df[column].fillna(0).astype("int64")
 
 DEFAULT_BIGAUSSIAN_PARAMETERS = {
     "n_peaks": None,
@@ -106,7 +133,8 @@ def peak_fit_key(name):
 
 def load_peak_fit_df(store, name):
     key = peak_fit_key(name)
-    return store[key] if key in store else pd.DataFrame(columns=BIGAUSSIAN_FIT_COLUMNS)
+    frame = store[key] if key in store else pd.DataFrame(columns=BIGAUSSIAN_FIT_COLUMNS)
+    return normalize_integer_columns(frame, ("trace_id",))
 
 
 def load_peak_attributes(store, name, raw_df=None):
@@ -149,7 +177,9 @@ def prepare_peak_df_for_hdf(df):
     string_columns = {"Dataset", "edit_status", "fit_status"}
     boolean_columns = set()
     for column in df.columns:
-        if column in string_columns:
+        if column in PEAK_INTEGER_COLUMNS:
+            store_integer_column(df, column)
+        elif column in string_columns:
             df[column] = df[column].fillna("").astype(str)
         elif column in boolean_columns:
             # Store flags as ordinary 0/1 values. Some HDF viewers render
@@ -177,9 +207,12 @@ def prepare_peak_fit_df_for_hdf(df):
                 df[column] = ""
             else:
                 df[column] = np.nan
+    df = normalize_integer_columns(df, ("trace_id",))
     df = df[BIGAUSSIAN_FIT_COLUMNS]
     for column in df.columns:
-        if column in string_columns:
+        if column == "trace_id":
+            store_integer_column(df, column)
+        elif column in string_columns:
             df[column] = df[column].fillna("").astype(str)
         elif column in boolean_columns:
             df[column] = df[column].fillna(False).astype(bool).astype(np.int8)
@@ -236,6 +269,34 @@ PEAK_COLUMNS = [
 ]
 
 
+def peak_dataset_mask(frame, source):
+    """Match saved peaks to a viewer source without rewriting their provenance.
+
+    Legacy cut+filtered peaks and manually added rows without a Dataset use
+    cut_start-relative coordinates and can be overlaid on the raw trace.
+    Named denoised datasets must still match their own source exactly.
+    """
+    if "Dataset" not in frame:
+        return pd.Series(source == "Raw traces", index=frame.index)
+    labels = frame["Dataset"].fillna("")
+    if source == "Raw traces":
+        return labels.isin(["Raw traces", "cut+filtered", ""])
+    return labels.eq(source)
+
+
+def trace_cut_start(metadata, trace_id):
+    """Resolve the saved peak origin, falling back to start only if absent."""
+    row = metadata.loc[trace_id]
+    for column in ("cut_start", "start"):
+        value = row.get(column, np.nan)
+        try:
+            if pd.notna(value) and np.isfinite(float(value)):
+                return max(0, int(value))
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
 def normalize_peak_df(df):
     """Return a peak DataFrame using the current in-memory schema.
 
@@ -262,8 +323,58 @@ def normalize_peak_df(df):
     for column in PEAK_COLUMNS:
         if column not in df.columns:
             df[column] = pd.NA
+    df = normalize_integer_columns(df, PEAK_INTEGER_COLUMNS)
     extra_columns = [column for column in df.columns if column not in PEAK_COLUMNS]
     return df[PEAK_COLUMNS + extra_columns]
+
+
+def normalize_saved_peak_df(store, raw_df):
+    """Normalize saved rows and recover a verified legacy editing error.
+
+    Some legacy Added/Shifted rows stored local_argmin - cut_start, omitting
+    left_index. Only repair negative positions that reproduce that formula
+    and whose saved height matches the raw segment minimum. Valid positions
+    and the source HDF file are left untouched.
+    """
+    df = normalize_peak_df(raw_df)
+    if "modified_tab4" not in raw_df:
+        return df
+    candidates = (
+        raw_df["modified_tab4"].isin(["Added", "Shifted"])
+        & pd.to_numeric(df["peak_position"], errors="coerce").lt(0)
+        & peak_dataset_mask(df, "Raw traces")
+    )
+    metadata_key = "/trace_metadata/trace_metadata_table"
+    if not candidates.any() or metadata_key not in store:
+        return df
+    try:
+        metadata = store[metadata_key]
+    except Exception:
+        return df
+    for index in df.index[candidates]:
+        try:
+            row = df.loc[index]
+            trace_id = int(row["trace_id"])
+            offset = trace_cut_start(metadata, trace_id)
+            left, right = int(row["left_index"]), int(row["right_index"])
+            trace = store.get_node(
+                f"/trace_data/raw_traces/trace_{trace_id}"
+            )
+            if left + offset < 0 or right + offset > len(trace) or right <= left:
+                continue
+            segment = trace[left + offset:right + offset]
+            if not np.isfinite(segment).all():
+                continue
+            local_min = int(np.argmin(segment))
+            if (
+                float(raw_df.at[index, "peak_position"]) == local_min - offset
+                and np.isclose(abs(float(row["peak_heights"])), abs(float(segment[local_min])))
+            ):
+                df.at[index, "peak_position"] = local_min + left
+        except (KeyError, TypeError, ValueError, OverflowError, tb.NoSuchNodeError):
+            # Incomplete legacy metadata must not block other saved peaks.
+            continue
+    return df
 
 
 '''
@@ -311,12 +422,12 @@ class PeakAnalysisDialog(QDialog):
         self.selection_label = QLabel("Run peak analysis on on")
         self.selection_dropdown = QComboBox()
         self.selection_dropdown.addItems(
-            ["Current Category", "Selected traces", "All traces"]
+            ["Current Category", "Selected events", "All events"]
         )
         selection_layout.addWidget(self.selection_label)
         selection_layout.addWidget(self.selection_dropdown)
 
-        self.traces_label = QLabel("Traces")
+        self.traces_label = QLabel("Event data")
         self.traces_dropdown = QComboBox()
         self.refresh_trace_sources()
         selection_layout.addWidget(self.traces_label)
@@ -327,9 +438,9 @@ class PeakAnalysisDialog(QDialog):
         selection_layout.addWidget(self.maxpeak_label)
         selection_layout.addWidget(self.maxpeak_input)
 
-        self.preview_scope_label = QLabel("Preview traces")
+        self.preview_scope_label = QLabel("Preview events")
         self.preview_scope_dropdown = QComboBox()
-        self.preview_scope_dropdown.addItems(["Current category", "All traces"])
+        self.preview_scope_dropdown.addItems(["Current category", "All events"])
         selection_layout.addWidget(self.preview_scope_label)
         selection_layout.addWidget(self.preview_scope_dropdown)
         selection_layout.addStretch()
@@ -417,7 +528,9 @@ class PeakAnalysisDialog(QDialog):
             ("fit_method", "Fit method", ["curve_fit"]),
         ]:
             widget = QComboBox()
-            widget.addItems(values)
+            for value in values:
+                label = {"Event start/stop": "Event limit detection", "Full trace": "Full event"}.get(value, value)
+                widget.addItem(label, value)
             self.bigaussian_inputs[name] = widget
             label_widget = QLabel(label)
             bigaussian_layout.addWidget(label_widget, row, 0)
@@ -448,8 +561,10 @@ class PeakAnalysisDialog(QDialog):
 
         self.peakwidth_smoothing_label = QLabel("Peak-width smoothing:")
         self.peakwidth_smoothing_input = QLineEdit("5")
-        peakwidth_layout.addWidget(self.peakwidth_smoothing_label)
-        peakwidth_layout.addWidget(self.peakwidth_smoothing_input)
+        self.peakwidth_tolerance_label = QLabel("Peak-width number of strides:")
+        self.peakwidth_tolerance_input = QLineEdit("2")
+        peakwidth_layout.addWidget(self.peakwidth_tolerance_label)
+        peakwidth_layout.addWidget(self.peakwidth_tolerance_input)
 
         self.peakwidth_more_widget = QWidget()
         peakwidth_more_layout = QVBoxLayout(self.peakwidth_more_widget)
@@ -460,10 +575,8 @@ class PeakAnalysisDialog(QDialog):
         peakwidth_more_layout.addWidget(self.maxpeakwidth_label)
         peakwidth_more_layout.addWidget(self.maxpeakwidth_input)
 
-        self.peakwidth_tolerance_label = QLabel("Peak-width number of strides:")
-        self.peakwidth_tolerance_input = QLineEdit("2")
-        peakwidth_more_layout.addWidget(self.peakwidth_tolerance_label)
-        peakwidth_more_layout.addWidget(self.peakwidth_tolerance_input)
+        peakwidth_more_layout.addWidget(self.peakwidth_smoothing_label)
+        peakwidth_more_layout.addWidget(self.peakwidth_smoothing_input)
 
         self.duplicate_tolerance_label = QLabel("Duplicate peak tolerance:")
         self.duplicate_tolerance_input = QLineEdit("10")
@@ -495,15 +608,15 @@ class PeakAnalysisDialog(QDialog):
         preview_item.getAxis("bottom").setTextPen("k")
         self.main_layout.addWidget(self.preview_plot, 2, 0, 1, 3)
 
-        self.previous_preview_button = QPushButton("← Previous trace (Q)")
+        self.previous_preview_button = QPushButton("← Previous event (Q)")
         self.previous_preview_button.clicked.connect(self.previous_preview_trace)
         self.main_layout.addWidget(self.previous_preview_button, 3, 0)
 
-        self.trial_preview_button = QPushButton("Trial on current trace")
+        self.trial_preview_button = QPushButton("Trial on current event")
         self.trial_preview_button.clicked.connect(self.trial_on_current_trace)
         self.main_layout.addWidget(self.trial_preview_button, 3, 1)
 
-        self.next_preview_button = QPushButton("Next trace → (E)")
+        self.next_preview_button = QPushButton("Next event → (E)")
         self.next_preview_button.clicked.connect(self.next_preview_trace)
         self.main_layout.addWidget(self.next_preview_button, 3, 2)
 
@@ -540,17 +653,20 @@ class PeakAnalysisDialog(QDialog):
 
     def refresh_trace_sources(self):
         """Mirror Tab 3's raw/denoised trace-source choices."""
-        current_source = self.traces_dropdown.currentText() or "Raw traces"
+        current_source = self.traces_dropdown.currentData() or "Raw traces"
         sources = ["Raw traces"]
         if self.parent.is_data_denoised():
             sources.extend(
                 name for name in self.parent.denoised_list if name != "Raw traces"
             )
 
+        was_blocked = self.traces_dropdown.blockSignals(True)
         self.traces_dropdown.clear()
-        self.traces_dropdown.addItems(sources)
+        for source in sources:
+            self.traces_dropdown.addItem("Raw events" if source == "Raw traces" else source, source)
         if current_source in sources:
-            self.traces_dropdown.setCurrentText(current_source)
+            self.traces_dropdown.setCurrentIndex(self.traces_dropdown.findData(current_source))
+        self.traces_dropdown.blockSignals(was_blocked)
 
     def load_selected_trace_source(self, source, indices):
         """Load only the requested event IDs from the selected HDF trace source."""
@@ -563,7 +679,7 @@ class PeakAnalysisDialog(QDialog):
         with tb.open_file(hf_path, mode="r") as f:
             denoised_root = f.root.trace_data.denoised_traces
             if not hasattr(denoised_root, source):
-                raise ValueError(f"Trace source no longer exists: {source}")
+                raise ValueError(f"Event source no longer exists: {source}")
             source_group = denoised_root._f_get_child(source)
             for trace_id in trace_ids:
                 node_name = f"trace_{trace_id}"
@@ -612,10 +728,10 @@ class PeakAnalysisDialog(QDialog):
         self.preview_plot.clear()
         trace_id = self.current_preview_trace_id()
         if trace_id is None:
-            self.preview_plot.setTitle("Peak preview — no traces in this scope")
+            self.preview_plot.setTitle("Peak preview — no events in this scope")
             return
 
-        source = self.traces_dropdown.currentText()
+        source = self.traces_dropdown.currentData()
         try:
             traces = self.load_selected_trace_source(source, [trace_id])
             trace = np.asarray(traces[f"trace_{trace_id}"], dtype=float)
@@ -627,7 +743,7 @@ class PeakAnalysisDialog(QDialog):
             tb.NoSuchNodeError,
         ):
             self.preview_plot.setTitle(
-                f"Peak preview — trace {trace_id} unavailable in {source}"
+                f"Peak preview — event {trace_id} unavailable in {source}"
             )
             return
 
@@ -646,8 +762,7 @@ class PeakAnalysisDialog(QDialog):
             args = self.get_algorithm_arguments()
             threshold_text = ""
             is_bigaussian_preview = False
-            cut_start = self.parent.metadata_df.at[trace_id, "cut_start"]
-            offset = 0 if pd.isna(cut_start) else max(0, int(cut_start))
+            offset = trace_cut_start(self.parent.metadata_df, trace_id)
             display_offset = offset
             if self.filetype_dropdown.currentText() == "Bi-Gaussian fit":
                 is_bigaussian_preview = True
@@ -913,7 +1028,7 @@ class PeakAnalysisDialog(QDialog):
             }
             for name, widget in self.bigaussian_inputs.items():
                 if isinstance(widget, QComboBox):
-                    value = widget.currentText()
+                    value = widget.currentData()
                 elif isinstance(widget, QCheckBox):
                     value = widget.isChecked()
                 else:
@@ -947,6 +1062,7 @@ class PeakAnalysisDialog(QDialog):
     def bigaussian_args_for_trace(self, args, trace_id):
         """Add event boundaries required by the event-window core mode."""
         args = args.copy()
+        args["sample_rate_khz"] = self.parent.parent.sample_rate_khz
         args["event_start"] = self.parent.metadata_df.at[trace_id, "start"]
         args["event_end"] = self.parent.metadata_df.at[trace_id, "stop"]
         return args
@@ -983,18 +1099,18 @@ class PeakAnalysisDialog(QDialog):
             indices = self.parent.metadata_df[
                 self.parent.metadata_df["category"] == c
             ].index
-        elif self.selection_dropdown.currentText() == "Selected traces":
+        elif self.selection_dropdown.currentText() == "Selected events":
             indices = self.parent.parent.selected
-        elif self.selection_dropdown.currentText() == "All traces":
+        elif self.selection_dropdown.currentText() == "All events":
             indices = self.parent.metadata_df[
                 self.parent.metadata_df["category"] != 11
             ].index
         indices = [int(index) for index in indices]
         if not indices:
-            QMessageBox.warning(self, "No traces", "No traces were selected.")
+            QMessageBox.warning(self, "No events", "No events were selected.")
             return
 
-        dataset = self.traces_dropdown.currentText()
+        dataset = self.traces_dropdown.currentData()
         try:
             traces = self.load_selected_trace_source(dataset, indices)
         except (
@@ -1004,7 +1120,7 @@ class PeakAnalysisDialog(QDialog):
             tb.NoSuchNodeError,
         ) as exc:
             QMessageBox.warning(
-                self, "Unable to load traces", f"Could not load {dataset}: {exc}"
+                self, "Unable to load events", f"Could not load {dataset}: {exc}"
             )
             return
         peak_frames = []
@@ -1040,10 +1156,7 @@ class PeakAnalysisDialog(QDialog):
                 print(f"Skipping missing trace {i} in {dataset}")
                 continue
             full_trace = np.asarray(traces[trace_name], dtype=float).copy()
-            tracestart = self.parent.metadata_df.at[i, "cut_start"]
-            if pd.isna(tracestart) and "start" in self.parent.metadata_df:
-                tracestart = self.parent.metadata_df.at[i, "start"]
-            offset = 0 if pd.isna(tracestart) else max(0, int(tracestart))
+            offset = trace_cut_start(self.parent.metadata_df, i)
             if offset >= len(full_trace):
                 print(f"Skipping trace {i}: cut_start {offset} is outside the trace")
                 continue
@@ -1168,7 +1281,7 @@ class PeakAnalysisDialog(QDialog):
                 )
             return values
 
-        return pd.DataFrame(
+        return normalize_peak_df(pd.DataFrame(
             {
                 "trace_id": np.full(size, trace_id),
                 "peak_id": np.arange(size),
@@ -1182,7 +1295,7 @@ class PeakAnalysisDialog(QDialog):
                 "edit_status": np.full(size, algorithm_name, dtype=object),
             },
             columns=PEAK_COLUMNS,
-        )
+        ))
 
     def select_peaks(self, peak_df):
         """Select the strongest peaks, then number them from left to right."""
@@ -1225,7 +1338,8 @@ class PeakAnalysisDialog(QDialog):
             left_index = int(peak_df.at[row_index, "left_index"])
             right_index = int(peak_df.at[row_index, "right_index"])
             peak_df.at[row_index, "integral (fC)"] = misc.calc_integral(
-                -trace[left_index:right_index]
+                -trace[left_index:right_index],
+                misc.us_per_sample(self.parent.parent.sample_rate_khz),
             )
         return peak_df
 
@@ -1252,7 +1366,10 @@ class PeakAnalysisDialog(QDialog):
             left_index = int(properties["left_ips"][n_peak])
             right_index = int(properties["right_ips"][n_peak])
             # calculate integral of peak
-            integral = misc.calc_integral(-trace[left_index:right_index])
+            integral = misc.calc_integral(
+                -trace[left_index:right_index],
+                misc.us_per_sample(self.parent.parent.sample_rate_khz),
+            )
             # add integral to properties
             properties["integral (fC)"].append(integral)
         peak_df = self.build_peak_df(
@@ -1516,7 +1633,7 @@ class LoadPeaksDialog(QDialog):
             }.issubset(raw_df.columns):
                 raise ValueError("Not a peak DataFrame (missing peak identifiers).")
             attributes = load_peak_attributes(store, df_name, raw_df)
-            df = normalize_peak_df(raw_df)
+            df = normalize_saved_peak_df(store, raw_df)
             fit_df = load_peak_fit_df(store, df_name)
         return df, fit_df, attributes
 
@@ -1610,9 +1727,6 @@ class LoadPeaksDialog(QDialog):
 # Bi-Gaussian peak detection and baseline fitting
 # ---------------------------------------------------------------------------
 
-_trapz = getattr(np, "trapezoid", np.trapz)
-
-
 def _bigaussian_noise_std(y):
     if pywt is not None:
         detail = pywt.wavedec(y, "db4", level=1)[-1]
@@ -1701,6 +1815,7 @@ def fit_bigaussian_trace(
     peak_positions=None,
     core_bounds=None,
     baseline_override=None,
+    sample_rate_khz=1000.0,
 ):
     """Fit one trace and return peak rows, one event-fit row, and overlay data."""
     y = np.asarray(y, dtype=float)
@@ -1723,7 +1838,7 @@ def fit_bigaussian_trace(
         )
     elif core_mode == "Event start/stop":
         if event_start is None or event_end is None:
-            raise ValueError("Event start/stop metadata is unavailable")
+            raise ValueError("Event limit metadata is unavailable")
         local_start = int(event_start) + int(start_inset) - valid_start
         local_end = int(event_end) - int(end_inset) - valid_start
     else:
@@ -1929,6 +2044,7 @@ def fit_bigaussian_trace(
         )
         area = (
             bigaussian_full_integral(amplitude, sigma_left, sigma_right)
+            * misc.us_per_sample(sample_rate_khz)
             if popt is not None
             else np.nan
         )
@@ -1993,7 +2109,9 @@ def fit_bigaussian_trace(
         "reconstructed": reconstructed,
     }
     return (
-        pd.DataFrame(peak_rows),
-        pd.DataFrame([fit_row], columns=BIGAUSSIAN_FIT_COLUMNS),
+        normalize_peak_df(pd.DataFrame(peak_rows)),
+        normalize_integer_columns(
+            pd.DataFrame([fit_row], columns=BIGAUSSIAN_FIT_COLUMNS), ("trace_id",)
+        ),
         overlay,
     )
