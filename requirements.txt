@@ -13,5 +13,4 @@ nptdms==1.12.1
 pyabf==2.3.8
 PyWavelets==1.10.0
 scikit-learn==1.9.1
-pytest==9.1.1
-pytest-qt==4.5.0
+umap-learn==0.5.12
