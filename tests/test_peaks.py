@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 import peaks
 
@@ -220,3 +221,70 @@ def test_checked_in_legacy_peak_table_normalizes_to_current_schema(testdata_dir)
     assert "modified_tab4" not in normalized.columns
     assert normalized.loc[0, "edit_status"] == "Dummy"
     assert list(normalized.columns[: len(peaks.PEAK_COLUMNS)]) == peaks.PEAK_COLUMNS
+
+
+def test_peak_and_fit_hdf_use_integer_ids_and_sample_positions(tmp_path):
+    frame, fits, _ = peaks.fit_bigaussian_trace(
+        synthetic_trace(), 12.0, "Raw traces", n_peaks=2,
+        prominence_scale=3, core_mode="Full trace",
+    )
+    for column in ("trace_id", "peak_id", "peak_position"):
+        assert pd.api.types.is_integer_dtype(frame[column])
+    assert pd.api.types.is_integer_dtype(fits["trace_id"])
+    # Sub-sample fitted centres keep their precision independently of positions.
+    frame.loc[0, "fit_center"] = 182.375
+    path = tmp_path / "integer_peaks.h5"
+    with pd.HDFStore(path, "w") as store:
+        store.put("/peak_data/demo", peaks.prepare_peak_df_for_hdf(frame), format="table")
+        store.put(peaks.peak_fit_key("demo"), peaks.prepare_peak_fit_df_for_hdf(fits), format="table")
+    with pd.HDFStore(path, "r") as store:
+        saved = store["/peak_data/demo"]
+        for column in ("trace_id", "peak_id", "peak_position"):
+            assert saved[column].dtype == np.dtype("int64")
+        assert store[peaks.peak_fit_key("demo")]["trace_id"].dtype == np.dtype("int64")
+        assert saved.at[0, "fit_center"] == 182.375
+        assert not any(column.endswith("_missing") for column in saved)
+
+
+def test_missing_integer_values_survive_hdf_round_trip(tmp_path):
+    frame = peaks.normalize_peak_df(pd.DataFrame({
+        "trace_id": [3.0, np.nan], "peak_id": [0.0, np.nan],
+        "peak_position": [0.0, np.nan], "Dataset": ["Raw traces", "Raw traces"],
+    }))
+    path = tmp_path / "missing_positions.h5"
+    with pd.HDFStore(path, "w") as store:
+        store.put("/peak_data/demo", peaks.prepare_peak_df_for_hdf(frame), format="table")
+        store.put(peaks.peak_fit_key("demo"), peaks.prepare_peak_fit_df_for_hdf(
+            pd.DataFrame({"trace_id": [3.0, np.nan]})
+        ), format="table")
+    with pd.HDFStore(path, "r") as store:
+        saved = store["/peak_data/demo"]
+        for column in ("trace_id", "peak_id", "peak_position"):
+            assert saved[column].dtype == np.dtype("int64")
+        reloaded = peaks.normalize_peak_df(saved)
+        fits = peaks.load_peak_fit_df(store, "demo")
+        # Preparing an already stored fit frame must retain its missing ID.
+        fits_again = peaks.prepare_peak_fit_df_for_hdf(store[peaks.peak_fit_key("demo")])
+    for column in ("trace_id", "peak_id", "peak_position"):
+        assert pd.api.types.is_integer_dtype(reloaded[column])
+        assert pd.isna(reloaded.at[1, column])
+    assert reloaded.at[0, "peak_position"] == 0
+    assert not any(column.endswith("_missing") for column in reloaded)
+    assert fits["trace_id"].tolist()[0] == 3
+    assert pd.isna(fits.at[1, "trace_id"])
+    assert fits_again.at[1, "_trace_id_missing"] == 1
+    integer_columns = ["trace_id", "peak_id", "peak_position"]
+    pd.testing.assert_frame_equal(reloaded[integer_columns], frame[integer_columns])
+
+
+def test_integer_normalization_does_not_truncate_fractional_ids():
+    with pytest.raises(ValueError, match="whole-number IDs"):
+        peaks.normalize_peak_df(pd.DataFrame({"trace_id": [3.25]}))
+
+
+def test_float_peak_positions_become_nearest_samples_without_changing_fit_centres():
+    normalized = peaks.normalize_peak_df(pd.DataFrame({
+        "trace_id": [3.0], "peak_id": [0.0], "peak_position": [12.75], "fit_center": [12.75],
+    }))
+    assert normalized.at[0, "peak_position"] == 13
+    assert normalized.at[0, "fit_center"] == 12.75

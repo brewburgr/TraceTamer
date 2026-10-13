@@ -100,5 +100,5 @@ def test_legacy_peak_table_is_present_and_readable(testdata_dir):
     with pd.HDFStore(path, mode="r") as store:
         peak_data = store["/peak_data/peak_df_1"]
 
-    assert len(peak_data) == 1
+    assert len(peak_data) == 4
     assert {"trace_id", "peak_id", "peak_position"}.issubset(peak_data.columns)

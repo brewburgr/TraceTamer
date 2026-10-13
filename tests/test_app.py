@@ -8,18 +8,45 @@ import main
 
 def test_application_starts_with_current_controls(app):
     assert app.windowTitle() == "Interactive Plot GUI"
-    assert [app.tab_widget.tabText(i) for i in range(4)] == [
-        "Load and Histogram",
-        "2D Representation",
-        "Class overview & Peak analysis",
-        "Single event viewer",
+    assert [app.tab_widget.tabText(i) for i in range(5)] == [
+        "Tab 0: Event extraction",
+        "Tab 1: Histograms, HDF5 creation",
+        "Tab 2: 2D Representation",
+        "Tab 3: Class overview & Peak analysis",
+        "Tab 4: Single event viewer",
     ]
     assert app.tab_widget.isTabEnabled(0)
-    assert not any(app.tab_widget.isTabEnabled(i) for i in range(1, 4))
+    assert app.tab_widget.isTabEnabled(1)
+    assert not any(app.tab_widget.isTabEnabled(i) for i in range(2, 5))
     assert app.load_button.text() == "Load HDF"
     assert app.save_button.text().startswith("Save HDF")
-    assert app.plot1.btn_load_data.text() == "Load Data"
-    assert app.plot1.btn_process.text() == "Pre-process data"
+    assert app.plot0.btn_select_input.text() == "Load traces"
+    assert app.plot1.btn_load_data.text() == "Load events"
+    assert app.plot1.btn_process.text() == "Refine event limits and create HDF5"
+
+
+def test_window_title_follows_input_folder_and_hdf_context(app, monkeypatch, tmp_path):
+    view = app.plot0
+    folder = tmp_path / "recordings"
+    view.tdms_files = [str(folder / "source.tdms")]
+    view.update_input_file_details(folder)
+    assert app.windowTitle() == f"{app.base_title} - {folder}"
+    assert view.current_folder_label.toolTip() == f"Current folder: {folder}"
+
+    app.hdf_filepath = str(tmp_path / "analysis.h5")
+    monkeypatch.setattr(app, "save_hdf", lambda: True)
+    monkeypatch.setattr(app.plot1, "import_hdf_data", lambda: None)
+    app.update_window_title()
+    assert app.windowTitle() == f"{app.base_title} - {folder}"
+    app.tab_widget.setCurrentIndex(1)
+    assert app.windowTitle() == f"{app.base_title} - analysis.h5"
+    app.tab_widget.setCurrentIndex(0)
+    assert app.windowTitle() == f"{app.base_title} - {folder}"
+    view.on_clear_files_clicked()
+    assert app.windowTitle() == f"{app.base_title} - analysis.h5"
+    app.hdf_filepath = None
+    app.update_window_title()
+    assert app.windowTitle() == app.base_title
 
 
 def test_create_hdf_builds_current_top_level_schema(app, tmp_path):
@@ -41,8 +68,8 @@ def test_create_hdf_builds_current_top_level_schema(app, tmp_path):
     app.hdf_filepath = None
 
 
-def test_save_hdf_reports_failure(app, monkeypatch):
-    app.hdf_filepath = "unwritable.h5"
+def test_save_hdf_reports_failure(app, monkeypatch, tmp_path):
+    app.create_hdf(custom_path=str(tmp_path / "unwritable.h5"))
     messages = []
     monkeypatch.setattr(app, "warning", messages.append)
 
@@ -64,7 +91,10 @@ def test_save_hdf_updates_metadata_in_a_temporary_legacy_copy(
     destination.write_bytes(legacy_hdf_path.read_bytes())
     app.hdf_filepath = str(destination)
     app.plot1.import_hdf_data()
+    assert app.plot0.sending_blocked
+    assert app.tab_widget.isTabEnabled(0)
     app.plot1.metadata_df.loc[0, "category"] = 7
+    app.current_tab = 1
 
     assert app.save_hdf() is True
 
