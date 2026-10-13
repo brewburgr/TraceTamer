@@ -51,7 +51,7 @@ from shapely.geometry import Point
 
 def available_embedding_methods():
     """Return embedding methods in preferred order for installed packages."""
-    methods = ["t-SNE", "Isomap", "PCA"]
+    methods = ["t-SNE", "UMAP", "Isomap", "PCA"]
     if importlib.util.find_spec("phate") is not None:
         methods.insert(0, "PHATE")
     return methods
@@ -2434,6 +2434,11 @@ class TraceVisualizerPyQtGraph(QWidget):
                 ("Decay:", "10"),
                 ("Diffusion time:", "auto"),
             ],
+            "UMAP": [
+                ("Neighbours:", "15"),
+                ("Minimum distance:", "0.1"),
+                ("Metric:", "euclidean"),
+            ],
             "Isomap": [
                 ("Neighbours:", "5"),
                 ("Metric:", "minkowski"),
@@ -2460,6 +2465,19 @@ class TraceVisualizerPyQtGraph(QWidget):
         """Explain how the selected method's parameters affect embedding shape."""
         method = self.embedding_method_combo.currentText()
         explanations = {
+            "UMAP": (
+                "Neighbours\n"
+                "Controls the balance between local detail and broader structure. "
+                "Try 5-50; it must be at least 2 and lower than the number of included events.\n\n"
+                "Minimum distance\n"
+                "Controls how tightly points pack together. Lower values form tighter "
+                "groups; higher values spread them out. Range: 0-1; default: 0.1.\n\n"
+                "Metric\n"
+                "Chooses how distances between input traces are measured. "
+                "Common choices: euclidean, manhattan, cosine and correlation.\n\n"
+                "The random seed is fixed at 42 for repeatable results. "
+                "Gaps and cluster sizes in this map are not physical measurements."
+            ),
             "t-SNE": (
                 "Learning rate\n"
                 "Controls how far points move on each step. Too low can make a tight "
@@ -2606,6 +2624,32 @@ class TraceVisualizerPyQtGraph(QWidget):
                 init="random",
                 method="exact" if dimension_count > 3 else "barnes_hut",
                 verbose=0,
+            )
+        elif method == "UMAP":
+            neighbours = int(first)
+            if not 2 <= neighbours < sample_count:
+                raise ValueError(
+                    f"Neighbours must be between 2 and {sample_count - 1}."
+                )
+            min_dist = float(second)
+            if not 0 <= min_dist <= 1:
+                raise ValueError("Minimum distance must be between 0 and 1.")
+            if not third:
+                raise ValueError("Choose a distance metric, such as euclidean.")
+            try:
+                from umap import UMAP
+            except ImportError as exc:
+                raise ImportError(
+                    "UMAP is unavailable. Install dependencies from program/requirements.txt."
+                ) from exc
+            return UMAP(
+                n_components=dimension_count,
+                n_neighbors=neighbours,
+                min_dist=min_dist,
+                metric=third,
+                random_state=42,
+                n_jobs=1,
+                init="random" if sample_count <= dimension_count + 1 else "spectral",
             )
         elif method == "Isomap":
             neighbours = int(first)

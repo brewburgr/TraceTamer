@@ -807,23 +807,9 @@ class LoadAndHistPyQtGraph(QWidget):
         controls_layout = QHBoxLayout(controls_group)
 
         # Main controls in one row
-        self.btn_load_data = QPushButton("Load Data")
-        self.btn_load_data.clicked.connect(lambda: self.on_load_data_clicked(tdms=True))
+        self.btn_load_data = QPushButton("Load events")
+        self.btn_load_data.clicked.connect(self.open_load_events_dialog)
         controls_layout.addWidget(self.btn_load_data)
-
-        """
-        # numpy loading button
-        self.btn_load_data_numpy = QPushButton("Load Data (NPZ/NPY)")
-        self.btn_load_data_numpy.clicked.connect(self.on_load_data_numpy_clicked)
-        controls_layout.addWidget(self.btn_load_data_numpy)
-
-        # hdf5 loading button for max custom hdf5 loading 
-        self.btn_load_data_hdf5 = QPushButton("Load Data (hdf5)")
-        self.btn_load_data_hdf5.clicked.connect(
-            lambda: self.on_load_data_clicked(tdms=False)
-        )
-        controls_layout.addWidget(self.btn_load_data_hdf5)
-        """
 
         self.btn_threshold = QPushButton(
             f"Event duration limit: {self.threshold}\n(click to change)"
@@ -924,6 +910,40 @@ class LoadAndHistPyQtGraph(QWidget):
             return
 
         self._finalize_loaded_data()
+
+    def open_load_events_dialog(self):
+        """Choose an event source before opening its file or folder picker."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Load events")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Choose the event source:"))
+        choices = [
+            ("TDMS events (select files)", self.on_load_data_tdms_files_clicked),
+            ("TDMS events (folder)", self.on_load_data_clicked),
+            ("NumPy events (NPZ/NPY)", self.on_load_data_numpy_clicked),
+            ("Custom HDF5 events (current_data)",
+             lambda: self.on_load_data_clicked(tdms=False)),
+        ]
+        selected = []
+        for label, loader in choices:
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda checked=False, load=loader: (selected.append(load), dialog.accept())
+            )
+            layout.addWidget(button)
+        cancel_button = QPushButton("Cancel")
+        cancel_button.clicked.connect(dialog.reject)
+        layout.addWidget(cancel_button)
+        if dialog.exec() == QDialog.DialogCode.Accepted and selected:
+            selected[0]()
+
+    def on_load_data_tdms_files_clicked(self):
+        """Load only the individually selected TDMS event files."""
+        filenames, _ = QFileDialog.getOpenFileNames(
+            self, "Select TDMS events", "", "TDMS files (*.tdms)"
+        )
+        if filenames and self._load_tdms_events(filenames):
+            self._finalize_loaded_data()
 
     def on_load_data_numpy_clicked(self):
         """Load NPZ entries or entries along an NPY array's outer dimension."""
@@ -1043,18 +1063,14 @@ class LoadAndHistPyQtGraph(QWidget):
         self.plot_allpoints_histogram()
 
     def on_load_data_tdms_clicked(self):
-        """Load .tdms files from a folder and create histograms."""
-        folder = QFileDialog.getExistingDirectory(None, "Open TDMS Folder")
+        """Load all .tdms event files in a folder."""
+        folder = QFileDialog.getExistingDirectory(self, "Open TDMS event folder")
         if not folder:
             return False
+        return self._load_tdms_events(sorted(glob.glob(os.path.join(folder, "*.tdms"))))
 
-        self.datapath = folder
-        self.parent.datapath = folder
-        tdms_files = glob.glob(os.path.join(folder, "*.tdms"))
-
-        if not tdms_files:
-            self.warning("No TDMS files found in the selected folder.")
-            return False
+    def _load_tdms_events(self, tdms_files):
+        """Share TDMS reading and correction between file and folder selection."""
 
         # Filter out unwanted files
         filtered_files = [
@@ -1062,6 +1078,13 @@ class LoadAndHistPyQtGraph(QWidget):
             for f in tdms_files
             if "Timed events.tdms" not in f and "Multicolumn.tdms" not in f
         ]
+
+        if not filtered_files:
+            self.warning("No TDMS event files found in the selection.")
+            return False
+
+        self.datapath = os.path.dirname(os.path.abspath(filtered_files[0]))
+        self.parent.datapath = self.datapath
 
         self.file_names = filtered_files
         self.numfiles = len(filtered_files)
@@ -1159,6 +1182,10 @@ class LoadAndHistPyQtGraph(QWidget):
                     ]
                     self.rawfilelengths = [len(arr) for arr in self.raw_traces_mem]
                     self.numfiles = len(self.raw_traces_mem)
+                    self.file_names = [hdf_file] * self.numfiles
+                    self.trace_sources = [
+                        f"{hdf_file}:{name}" for name in trace_names
+                    ]
                     self.tab0_event_bounds = None
                     self.detection_parameters = None
                     print(f"Successfully loaded {self.numfiles} traces from HDF5.")

@@ -68,6 +68,10 @@ TDMS_FILES = "TDMS (select files)"
 TDMS_FOLDER = "TDMS (folder)"
 ABF_FILES = ".abf"
 
+ACCEPTED_EVENT_COLOR = (87, 227, 137)
+REJECTED_EVENT_COLOR = (224, 27, 36)
+CURRENT_EVENT_COLOR = (255, 123, 5)
+
 # Event gallery view modes, mapping onto the Event data attributes.
 RAW = "Raw"
 DOWNSAMPLED = "Downsampled"
@@ -278,7 +282,7 @@ class EventExtractorPyQtGraph(QWidget):
         if abf_available():
             self.input_format_combo.addItem(ABF_FILES)
         button_row.addWidget(self.input_format_combo, stretch=1)
-        self.btn_select_input = QPushButton("Load data")
+        self.btn_select_input = QPushButton("Load traces")
         button_row.addWidget(self.btn_select_input)
         self.btn_clear_files = QPushButton("Clear")
         button_row.addWidget(self.btn_clear_files)
@@ -1782,7 +1786,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Could not read {os.path.basename(trace.get_name())}: {exc}")
             return
 
-        self.trace_plot.plot(timebase, samples, pen="b", name=view)
+        self.trace_plot.plot(timebase, samples, pen="k", name=view)
 
         if with_baseline and view != BASELINE_CORRECTED:
             # Estimated in downsampled space, so drawn on its own timebase; both
@@ -1994,7 +1998,7 @@ class EventExtractorPyQtGraph(QWidget):
         if not self.show_events_check.isChecked():
             return
         for event in found:
-            color = (200, 40, 40) if event.reject else (0, 130, 0)
+            color = REJECTED_EVENT_COLOR if event.reject else ACCEPTED_EVENT_COLOR
             region = pg.LinearRegionItem(
                 self._event_span(event),
                 movable=False,
@@ -2008,8 +2012,8 @@ class EventExtractorPyQtGraph(QWidget):
         self.current_event_region = pg.LinearRegionItem(
             (0, 0),
             movable=False,
-            brush=pg.mkBrush(0, 170, 0, 90),
-            pen=pg.mkPen(0, 130, 0),
+            brush=pg.mkBrush(*ACCEPTED_EVENT_COLOR, 90),
+            pen=pg.mkPen(*ACCEPTED_EVENT_COLOR),
         )
         self.current_event_region.setZValue(-5)
         self.trace_plot.addItem(self.current_event_region)
@@ -2017,9 +2021,12 @@ class EventExtractorPyQtGraph(QWidget):
         # angle=-90 points the arrow down, with its body above the tip.
         self.current_event_arrow = pg.ArrowItem(
             angle=-90,
-            headLen=20,
-            brush=pg.mkBrush(0, 170, 0),
-            pen=pg.mkPen(0, 130, 0),
+            headLen=32,
+            headWidth=22,
+            tailLen=16,
+            tailWidth=5,
+            brush=pg.mkBrush(*CURRENT_EVENT_COLOR),
+            pen=pg.mkPen(*CURRENT_EVENT_COLOR),
         )
         self.current_event_arrow.setZValue(10)
         self.trace_plot.addItem(self.current_event_arrow, ignoreBounds=True)
@@ -2064,9 +2071,9 @@ class EventExtractorPyQtGraph(QWidget):
 
         if self.current_event_region is not None:
             color = (
-                (200, 40, 40)
+                REJECTED_EVENT_COLOR
                 if self.events[self.current_event_idx].reject
-                else (0, 130, 0)
+                else ACCEPTED_EVENT_COLOR
             )
             self.current_event_region.setBrush(pg.mkBrush(*color, 90))
             for line in self.current_event_region.lines:
@@ -2074,13 +2081,9 @@ class EventExtractorPyQtGraph(QWidget):
             self.current_event_region.setRegion(span)
             self.current_event_region.setVisible(True)
         if self.current_event_arrow is not None:
-            color = (
-                (200, 40, 40)
-                if self.events[self.current_event_idx].reject
-                else (0, 130, 0)
-            )
             self.current_event_arrow.setStyle(
-                brush=pg.mkBrush(*color), pen=pg.mkPen(*color)
+                brush=pg.mkBrush(*CURRENT_EVENT_COLOR),
+                pen=pg.mkPen(*CURRENT_EVENT_COLOR),
             )
             self.current_event_arrow.setVisible(True)
             self.position_current_event_arrow(span)
@@ -2099,7 +2102,8 @@ class EventExtractorPyQtGraph(QWidget):
         top = view_box.viewRange()[1][1]
         pixel_height = view_box.viewPixelSize()[1]
         # Drop the tip clear of the top edge so the arrow body stays on screen.
-        arrow.setPos((span[0] + span[1]) / 2, top - 30 * pixel_height)
+        marker_height = arrow.opts["headLen"] + arrow.opts["tailLen"] + 10
+        arrow.setPos((span[0] + span[1]) / 2, top - marker_height * pixel_height)
 
     def on_trace_range_changed(self, *args):
         """Keep the arrow pinned to the top of the axes when the view moves."""
@@ -2233,7 +2237,7 @@ class EventExtractorPyQtGraph(QWidget):
             return
 
         step = increment or 1.0
-        self.event_plot.plot(np.arange(len(data)) * step, data, pen="b")
+        self.event_plot.plot(np.arange(len(data)) * step, data, pen="k")
 
         # Where the extractor put the event's limits, the rest being padding.
         downsampled = self.event_view_combo.currentText() in (
@@ -2299,7 +2303,7 @@ class EventExtractorPyQtGraph(QWidget):
             dialog.setWindowTitle("Files already loaded")
             dialog.setIcon(QMessageBox.Icon.Question)
             dialog.setText(
-                "Load data adds the selected files to the existing input list. "
+                "Load traces adds the selected files to the existing input list. "
                 "It does not remove the files already loaded.\n\n"
                 "Choose Continue to keep them, or Clear & continue to remove "
                 "the existing files and detected events before loading new data."
