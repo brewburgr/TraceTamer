@@ -1,12 +1,15 @@
 # TraceTamer
 
 TraceTamer is a desktop application for solid-state nanopore event analysis.
-It brings recording inspection, event extraction, preprocessing, classification
-and peak analysis into a five-tab workflow, using HDF5 analysis files to move
-between stages.
+It unifies current trace inspection, event extraction, event classification
+and peak analysis into a single program. All data and metadata is stored in a single, easily portable HDF5 file.
 
-The previous, developer-oriented README is preserved in
-[README_legacy.md](README_legacy.md).
+## Common issues
+### Interface too large/small
+Depending on screen resolution and scaling (often by default enabled in Windows), the user interface may appear to big or small. To alleviate this issue, users can edit line 7 in "main.py" by adapting the scale factor (e.g. 0.7 if the interface is too big).
+```powershell
+ os.environ["QT_SCALE_FACTOR"] = "1"
+```
 
 ## Installation and launch
 
