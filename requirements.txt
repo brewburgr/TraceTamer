@@ -1,5 +1,4 @@
-# Target: standard 64-bit CPython 3.14.8 (Windows); see DEPENDENCY_UPGRADE.md.
-# PHATE's old dependency stack is incompatible; Tab 2 provides Isomap instead.
+# Target: standard 64-bit CPython 3.14.8 (Windows);
 numpy==2.5.4
 scipy==1.18.1
 PyQt6==6.11.0
