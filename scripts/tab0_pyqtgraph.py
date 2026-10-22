@@ -1663,6 +1663,13 @@ class EventExtractorPyQtGraph(QWidget):
             )
 
         refresh_progress()
+        # Check whether the files contain tick counts for timestamping or not, get the timestamp for the start of the measurement if so
+        if self.has_tick_files == False: # This makes sure not to halve the file list if it's already been halved
+            self.first_tick_file_index = int(len(self.tdms_files)/2)
+            if "time" in self.tdms_files[self.first_tick_file_index]:
+                self.tick_files = self.tdms_files[self.first_tick_file_index:] # Splits the file list in two
+                self.tdms_files = self.tdms_files[:self.first_tick_file_index]
+                self.has_tick_files = True
         try:
             self.traces_manager = traces_manager_from_filelist(
                 [name for name in self.tdms_files if name not in self.abf_sources],
@@ -1692,6 +1699,22 @@ class EventExtractorPyQtGraph(QWidget):
                     trace.set_time_increment(self._tdms_increment)
             self.current_trace_idx = 0
             self._set_trace_controls_enabled(True)
+            # Get the timestamp for the start of the measurement
+            if self.has_tick_files = True:
+                try:
+                    self.ticks_manager = traces_manager_from_filelist(
+                        [name for name in self.tick_files],
+                        lazy=True,
+                        progress_callback=refresh_progress,
+                    )
+                    self.ticks_manager.traces.sort(key=lambda trace: trace.get_name())
+                    first_tick_file = self.ticks_manager[0]
+                    tick_view = self.trace_view_combo.currentText()
+                    tick_samples, tick_timebase = self.trace_view_data(first_tick_file, tick_view)
+                    self.first_timestamp = tick_samples[0]/1000
+                except Exception as exc:
+                    self.warning(f"Could not build ticks_manager")
+                    return
         finally:
             progress.close()
         if any(trace.include for trace in self.traces_manager):
@@ -1786,6 +1809,16 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Could not read {os.path.basename(trace.get_name())}: {exc}")
             return
 
+        if self.has_tick_files == True:
+            try:
+                tick_file = self.ticks_manager[self.current_trace_idx]
+                tick_samples, tick_timebase = self.trace_view_data(tick_file, view)
+                self.current_ticks = tick_samples
+                self.current_ticks_index = [tick_idx*len(samples)/len(tick_samples) for tick_idx in tick_samples]
+            except Exception as exc:
+                self.warning(f"Could not read {os.path.basename(tick_file.get_name())}: {exc}")
+                return
+
         self.trace_plot.plot(timebase, samples, pen="k", name=view)
 
         if with_baseline and view != BASELINE_CORRECTED:
@@ -1825,6 +1858,7 @@ class EventExtractorPyQtGraph(QWidget):
             f"Trace {self.current_trace_idx + 1}/{len(self.tdms_files)}: "
             f"{os.path.basename(trace.get_name())}"
         )
+
 
     # -------------------------------
     # Baseline estimation
@@ -2221,6 +2255,11 @@ class EventExtractorPyQtGraph(QWidget):
             if event.ds is not None
             else (event.file_idx_start, event.file_idx_end)
         )
+        if self.has_tick_files == True:
+            # Use event start to determine event timestamp
+            interpolated_tick = np.interp(start, self.current_ticks_index, self.current_ticks)
+            event.timestamp = interpolated_tick/1000 - self.first_timestamp
+
         self.event_plot.setTitle(
             f"{caption} - {self.event_position()} - samples {start}-{end}",
             color="#b02020" if event.reject else "#000000",
@@ -2296,6 +2335,7 @@ class EventExtractorPyQtGraph(QWidget):
     # Handlers
     # -------------------------------
     def on_select_input_clicked(self):
+        self.has_tick_files = False # Flags whether the events have tick counts or not; resets whenever new files are loaded
         if self._plotting_run is not None:
             return
         if self.tdms_files:
