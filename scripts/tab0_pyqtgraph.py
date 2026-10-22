@@ -1700,7 +1700,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.current_trace_idx = 0
             self._set_trace_controls_enabled(True)
             # Get the timestamp for the start of the measurement
-            if self.has_tick_files = True:
+            if self.has_tick_files == True:
                 try:
                     self.ticks_manager = traces_manager_from_filelist(
                         [name for name in self.tick_files],
