@@ -214,24 +214,81 @@ class Event:
         core = self.file_idx_end - self.file_idx_start + 1
         if downsampled:
             return self.lead_padding_ds, self.lead_padding_ds + core
+        if self.raw_coords is not None:
+            return self.lead_padding_raw, self.lead_padding_raw + self.raw_coords[1] - self.raw_coords[0] + 1
         factor = self.downsample_factor if self.ds is not None else 1
         return self.lead_padding_raw, self.lead_padding_raw + core * factor
 
     def raw_file_coords(self) -> tuple[int, int]:
         """Event start and end as raw-resolution sample indices in the source file."""
+        if self.raw_coords is not None:
+            return self.raw_coords
         factor = self.downsample_factor
-        return self.file_idx_start * factor, self.file_idx_end * factor
+        return self.file_idx_start * factor, (self.file_idx_end + 1) * factor - 1
 
 class EventManager:
     def __init__(self) -> None:
         self.events: dict[str, Event] = {}
+        # First-sample time in seconds relative to each source's experiment start.
+        # No absolute timestamps or persisted detection state are stored here.
+        self.experiment_time_offsets: dict[str, float] = {}
+
+    def experiment_time_bounds(self, event: Event) -> tuple[float, float] | None:
+        """Event start/last-sample times in experiment-relative seconds.
+
+        Uses raw event limits, excluding padding and retaining sub-decimation
+        precision. None means the source timing or sample interval is unknown.
+        """
+        offset = self.experiment_time_offsets.get(event.file)
+        increment = event.time_increment_raw
+        if offset is None or increment is None:
+            return None
+        if event.raw_coords is None and event.ds is None:
+            start, end = event.file_idx_start, event.file_idx_end
+        else:
+            start, end = event.raw_file_coords()
+        return offset + start * increment, offset + end * increment
 
     def add_event(self, event: Event) -> None:
         self.events[event.name] = event
 
     def remove_event(self, name: str) -> Event | None:
-        """Drop the named event, returning it so the caller can restore it."""
-        return self.events.pop(name, None)
+        """Reject the named event while retaining it for browsing and restoration."""
+        return self.set_rejected(name, True)
+
+    def set_rejected(self, name: str, rejected: bool,
+                     reason: str | None = "manual") -> Event | None:
+        event = self.events.get(name)
+        if event is not None:
+            if rejected:
+                event.rejection_reasons.add(reason or "manual")
+            elif reason is None:
+                event.rejection_reasons.clear()
+            else:
+                event.rejection_reasons.discard(reason)
+        return event
+
+    @property
+    def accepted_events(self) -> list[Event]:
+        """Events eligible for export, in browsing order."""
+        return [event for event in self.events.values() if not event.reject]
+
+    def apply_filters(self, limits: dict[str, tuple[float, float]],
+                      events: list[Event] | None = None,
+                      override_manual: bool = False) -> None:
+        """Update filter rejection, optionally replacing all previous decisions."""
+        decisions = []
+        for event in self.events.values() if events is None else events:
+            failed = False
+            if limits:
+                values = event.filter_values()
+                failed = any(not np.isfinite(values[key]) or not lower <= values[key] <= upper
+                             for key, (lower, upper) in limits.items())
+            decisions.append((event, failed))
+        for event, failed in decisions:
+            if override_manual:
+                event.rejection_reasons.clear()
+            self.set_rejected(event.name, failed, reason="filter")
 
     def __len__(self) -> int:
         return len(self.events)

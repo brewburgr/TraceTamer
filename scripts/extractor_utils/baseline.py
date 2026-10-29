@@ -1,6 +1,6 @@
 from typing import NoReturn, Any
 import numpy as np
-from scipy.ndimage import gaussian_filter, rank_filter, grey_closing
+from scipy.ndimage import gaussian_filter, rank_filter, grey_closing, uniform_filter1d
 from math import floor
 
 class BaselineEstimator:
@@ -51,7 +51,7 @@ class MorphologicalEstimator(BaselineEstimator):
         return opened
 
 class RankEstimator(BaselineEstimator):
-    def __init__(self, kernel_size: int = 1000, percentile: float = 50) -> None:
+    def __init__(self, kernel_size: int | None = 1000, percentile: float = 50) -> None:
         super().__init__()
         self.settings["kernel_size"] = kernel_size
         self.settings["rank"] = percentile
@@ -71,9 +71,28 @@ class RankEstimator(BaselineEstimator):
         self.name = "Rank Estimator"
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
+        if self.settings["kernel_size"] is None:
+            return np.full(data.shape, np.percentile(data, self.settings["rank"]), dtype=float)
         rank = floor((self.settings["rank"]/100 * self.settings["kernel_size"]))
         size = self.settings["kernel_size"]
         return rank_filter(data,
                            rank=rank,
                            size=size
                            )
+
+
+class MeanEstimator(BaselineEstimator):
+    def __init__(self, kernel_size: int | None = 1000) -> None:
+        super().__init__()
+        # None selects a constant over the full trace, using the existing setting.
+        self.settings["kernel_size"] = kernel_size
+        self.name = "Mean Estimator"
+        self.descriptions = {
+            "kernel_size": "Width of the rolling averaging window in downsampled samples. "
+                           "Use a window wider than the events to avoid following the dips.",
+        }
+
+    def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
+        if self.settings["kernel_size"] is None:
+            return np.full(data.shape, np.mean(data), dtype=float)
+        return uniform_filter1d(np.asarray(data, dtype=float), size=self.settings["kernel_size"])

@@ -507,6 +507,7 @@ class PreprocessingDialog(QDialog):
             pos=[[start_idx, start_y]],
             size=10,
             brush=pg.mkBrush("g"),
+            pen=pg.mkPen("g", width=2),
         )
         self.trace_plot.addItem(start_scatter)
 
@@ -719,12 +720,25 @@ class PreprocessingDialog(QDialog):
         # Initialize metadata DataFrame
         self.parent.metadata_df = pd.DataFrame()
 
-        # Run processing pipeline
-        if not self.parent.filter_cut_normalize_stretch():
-            return
-        self.parent.get_event_metadata()
-        if not self.parent.write_data_to_hdf():
-            return
+        # Keep one indicator open across limit detection and HDF5 creation.
+        progress = QProgressDialog(
+            "Pre-processing events...", "Cancel", 0, self.total_traces + 1, self
+        )
+        progress.setWindowTitle("Pre-processing Progress")
+        progress.setModal(True)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        try:
+            if not self.parent.filter_cut_normalize_stretch(progress_dialog=progress):
+                return
+            self.parent.get_event_metadata()
+            if not self.parent.write_data_to_hdf(progress_dialog=progress):
+                return
+        finally:
+            progress.close()
 
         # Close dialog
         self.accept()
@@ -753,6 +767,10 @@ class LoadAndHistPyQtGraph(QWidget):
         self.numfiles = 0
         self.file_names = []
         self.trace_sources = None
+        self.tab0_event_bounds = None
+        self.tab0_event_timestamps = None
+        self.timestamps = None
+        self.detection_parameters = None
         self.data_loaded = False
         self.cat12_flag = False
 
@@ -890,17 +908,106 @@ class LoadAndHistPyQtGraph(QWidget):
         )
         if not loaded:
             return
+
+        self._finalize_loaded_data()
+
+    def open_load_events_dialog(self):
+        """Choose an event source before opening its file or folder picker."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Load events")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Choose the event source:"))
+        choices = [
+            ("TDMS events (select files)", self.on_load_data_tdms_files_clicked),
+            ("TDMS events (folder)", self.on_load_data_clicked),
+            ("NumPy events (NPZ/NPY)", self.on_load_data_numpy_clicked),
+            ("Custom HDF5 events (current_data)",
+             lambda: self.on_load_data_clicked(tdms=False)),
+        ]
+        selected = []
+        for label, loader in choices:
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda checked=False, load=loader: (selected.append(load), dialog.accept())
+            )
+            layout.addWidget(button)
+        cancel_button = QPushButton("Cancel")
+        cancel_button.clicked.connect(dialog.reject)
+        layout.addWidget(cancel_button)
+        if dialog.exec() == QDialog.DialogCode.Accepted and selected:
+            selected[0]()
+
+    def on_load_data_tdms_files_clicked(self):
+        """Load only the individually selected TDMS event files."""
+        filenames, _ = QFileDialog.getOpenFileNames(
+            self, "Select TDMS events", "", "TDMS files (*.tdms)"
+        )
+        if filenames and self._load_tdms_events(filenames):
+            self._finalize_loaded_data()
+
+    def on_load_data_numpy_clicked(self):
+        """Load NPZ entries or entries along an NPY array's outer dimension."""
+        numpy_file, _ = QFileDialog.getOpenFileName(
+            self, "Open NumPy File", "", "NumPy Files (*.npz *.npy)"
+        )
+        if not numpy_file:
+            return
+
+        try:
+            loaded = np.load(numpy_file, allow_pickle=True)
+            if isinstance(loaded, np.lib.npyio.NpzFile):
+                with loaded as archive:
+                    if not archive.files:
+                        self.warning("The selected NPZ file contains no events.")
+                        return
+                    traces = [archive[name] for name in archive.files]
+            else:
+                if loaded.ndim == 0 or len(loaded) == 0:
+                    self.warning("The selected NPY file contains no events.")
+                    return
+                traces = [np.asarray(trace) for trace in loaded]
+
+            # Ragged NPY collections are commonly stored as object arrays.
+            traces = [
+                trace.astype(float) if trace.dtype == object else trace
+                for trace in traces
+            ]
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self.warning(f"Error loading NumPy file: {exc}")
+            return
+
+        folder = os.path.dirname(numpy_file)
+        self.datapath = folder
+        self.parent.datapath = folder
+        self.file_names = [numpy_file] * len(traces)
+        self.trace_sources = None
+        self.raw_traces_mem = traces
+        self.tab0_event_bounds = None
+        self.detection_parameters = None
+        self.rawfilelengths = [len(trace) if trace.ndim else 0 for trace in traces]
+        self.numfiles = len(traces)
+        self._finalize_loaded_data()
+
+    def _finalize_loaded_data(self):
+        """Keep the NumPy and existing loader entry point compatible."""
         self.on_traces_loaded()
 
-    def on_traces_loaded(self):
-        """Validate freshly loaded traces, set the duration limit and plot.
+    def on_traces_loaded(self, tab0_event_timestamps=None, tab0_sample_factor=None):
+        """Validate traces from any loader, including the event extractor."""
 
-        Shared by every loader, including the event extractor tab handing its
-        events over, so all of them get identical post-load behaviour.
-        """
+        self.timestamps = None
+        self.tab0_event_timestamps = None
+        self._timestamp_rate_scale = 1.0
+        self._tab0_export_factor = tab0_sample_factor
+        self.update_sample_rate_label()
+        self.btn_sample_rate.setEnabled(True)
+        self._loaded_event_count = len(self.raw_traces_mem)
+
         valid_pairs = [
-            (arr, length)
-            for arr, length in zip(self.raw_traces_mem, self.rawfilelengths)
+            (index, arr, length)
+            for index, (arr, length) in enumerate(
+                zip(self.raw_traces_mem, self.rawfilelengths)
+            )
             if (
                 isinstance(arr, np.ndarray)
                 and arr.ndim == 1
@@ -913,13 +1020,12 @@ class LoadAndHistPyQtGraph(QWidget):
             self.raw_traces_mem = []
             self.rawfilelengths = []
             self.numfiles = 0
+            self.trace_sources = None
+            self.tab0_event_bounds = None
+            self.detection_parameters = None
             self.data_loaded = False
-            self.warning("No valid one-dimensional traces were loaded.")
+            self.warning("No valid one-dimensional events were loaded.")
             return
-
-        self.raw_traces_mem = [arr for arr, _ in valid_pairs]
-        self.rawfilelengths = [length for _, length in valid_pairs]
-        self.numfiles = len(self.raw_traces_mem)
 
         sources = self.trace_sources
         bounds = self.tab0_event_bounds
@@ -957,18 +1063,14 @@ class LoadAndHistPyQtGraph(QWidget):
         self.plot_allpoints_histogram()
 
     def on_load_data_tdms_clicked(self):
-        """Load .tdms files from a folder and create histograms."""
-        folder = QFileDialog.getExistingDirectory(None, "Open TDMS Folder")
+        """Load all .tdms event files in a folder."""
+        folder = QFileDialog.getExistingDirectory(self, "Open TDMS event folder")
         if not folder:
             return False
+        return self._load_tdms_events(sorted(glob.glob(os.path.join(folder, "*.tdms"))))
 
-        self.datapath = folder
-        self.parent.datapath = folder
-        tdms_files = glob.glob(os.path.join(folder, "*.tdms"))
-
-        if not tdms_files:
-            self.warning("No TDMS files found in the selected folder.")
-            return False
+    def _load_tdms_events(self, tdms_files):
+        """Share TDMS reading and correction between file and folder selection."""
 
         # Filter out unwanted files
         filtered_files = [
@@ -989,6 +1091,8 @@ class LoadAndHistPyQtGraph(QWidget):
         self.trace_sources = None
 
         # Initialize data containers without repeated list growth.
+        self.tab0_event_bounds = None
+        self.detection_parameters = None
         self.raw_traces_mem = [None] * self.numfiles
         self.rawfilelengths = [0] * self.numfiles
 
@@ -1078,6 +1182,12 @@ class LoadAndHistPyQtGraph(QWidget):
                     ]
                     self.rawfilelengths = [len(arr) for arr in self.raw_traces_mem]
                     self.numfiles = len(self.raw_traces_mem)
+                    self.file_names = [hdf_file] * self.numfiles
+                    self.trace_sources = [
+                        f"{hdf_file}:{name}" for name in trace_names
+                    ]
+                    self.tab0_event_bounds = None
+                    self.detection_parameters = None
                     print(f"Successfully loaded {self.numfiles} traces from HDF5.")
                 else:
                     self.warning("No 'current_data' group found in the HDF5 file.")
@@ -1479,11 +1589,11 @@ class LoadAndHistPyQtGraph(QWidget):
         self.metadata_df = pd.DataFrame(
             data=np.nan, index=range(self.numfiles), columns=columns
         )
-        # Provenance supplied by a loader (e.g. the extractor tab), one entry
-        # per trace. A string column is ignored by the numeric axis pickers.
-        sources = getattr(self, "trace_sources", None)
+        sources = self.trace_sources
         if sources is not None and len(sources) == self.numfiles:
             self.metadata_df["source"] = list(sources)
+        if self.timestamps is not None:
+            self.metadata_df["Timestamps"] = self.timestamps
 
         eventlength = getattr(self, "processing_method", "Duration length")
         self.processing_method = eventlength
@@ -1515,13 +1625,8 @@ class LoadAndHistPyQtGraph(QWidget):
                 self._mark_filtered_event(i)
 
             progress_dialog.setValue(i + 1)
-            progress_dialog.setLabelText(f"Processing trace {i + 1}/{self.numfiles}")
+            progress_dialog.setLabelText(f"Processing event {i + 1}/{self.numfiles}")
             QApplication.processEvents()
-
-            if progress_dialog.wasCanceled():
-                print("Pre-processing cancelled by user")
-                progress_dialog.close()
-                return False
 
             if progress_dialog.wasCanceled():
                 print("Pre-processing cancelled by user")
@@ -1529,7 +1634,11 @@ class LoadAndHistPyQtGraph(QWidget):
                     progress_dialog.close()
                 return False
 
-        progress_dialog.close()
+            if (i + 1) % 100 == 0 or (i + 1) == self.numfiles:
+                print(f"Processed {i + 1}/{self.numfiles} events")
+
+        if owns_progress:
+            progress_dialog.close()
         print("Pre-processing completed!")
         return True
 
@@ -1703,33 +1812,52 @@ class LoadAndHistPyQtGraph(QWidget):
         """Compatibility shim; statistics are already computed in preprocessing."""
         return self.metadata_df
 
-    def write_data_to_hdf(self):
+    def write_data_to_hdf(self, progress_dialog=None):
         """Write raw traces, filtered traces, stretched traces, metadata, and attributes to HDF5."""
-        hf_path = self.parent.hdf_filepath
-        if not hf_path:
-            self.warning("No HDF file path set. Can't save.")
-            return False
+        def show_stage(label):
+            if progress_dialog is not None:
+                progress_dialog.setLabelText(label)
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
+        if progress_dialog is not None:
+            # Saving cannot be cancelled safely partway through the HDF5 writes.
+            progress_dialog.setCancelButton(None)
+            progress_dialog.setRange(0, 0)
+        show_stage("Creating HDF5...")
+        original_path = self.parent.hdf_filepath
+        hf_path = original_path or self.parent.new_hdf_path(self.datapath)
         try:
-            self.write_raw_traces_to_hdf(hf_path)
-            self.write_filtered_traces_to_hdf(hf_path)
-            self.write_stretched_traces_to_hdf(hf_path)
-            self.write_metadata_to_hdf(hf_path)
-            self.analysis_params()
-            self.write_program_attributes_to_hdf(hf_path)
-
-            self.write_histogram_data_to_hdf()
-            self.write_duration_data_to_hdf()
-            print("Data successfully written to HDF.")
-            self.parent.unlock_tabs()
-            # grey out the "Load Data" button to indicate that data has been loaded
-            self.btn_load_data.setEnabled(False)
-            self.parent.load_button.setEnabled(False)
-            return True
-
+            with staged_hdf_save(hf_path, source=original_path) as working_path:
+                try:
+                    if original_path is None:
+                        self.parent.create_hdf(custom_path=working_path)
+                    self.parent.hdf_filepath = working_path
+                    for label, write, args in (
+                        ("Writing raw events...", self.write_raw_traces_to_hdf, (working_path,)),
+                        ("Writing processed events...", self.write_filtered_traces_to_hdf, (working_path,)),
+                        ("Writing stretched events...", self.write_stretched_traces_to_hdf, (working_path,)),
+                        ("Writing event metadata...", self.write_metadata_to_hdf, (working_path,)),
+                        ("Writing analysis parameters...", self.analysis_params, ()),
+                        ("Writing settings...", self.write_program_attributes_to_hdf, (working_path,)),
+                        ("Writing histogram data...", self.write_histogram_data_to_hdf, (False, True)),
+                        ("Writing duration data...", self.write_duration_data_to_hdf, ()),
+                    ):
+                        show_stage(label)
+                        if write(*args) is False:
+                            raise OSError(f"{label.rstrip('.')}: write failed")
+                finally:
+                    self.parent.hdf_filepath = original_path
         except Exception as e:
             self.warning(f"Failed to write data to HDF: {e}")
             return False
+        self.parent.hdf_filepath = hf_path
+        self.parent.update_window_title()
+        self.parent.unlock_tabs()
+        self.parent.plot0.block_sending()
+        self.btn_load_data.setEnabled(False)
+        self.parent.load_button.setEnabled(False)
+        print("Data successfully written to HDF.")
+        return True
 
     def write_raw_traces_to_hdf(self, hf_path):
         with tb.open_file(hf_path, mode="a") as f:
