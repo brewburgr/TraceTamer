@@ -3554,7 +3554,16 @@ class EventExtractorPyQtGraph(QWidget):
         # Snapshot the exported order: later review in Tab 0 must not realign Tab 1.
         times = [self.event_manager.experiment_time_bounds(event) for event in accepted]
         if self.has_tick_files:
-            times = [event.timestamp for event in accepted]
+            # JB tick times already describe the event start in seconds.
+            # Wrap them so the shared handover can read the first bound.
+            times = [
+                (
+                    (event.timestamp,)
+                    if getattr(event, "timestamp", None) is not None
+                    else (None,)
+                )
+                for event in accepted
+            ]
 
         plot1.on_traces_loaded(
             tab0_event_timestamps=[
