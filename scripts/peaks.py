@@ -1155,39 +1155,47 @@ class PeakAnalysisDialog(QDialog):
             if trace_name not in traces:
                 print(f"Skipping missing trace {i} in {dataset}")
                 continue
-            full_trace = np.asarray(traces[trace_name], dtype=float).copy()
-            offset = trace_cut_start(self.parent.metadata_df, i)
-            if offset >= len(full_trace):
+            trace = np.asarray(traces[trace_name], dtype=float).copy()
+            tracestart = self.parent.metadata_df.at[i, "cut_start"]
+            if pd.isna(tracestart) and "start" in self.parent.metadata_df:
+                tracestart = self.parent.metadata_df.at[i, "start"]
+            offset = 0 if pd.isna(tracestart) else max(0, int(tracestart))
+            if offset >= len(trace):
                 print(f"Skipping trace {i}: cut_start {offset} is outside the trace")
                 continue
+            trace = trace[offset:]
             # all data is stored in format "trace_id", "peak_id", "peak_position", "peak_heights", "prominences", "left_index", "right_index"
-            try:
-                if self.algorithm == find_peaks:
-                    trace = full_trace[offset:].copy()
-                    trace_peak_df = self.run_findpeaks(trace, args, i, dataset)
-                    if self.run_peakwidth_checkbox.isChecked():
-                        trace_peak_df = self.apply_custom_peak_limits(
-                            trace_peak_df, trace
-                        )
+            if self.algorithm == find_peaks:
+                if labels is None:
+                    data, labels = self.run_findpeaks(
+                        trace, args, i, dataset, return_labels=True
+                    )
                 else:
-                    fit_args = self.bigaussian_args_for_trace(args, i)
-                    trace_peak_df, trace_fit_df, _overlay = fit_bigaussian_trace(
-                        full_trace, i, dataset, **fit_args
-                    )
-                    trace_peak_df, trace_fit_df = (
-                        self.make_bigaussian_coordinates_relative(
-                            trace_peak_df, trace_fit_df, offset
-                        )
-                    )
-                    trace_peak_df = normalize_peak_df(trace_peak_df)
-                    fit_frames.append(trace_fit_df)
-                if trace_peak_df.empty:
+                    data = self.run_findpeaks(trace, args, i, dataset)
+                if len(data) == 0:
                     print(f"No peaks found in trace {i}")
-                peak_frames.append(trace_peak_df)
-                processed_trace_ids.append(i)
-            except Exception as exc:
-                print(f"Skipping trace {i}: peak analysis failed: {exc}")
-                continue
+                elif len(labels) != len(data[0]):
+                    print("Length not matching")
+                    print(i, labels, data[0])
+                # if checkbox is checked, run peakwidth
+                if self.run_peakwidth_checkbox.isChecked():
+                    for nn, d in enumerate(data):
+                        left = self.find_peak_lims(trace, d[5], mode="left")
+                        right = self.find_peak_lims(trace, d[6], mode="right")
+                        # print(data[nn], left, right)
+                        if (
+                            abs(left - data[nn][5]) < 150
+                            and abs(right - data[nn][6]) < 150
+                        ):
+                            data[nn][5] = left
+                            data[nn][6] = right
+                        # recalculate integral with new left and right limits
+                        integral = misc.calc_integral(
+                            -trace[int(data[nn][5]) : int(data[nn][6])],
+                            misc.us_per_sample(self.parent.parent.sample_rate_khz),
+                        )
+                        data[nn][7] = integral
+            allpeaks_global.extend(data)
 
         # Close progress dialog
         progress.setValue(len(indices))
@@ -1372,14 +1380,88 @@ class PeakAnalysisDialog(QDialog):
             )
             # add integral to properties
             properties["integral (fC)"].append(integral)
-        peak_df = self.build_peak_df(
-            peaks,
-            properties,
-            trace_id=i,
-            dataset=dataset,
-            algorithm_name="scipy.find_peaks",
-        )
-        return self.select_peaks(peak_df)
+        # Choose a metric for sorting peaks: prioritize 'height' then 'prominence'
+        # Build the peakdata dictionary with dynamic column names
+        if return_labels:
+            col_labels = ["trace_id", "peak_id", "peak_position"]
+            for key in properties:
+                if key in [
+                    "peak_heights",
+                    "prominences",
+                    "left_ips",
+                    "right_ips",
+                    "integral (fC)",
+                ]:
+                    if key == "left_ips":
+                        col_labels.append("left_index")
+                    elif key == "right_ips":
+                        col_labels.append("right_index")
+                    else:
+                        col_labels.append(key)
+            col_labels.append("Dataset")
+            col_labels.append("modified_tab4")
+
+        if len(peaks) == 0:
+            allpeaks = []
+        else:
+            try:
+                if "prominences" in properties and np.any(properties["prominences"]):
+                    sort_metric = np.array(properties["prominences"])
+                elif "peak_heights" in properties and np.any(
+                    properties["peak_heights"]
+                ):
+                    sort_metric = np.array(properties["peak_heights"])
+
+                # Sort peaks by the chosen metric in descending order
+                sorted_idx = np.argsort(sort_metric)[::-1]
+
+                # Get the maximum number of peaks to keep from the QLineEdit input
+                try:
+                    n_maxpeak = int(self.maxpeak_input.text())
+                except ValueError:
+                    n_maxpeak = len(peaks)  # fallback if input is not an integer
+                if n_maxpeak > len(peaks):
+                    n_maxpeak = len(peaks)
+
+                # Select the top n_maxpeak peaks based on the metric
+                top_peak_idx = sorted_idx[:n_maxpeak]
+
+                # Re-sort these selected peaks by their actual position in the trace (ascending)
+                order_by_position = np.argsort(peaks[top_peak_idx])
+                top_peak_idx = top_peak_idx[order_by_position]
+
+                # Loop over the selected peaks: count is the order among selected peaks (starting at 1)
+                allpeaks = []
+                for count, peak_index in enumerate(top_peak_idx):
+                    # Build a list for parts of the column name:
+                    # - Trace identifier (you could use a specific trace id; here we use the peak index for simplicity)
+                    # - The order (npeak)
+                    # - The peak position
+                    peaklist = []
+                    peaklist.append(i)
+                    peaklist.append(count)
+                    peaklist.append(peaks[peak_index])
+                    # peaklist.append(peak_index)
+                    for key in properties:
+                        if key in [
+                            "peak_heights",
+                            "prominences",
+                            "left_ips",
+                            "right_ips",
+                            "integral (fC)",
+                        ]:
+                            # Append the property value for this peak; rounding can be applied if needed
+                            peaklist.append(properties[key][peak_index])
+                    peaklist.append(dataset)
+                    peaklist.append("Original")
+                    allpeaks.append(peaklist)
+            except UnboundLocalError:
+
+                allpeaks = []
+        if return_labels:
+            return allpeaks, col_labels
+        else:
+            return allpeaks
 
     def find_peak_lims(self, dt0, peak_loc, mode="both", maxstepsfactor=1):
         strikes_total = 0

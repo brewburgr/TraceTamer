@@ -1,4 +1,4 @@
-from utils import get_data, decimate_no_transient, get_experiment_time_offset
+from utils import get_data, decimate_no_transient
 import numpy as np
 from math import ceil
 from typing import Any, Callable, Iterator
@@ -34,7 +34,6 @@ class Trace:
         data: np.ndarray | None,
         name: str,
         loader: Callable[[str], np.ndarray] | None = None,
-        experiment_time_offset: float | None = None,
     ) -> None:
         """A single trace, optionally loaded on demand.
 
@@ -49,17 +48,10 @@ class Trace:
         self.downsample_factor = None
         self.baseline_removed = None
         self.baseline = None
-        self.denoised = None
-        self.denoised_ds = None
-        self._denoising_key = None
-        self._denoised_factor = None
         self.current_sample_idx: int | None = None
         self.name = name
-        self.include = True
         self._smoothed_cache: dict[float, np.ndarray] = {}
         self.time_increment = None
-        # Session metadata survives unloading the full recording.
-        self.experiment_time_offset = experiment_time_offset
 
     @property
     def data(self) -> np.ndarray:
@@ -100,60 +92,7 @@ class Trace:
         self.baseline = None
         self.baseline_removed = None
 
-        self.denoised = None
-        self.denoised_ds = None
-        self._denoising_key = None
-        self._denoised_factor = None
-
-    def denoise(self, denoiser) -> None:
-        """Cache full-trace denoising without modifying the original samples."""
-        key = (denoiser, self.time_increment)
-        if key == self._denoising_key:
-            return
-        samples = denoiser(self.data, self.time_increment) if denoiser is not None else None
-        self.denoised = samples
-        self.denoised_ds = None
-        self._denoised_factor = None
-        self._denoising_key = key
-        self.baseline = None
-        self.baseline_removed = None
-
-    def get_denoised_downsampled(self, factor: int) -> np.ndarray:
-        if self.denoised is None:
-            raise ValueError("Trace has not been denoised.")
-        if self._denoised_factor != factor:
-            self.denoised_ds = decimate_no_transient(self.denoised, factor)
-            self._denoised_factor = factor
-        return self.denoised_ds
-
-    def get_detection_data(self, downsampled: bool = False) -> np.ndarray:
-        """Denoised samples when enabled, otherwise the original representation."""
-        if self.denoised is not None:
-            return (self.get_denoised_downsampled(self.downsample_factor)
-                    if downsampled else self.denoised)
-        return self.downsampled if downsampled else self.data
-
-    def denoise_event(self, event: Event) -> None:
-        """Copy the event window from the denoised full trace, on its original grid."""
-        factor = event.downsample_factor
-        key = (self._denoising_key, factor)
-        if event.denoising_key == key:
-            return
-        ds_start = event.file_idx_start - event.lead_padding_ds
-        raw_start = ds_start * factor
-        event.denoised = self.denoised[raw_start:raw_start + len(event.raw)].copy()
-        ds = self.get_denoised_downsampled(factor)
-        event.denoised_ds = ds[ds_start:ds_start + len(event.ds)].copy()
-        event.denoising_key = key
-
     def set_time_increment(self, time_increment: float) -> "Trace":
-        if self.time_increment != time_increment:
-            self.denoised = None
-            self.denoised_ds = None
-            self._denoising_key = None
-            self._denoised_factor = None
-            self.baseline = None
-            self.baseline_removed = None
         self.time_increment = time_increment
         return self
 
@@ -190,7 +129,7 @@ class Trace:
         return TraceIterator(self.data, sample_idx_start, sample_idx_end)
 
     def remove_baseline(self) -> np.ndarray:
-        """Remove the baseline from the downsampled detection signal."""
+        """Remove the trace's baseline (estimated in downsampled space) from the downsampled data."""
         if self.baseline is None:
             raise ValueError("Baseline has not been set.")
         if self.downsampled is None:
@@ -280,11 +219,7 @@ class Trace:
                      self.time_increment,
                      ds_time,
                      lead_padding_raw,
-                     lead_padding_ds,
-                     raw_coords=raw_bounds)
-        if self.denoised is not None:
-            self.denoise_event(event)
-        return event
+                     lead_padding_ds)
 
         
     def __getitem__(self, sample_idx: int | slice) -> Any:
@@ -340,54 +275,19 @@ class FirstFile(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
 
-def traces_manager_from_filelist(
-    files: list[str], lazy: bool = False, progress_callback: Callable[[], None] | None = None
-) -> TracesManager:
+def traces_manager_from_filelist(files: list[str], lazy: bool = False) -> TracesManager:
     """Build a TracesManager over `files`.
 
-    Scan experiment timing metadata without reading sample arrays. With
-    `lazy=True` each trace reads its samples the first time it is used, and can
-    release them again with `Trace.unload()`.
+    With `lazy=True` no file is read up front: each trace reads its own data the
+    first time it is used, and can be released again with `Trace.unload()`.
     """
     manager = TracesManager()
     for file in files:
-        offset = get_experiment_time_offset(file)
         if lazy:
-            manager.add_trace(Trace(None, file, loader=get_data,
-                                    experiment_time_offset=offset))
+            manager.add_trace(Trace(None, file, loader=get_data))
         else:
-            manager.add_trace(Trace(get_data(file), file, experiment_time_offset=offset))
-        if progress_callback is not None:
-            progress_callback()
+            manager.add_trace(Trace(get_data(file), file))
     return manager
-
-def walk_edge_to_threshold(data: np.ndarray, seed: int, direction: int,
-                           threshold: float = -0.005,
-                           baseline: float | np.ndarray = 0.,
-                           baseline_factor: int = 1) -> int:
-    """Walk outwards to the first sample at or above baseline + threshold.
-
-    A downsampled baseline is interpolated only at the samples visited, avoiding
-    a second full-size trace allocation. Returns an inclusive sample index.
-    """
-    if not len(data) or direction not in (-1, 1) or not np.isfinite(threshold):
-        raise ValueError("A nonempty trace, finite threshold and direction +/-1 are required.")
-    pos = int(np.clip(seed, 0, len(data) - 1))
-    while True:
-        if np.ndim(baseline):
-            location = pos / baseline_factor
-            left = min(int(location), len(baseline) - 1)
-            right = min(left + 1, len(baseline) - 1)
-            level = baseline[left] + (baseline[right] - baseline[left]) * (location - left)
-        else:
-            level = baseline
-        if data[pos] >= level + threshold:
-            return pos
-        following = pos + direction
-        if following < 0 or following >= len(data):
-            return pos
-        pos = following
-
 
 def robust_noise_sigma(data: np.ndarray) -> tuple[float, float]:
     """Level and noise spread of `data`, as a median and a scaled MAD.
@@ -416,15 +316,11 @@ def refine_edge_to_baseline(
     """Walk an event limit outwards until the signal settles back to baseline.
 
     `seed` is a detected limit and `direction` the way out of the event (-1 from
-    the start, +1 from the end). When supplied, `baseline` is the existing
-    detection baseline, interpolated from its sample spacing `baseline_factor`.
-    Noise is a scaled median absolute deviation of the residuals in the
-    `baseline_window` samples immediately outside the seed. The walk stops once
-    `tolerance` consecutive samples fall within `n_sigma` spreads of the
-    baseline at those samples. No full-resolution baseline array is allocated.
-
-    Without a supplied baseline, retain local-median estimation for standalone
-    event preprocessing, where a full-recording detection baseline is unavailable.
+    the start, +1 from the end). The baseline is measured from the
+    `baseline_window` samples immediately outside the seed - the leading padding
+    for a start edge, the lagging padding for an end edge - as a median and a
+    median-absolute-deviation spread. The walk then steps outwards and stops once
+    `tolerance` consecutive samples fall within `n_sigma` spreads of that level.
 
     Returns the first sample at which the signal has settled, so the event
     limit encloses the whole of its edge. The result can be used exactly like the
@@ -434,45 +330,19 @@ def refine_edge_to_baseline(
     low, high = 0, len(data) - 1
     seed = int(seed)  # get_lims yields numpy ints
 
-    # Padding supplies the noise estimate, independently of the reference level.
+    # Baseline from the padding just outside the seed.
     if direction < 0:
-        region_start, region_stop = max(low, seed - baseline_window), seed
+        region = data[max(low, seed - baseline_window):seed]
     else:
-        region_start, region_stop = seed + 1, min(high, seed + baseline_window) + 1
-    region = data[region_start:region_stop]
+        region = data[seed + 1:min(high, seed + baseline_window) + 1]
     if region.size == 0:
         return seed  # clamped against the end of the trace, nothing to measure
 
-    reference = None if baseline is None else np.asarray(baseline)
-    if reference is not None and (reference.ndim > 1 or reference.size == 0 or baseline_factor < 1):
-        raise ValueError("The baseline must be a scalar or nonempty array with positive sample spacing.")
-    if reference is None:
-        level, spread = robust_noise_sigma(region)
-    else:
-        if reference.ndim:
-            locations = np.minimum(np.arange(region_start, region_stop) / baseline_factor,
-                                   len(reference) - 1)
-            left = locations.astype(int)
-            right = np.minimum(left + 1, len(reference) - 1)
-            region_baseline = reference[left] + (reference[right] - reference[left]) * (locations - left)
-        else:
-            region_baseline = float(reference)
-        _, spread = robust_noise_sigma(region - region_baseline)
-
-    def reference_at(position):
-        if reference is None:
-            return level
-        if not reference.ndim:
-            return float(reference)
-        location = min(position / baseline_factor, len(reference) - 1)
-        left = int(location)
-        right = min(left + 1, len(reference) - 1)
-        return reference[left] + (reference[right] - reference[left]) * (location - left)
-
+    level, spread = robust_noise_sigma(region)
     if spread <= 0:
         # Noiseless or heavily quantised padding: fall back to a small fraction
         # of the event's depth at the seed so the band is not zero-width.
-        spread = abs(float(data[seed]) - reference_at(seed)) * 0.05
+        spread = abs(float(data[seed]) - level) * 0.05
     band = n_sigma * spread
 
     settled = 0
@@ -485,7 +355,7 @@ def refine_edge_to_baseline(
         if maxsteps is not None and step > maxsteps:
             return max(low, min(high, seed + direction * maxsteps))
 
-        if abs(float(data[pos]) - reference_at(pos)) <= band:
+        if abs(float(data[pos]) - level) <= band:
             settled += 1
             if settled >= tolerance:
                 # The run's first sample is where the signal reached baseline;

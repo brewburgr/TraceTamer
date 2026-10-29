@@ -3,35 +3,6 @@ from scipy.ndimage import binary_closing
 import nptdms as tdms
 import numpy as np
 
-def select_tdms_channel(tdms_file):
-    """Use the same longest-channel selection for samples and timing metadata."""
-    channels = [channel for group in tdms_file.groups() for channel in group.channels()]
-    return max(channels, key=len)
-
-
-def get_experiment_time_offset(file: str) -> float | None:
-    """Seconds from experiment start to the selected channel's first sample.
-
-    Read metadata only. Missing or invalid timing must not prevent detection.
-    NI_ExpTimeStamp already describes the first sample of this waveform, so
-    wf_start_offset must not be added to it again.
-    """
-    try:
-        tdms_file = tdms.TdmsFile.read_metadata(file, raw_timestamps=True)
-        properties = select_tdms_channel(tdms_file).properties
-        timestamps = [properties[key] for key in
-                      ("NI_ExpTimeStamp", "NI_ExpStartTimeStamp")]
-        waveform, experiment = [
-            value.as_datetime64("ns") if hasattr(value, "as_datetime64")
-            else np.datetime64(value, "ns") for value in timestamps
-        ]
-        if np.isnat(waveform) or np.isnat(experiment):
-            return None
-        return float((waveform - experiment) / np.timedelta64(1, "s"))
-    except (OSError, KeyError, TypeError, ValueError, OverflowError):
-        return None
-
-
 def get_data(file: str) -> np.ndarray:
     """Load the channel with the most samples from a tdms file.
 
@@ -39,7 +10,8 @@ def get_data(file: str) -> np.ndarray:
     channel, across all groups, has the largest number of samples.
     """
     tdms_file = tdms.TdmsFile.read(file)
-    largest_channel = select_tdms_channel(tdms_file)
+    channels = [channel for group in tdms_file.groups() for channel in group.channels()]
+    largest_channel = max(channels, key=len)
     return largest_channel[:]
 
 def decimate_no_transient(x: np.ndarray, q: int, numtaps: int | None = None, mode: str = 'reflect') -> np.ndarray:
