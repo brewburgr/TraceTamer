@@ -8,6 +8,7 @@ class EventRules(dict):
                            "event padding",
                            "decimate factor",
                            "threshold",
+                           "boundary threshold",
                            "edge noise sigma",
                            "reject kickouts",
                            "kickout range",
@@ -16,7 +17,8 @@ class EventRules(dict):
         self.defaults = {"dip tolerance": 11,
                          "event padding": 250,
                          "decimate factor": 10,
-                         "threshold": -0.05,
+                         "threshold": -0.1,
+                         "boundary threshold": 0.005,
                          "edge noise sigma": 2.0,
                          "reject kickouts": False,
                          "kickout range": 10.0,
@@ -28,13 +30,18 @@ class EventRules(dict):
             "dip tolerance":
                 "How big the maximum gap can be, in downsampled space, between "
                 "samples meeting the thresholding criteria whilst being counted "
-                "as part of the same event. If multiple events are being conjoined, "
+                "as part of the same event. The same window is applied to the raw "
+                "gap after boundary refinement, and covered candidates are absorbed. "
+                "If multiple events are being conjoined, "
                 "lower it. If events are being split, raise it. Must be odd.",
             "event padding":
                 "Raw samples kept either side of each detected event. This "
-                "also sets the number of samples used to determine the local noise "
-                "level. This is used to refine the end of an event as well, so keep "
-                "it at a sensible value (>100 at least).",
+                "also sets the raw-sample window used to estimate local noise for "
+                "boundary refinement. The reference level uses the detection baseline.",
+            "boundary threshold":
+                "Legacy depth used to initialise simple-threshold preprocessing, "
+                "in nA. A value of 0.005 means "
+                "baseline minus 0.005 nA.",
             "decimate factor":
                 "How much the trace is downsampled before events are detected. "
                 "Note that this does not necessarily mean losing information! If your "
@@ -47,22 +54,26 @@ class EventRules(dict):
                 "finds only deeper blockades; closer to zero catches shallow ones "
                 "but risks triggering on noise.",
             "edge noise sigma":
-                "The end of an event is refined by waiting for the signal to settle to "
-                "within (this value)x(noise) of the local baseline for several samples. "
+                "Each event boundary is refined on the raw trace by waiting for five "
+                "consecutive raw samples within (this value)x(noise) of the existing "
+                "detection baseline, interpolated to raw resolution. Local noise is "
+                "estimated from baseline-subtracted samples in the event-padding "
+                "window outside each detected edge. If denoising is enabled, its "
+                "raw-resolution signal is used. "
                 "Setting this too low makes event limits spread out (longer events); "
                 "too high makes them narrow (shorter events).",
             "reject kickouts":
-                "Discard events whose raw peak-to-peak range exceeds the kickout "
-                "range, rather than extracting them.",
+                "Flag events whose raw peak-to-peak range exceeds the kickout "
+                "range as rejected. They remain available for inspection.",
             "kickout range":
                 "Peak-to-peak range, in nA, above which an event is treated as a "
                 "kickout rather than a blockade. Measured on the raw samples "
                 "across the event itself, excluding its padding.",
             "skip noisy traces":
-                "Detect no events at all in a trace whose baseline noise exceeds "
-                "the noise limit, instead of extracting unreliable events from it.",
+                "Flag all detected events in a trace whose baseline noise exceeds "
+                "the noise limit as rejected, keeping them for inspection.",
             "noise limit":
-                "Baseline noise, in nA, above which a whole trace is skipped. "
+                "Baseline noise, in nA, above which a trace's events are rejected. "
                 "Measured robustly (a scaled median absolute deviation) so that "
                 "the events themselves do not inflate it.",
         }
@@ -86,14 +97,20 @@ class Event:
                  time_increment: float | None = None,
                  ds_time: float | None = None,
                  lead_padding_raw: int = 0,
-                 lead_padding_ds: int = 0) -> None:
+                 lead_padding_ds: int = 0,
+                 reject: bool = False,
+                 raw_coords: tuple[int, int] | None = None) -> None:
         self.name = name
         self.file = file
         self.raw = raw
         self.ds = ds
         self.bsln_removed = bsln_removed
+        self.denoised = None
+        self.denoised_ds = None
+        self.denoising_key = None
         self.file_idx_start = file_coords[0]
         self.file_idx_end = file_coords[1]
+        self.raw_coords = raw_coords
         self.time_increment_raw = time_increment
         self.time_increment_ds = ds_time
         # Samples of padding actually present before the event, per
@@ -101,6 +118,44 @@ class Event:
         # the start of the trace.
         self.lead_padding_raw = lead_padding_raw
         self.lead_padding_ds = lead_padding_ds
+        # Keep causes separate so changing a filter cannot undo a manual rejection.
+        self.rejection_reasons: set[str] = {"manual"} if reject else set()
+
+    @property
+    def reject(self) -> bool:
+        """Rejected events stay in the manager but are excluded from export."""
+        return bool(self.rejection_reasons)
+
+    @reject.setter
+    def reject(self, rejected: bool) -> None:
+        if rejected:
+            self.rejection_reasons.add("manual")
+        else:
+            self.rejection_reasons.clear()
+
+    def filter_values(self) -> dict[str, float]:
+        """Physical quantities at raw resolution, excluding event padding.
+
+        Charge uses the leading-padding offset, matching the Tab 1 hand-off.
+        Peak current is the positive blockade depth; mean current stays signed.
+        Noise is the standard deviation of the available padding samples.
+        Missing samples/timing produce NaN, which fails an enabled filter.
+        """
+        start, end = self.limit_indices(downsampled=False)
+        core = self.raw[start:end]
+        corrected = core - self.raw_offset()
+        padding = np.concatenate((self.raw[:start], self.raw[end:]))
+        step = self.time_increment_raw
+        return {
+            "charge": (float(-np.sum(corrected) * step * 1e6)
+                       if core.size and step is not None else float("nan")),
+            "duration": (float(core.size * step * 1e6)
+                         if core.size and step is not None else float("nan")),
+            "current_range": float(np.ptp(core)) if core.size else float("nan"),
+            "peak_current": float(np.maximum(0., -np.min(corrected))) if core.size else float("nan"),
+            "mean_current": float(np.mean(corrected)) if core.size else float("nan"),
+            "noise": float(np.std(padding)) if padding.size else float("nan"),
+        }
 
     @property
     def downsample_factor(self) -> int:
@@ -140,6 +195,14 @@ class Event:
         if self.ds is None:
             raise ValueError(f"{self.name} has no downsampled data.")
         return self.ds - self.ds_offset()
+
+    def denoised_samples(self, downsampled: bool = False, corrected: bool = False) -> np.ndarray:
+        """Denoised event samples, optionally offset corrected like the raw export."""
+        samples = self.denoised_ds if downsampled else self.denoised
+        if samples is None:
+            raise ValueError(f"{self.name} has no denoised data.")
+        padding = self.lead_padding_ds if downsampled else self.lead_padding_raw
+        return samples - self._leading_offset(samples, padding) if corrected else samples
 
     def limit_indices(self, downsampled: bool = True) -> tuple[int, int]:
         """Where the detected limits fall within the stored samples.

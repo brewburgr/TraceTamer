@@ -8,9 +8,9 @@ from scipy.optimize import curve_fit
 from scipy.signal import butter, bessel, lfilter
 from nptdms import TdmsFile
 from collections import deque
+from contextlib import nullcontext
 
 import tables as tb
-import matplotlib.pyplot as plt
 from PyQt6.QtWidgets import (
     QFileDialog,
     QMessageBox,
@@ -28,13 +28,34 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QProgressDialog,
     QApplication,
+    QStackedWidget,
+    QDoubleSpinBox,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QEventLoop
 import pyqtgraph as pg
 import warnings
 
 import denoise
 import misc
+from hdf_saving import (
+    staged_hdf_save, encode_settings, decode_settings, global_detection_settings,
+)
+from traces import refine_edge_to_baseline, walk_edge_to_threshold
+
+BOUNDARY_METHODS = [
+    ("Length-based event limit detection", "Duration length"),
+    ("Threshold-based event limit detection", "Threshold"),
+    ("Local baseline / noise (Tab0)", "Local baseline noise"),
+    ("Simple threshold", "Simple threshold"),
+]
+
+# These settings share one HDF attribute. Incoming Tab 0 bounds stay in memory.
+THRESHOLD_PARAMETER_KEYS = (
+    "threshold", "processing_method", "numpoints_start_end",
+    "threshold_start_x", "threshold_start_y", "threshold_start_xmin",
+    "threshold_stop_x", "threshold_stop_y", "simple_threshold",
+    "noise_seed_threshold", "noise_window", "noise_sigma", "noise_settling",
+)
 
 
 def gaussian(x, *p):
@@ -42,13 +63,63 @@ def gaussian(x, *p):
     return A * np.exp(-((x - mu) ** 2) / (2.0 * sigma**2)) + offset
 
 
+class EventTimestampsDialog(QDialog):
+    """Load event times before preprocessing, without writing an analysis file."""
+
+    def __init__(self, parent, dialog_parent=None):
+        super().__init__(dialog_parent or parent)
+        self.event_view = parent
+        self.setWindowTitle("Load/create event timestamps")
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "The statistics rows must follow the same order as the loaded events.\n"
+            "Full-trace timing assumes consecutive recordings of equal duration, "
+            "with no gaps. Use it only when the full trace was recorded."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        duration_row = QHBoxLayout()
+        duration_row.addWidget(QLabel("Full recording duration (s):"))
+        self.recording_duration = QDoubleSpinBox()
+        self.recording_duration.setDecimals(9)
+        self.recording_duration.setRange(1e-9, 1e9)
+        self.recording_duration.setValue(getattr(parent, "fulltracelength", 3.0))
+        self.recording_duration.setToolTip("Applies to the two full-trace options; Jamie timestamps are already in seconds.")
+        duration_row.addWidget(self.recording_duration)
+        layout.addLayout(duration_row)
+        self.auto_button = QPushButton("Auto-detect .dat in folder (full trace)")
+        self.select_button = QPushButton("Select .dat file (full trace)")
+        self.jamie_button = QPushButton("Load timestamps (Jamie)")
+        for button, mode in (
+            (self.auto_button, "auto"),
+            (self.select_button, "select"),
+            (self.jamie_button, "jamie"),
+        ):
+            button.clicked.connect(lambda checked=False, mode=mode: self.load(mode))
+            layout.addWidget(button)
+
+    def load(self, mode):
+        parent = self.event_view
+        if mode == "auto":
+            path = parent.find_timestamp_statistics()
+        else:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Open event statistics .dat file",
+                getattr(parent, "datapath", ""), "dat files (*.dat)"
+            )
+        if path and parent.load_timestamp_statistics(
+            path, direct=mode == "jamie", duration=self.recording_duration.value()
+        ):
+            self.accept()
+
+
 class PreprocessingDialog(QDialog):
     """
-    Dialog for preprocessing data with start/stop recalculation options.
+    Dialog for preprocessing data with event limit detection options.
     Features:
-    - Length-based start/stop calculation
-    - Threshold-based start/stop calculation (similar to tab4)
-    - Live preview of the first trace with start/stop visualization
+    - Length-based event limit detection
+    - Threshold-based event limit detection (similar to tab4)
+    - Live preview of the first trace with event limit visualization
     - Navigation between traces
     - Apply preprocessing to all traces
     """
@@ -79,20 +150,26 @@ class PreprocessingDialog(QDialog):
 
         # Initialize parameters with defaults
         self.length_based_points = self.parent.numpoints_start_end
-        self.threshold_start_x = 275
-        self.threshold_start_y = -0.005
-        self.threshold_start_xmin = None
-        self.threshold_stop_x = 0
+        self.threshold_start_x = getattr(
+            self.parent, "threshold_start_x", int(self.parent.numpoints_start_end) + 10
+        )
+        if self.has_tab0_limits():
+            self.threshold_start_x = int(self.parent.numpoints_start_end) + 10
+        self.threshold_start_y = getattr(self.parent, "threshold_start_y", -0.005)
+        self.threshold_start_xmin = getattr(self.parent, "threshold_start_xmin", None)
+        self.threshold_stop_x = getattr(self.parent, "threshold_stop_x", 0)
         # if available use DNA level treshold
         if self.parent.xpeak_DNA is not None:
             self.threshold_stop_y = self.parent.xpeak_DNA * 0.85
         else:
             self.threshold_stop_y = -0.12
+        self.threshold_stop_y = getattr(self.parent, "threshold_stop_y", self.threshold_stop_y)
 
         # Track which method was used last
-        self.last_method_used = None  # Will be "length" or "threshold"
+        self.last_method_used = None
+        self.algorithm_selected = False
 
-        self.setWindowTitle("Preprocessing Configuration")
+        self.setWindowTitle("Refine event limits and create HDF5")
         self.setMinimumSize(800, 700)
 
         self.setup_ui()
@@ -119,8 +196,9 @@ class PreprocessingDialog(QDialog):
         msg_box.setWindowTitle("Preprocessing Already Done")
         msg_box.setText(
             "This data has already been preprocessed.\n\n"
-            "Re-processing may overwrite existing peak structures and annotations.\n\n"
-            "Do you want to continue?"
+            "Re-processing may overwrite existing annotations and peak limits.\n"
+            "It is recommended to start a new TraceTamer instance instead of re-processing.\n\n"
+            "Do you still want to continue?"
         )
         msg_box.setIcon(QMessageBox.Icon.Warning)
         msg_box.setStandardButtons(
@@ -139,17 +217,24 @@ class PreprocessingDialog(QDialog):
         """Set up the user interface."""
         main_layout = QVBoxLayout(self)
 
-        # Create horizontal layout for the two main options to appear side by side
-        options_layout = QHBoxLayout()
+        algorithm_row = QHBoxLayout()
+        algorithm_row.addWidget(QLabel("Event limit detection:"))
+        self.algorithm_combo = QComboBox()
+        for label, method in BOUNDARY_METHODS:
+            self.algorithm_combo.addItem(label, method)
+        self.algorithm_combo.setCurrentIndex(1)
+        algorithm_row.addWidget(self.algorithm_combo)
+        main_layout.addLayout(algorithm_row)
+        self.algorithm_stack = QStackedWidget()
 
         # First column - Length-based groupbox
-        self.length_group = QGroupBox("Length-based start/stop")
+        self.length_group = QGroupBox("Length-based event limit detection")
         length_layout = QVBoxLayout(self.length_group)
 
         # ADd text line
         length_explanation = QLabel(
             "RECOMMENDED FOR NOISY MEASUREMENTS. \n"
-            "This method calculates start and stop points based on a fixed number of points from the start and end of the trace."
+            "This method calculates start and stop points based on a fixed number of points from the start and end of the event."
         )
         length_layout.addWidget(length_explanation)
 
@@ -159,14 +244,11 @@ class PreprocessingDialog(QDialog):
         length_row.addWidget(self.length_points_input)
         length_layout.addLayout(length_row)
 
-        self.length_trial_btn = QPushButton("Trial on current trace")
-        self.length_trial_btn.clicked.connect(self.trial_length_based)
-        length_layout.addWidget(self.length_trial_btn)
-
-        options_layout.addWidget(self.length_group)
+        length_explanation.setWordWrap(True)
+        self.algorithm_stack.addWidget(self.length_group)
 
         # Second column - Threshold-based groupbox
-        self.threshold_group = QGroupBox("Threshold-based start/stop")
+        self.threshold_group = QGroupBox("Threshold-based event limit detection")
         threshold_main_layout = QVBoxLayout(self.threshold_group)
 
         # Explanation
@@ -193,7 +275,7 @@ class PreprocessingDialog(QDialog):
         start_layout.addWidget(self.threshold_start_y_input)
 
         start_layout.addWidget(QLabel("Minimum start value Xmin (override):"))
-        self.threshold_start_xmin_input = QLineEdit("None")
+        self.threshold_start_xmin_input = QLineEdit(str(self.threshold_start_xmin))
         start_layout.addWidget(self.threshold_start_xmin_input)
 
         threshold_row1_layout.addWidget(start_group)
@@ -217,18 +299,46 @@ class PreprocessingDialog(QDialog):
 
         threshold_main_layout.addLayout(threshold_row1_layout)
 
-        # Trial button for threshold method
-        self.threshold_trial_btn = QPushButton("Trial on current trace")
-        self.threshold_trial_btn.clicked.connect(self.trial_threshold_based)
-        threshold_main_layout.addWidget(self.threshold_trial_btn)
-
-        options_layout.addWidget(self.threshold_group)
-
-        # Add the side-by-side options layout to main layout
-        main_layout.addLayout(options_layout)
+        self.algorithm_stack.addWidget(self.threshold_group)
+        noise_group = QGroupBox("Local baseline / noise")
+        noise_layout = QGridLayout(noise_group)
+        noise_note = QLabel("Walk outwards until consecutive samples settle within the local baseline noise band.")
+        noise_note.setWordWrap(True)
+        noise_layout.addWidget(noise_note, 0, 0, 1, 2)
+        self.noise_fields = {}
+        for row, (key, label, default) in enumerate([
+            ("noise_seed_threshold", "Seed blockade depth (nA):", 0.1),
+            ("noise_window", "Local baseline window (samples):", 250),
+            ("noise_sigma", "Noise band (sigma):", 2.0),
+            ("noise_settling", "Consecutive baseline samples:", 5),
+        ], 1):
+            noise_layout.addWidget(QLabel(label), row, 0)
+            field = QLineEdit(str(getattr(self.parent, key, default)))
+            self.noise_fields[key] = field
+            noise_layout.addWidget(field, row, 1)
+        self.algorithm_stack.addWidget(noise_group)
+        simple_group = QGroupBox("Simple threshold")
+        simple_layout = QVBoxLayout(simple_group)
+        simple_note = QLabel("Walk backwards and forwards from the event until current crosses baseline minus the selected depth. No settling requirement.")
+        simple_note.setWordWrap(True)
+        simple_layout.addWidget(simple_note)
+        simple_row = QHBoxLayout()
+        simple_row.addWidget(QLabel("Depth below baseline (nA):"))
+        self.simple_threshold_input = QLineEdit(str(abs(getattr(self.parent, "simple_threshold", -0.005))))
+        simple_row.addWidget(self.simple_threshold_input)
+        simple_layout.addLayout(simple_row)
+        self.algorithm_stack.addWidget(simple_group)
+        self.algorithm_stack.setCurrentIndex(1)
+        self.algorithm_combo.currentIndexChanged.connect(self.on_algorithm_selected)
+        self.algorithm_combo.activated.connect(self.on_algorithm_selected)
+        main_layout.addWidget(self.algorithm_stack)
+        self.trial_btn = QPushButton("Trial on current event && select algorithm")
+        self.trial_btn.clicked.connect(self.trial_selected_algorithm)
+        self.previous_limits_label = QLabel()
+        main_layout.addWidget(self.previous_limits_label)
 
         # Trace visualization
-        self.trace_plot = pg.PlotWidget(title="Trace Preview")
+        self.trace_plot = pg.PlotWidget(title="Event Preview")
         self.trace_plot.setBackground("w")
         self.trace_plot.getPlotItem().setLabel("left", "Current (nA)", color="k")
         self.trace_plot.getPlotItem().setLabel("bottom", "Data Points", color="k")
@@ -237,29 +347,48 @@ class PreprocessingDialog(QDialog):
         self.trace_plot.getPlotItem().getAxis("left").setTextPen("k")
         self.trace_plot.getPlotItem().getAxis("bottom").setTextPen("k")
         self.trace_plot.getPlotItem().titleLabel.setAttr("color", "k")
-        main_layout.addWidget(self.trace_plot)
 
         # Navigation controls
         nav_layout = QHBoxLayout()
 
-        self.prev_trace_btn = QPushButton("Previous Trace (Q)")
+        self.prev_trace_btn = QPushButton("Previous event (Q)")
         self.prev_trace_btn.clicked.connect(self.prev_trace)
         nav_layout.addWidget(self.prev_trace_btn)
 
-        self.trace_info_label = QLabel(f"Trace 1 of {self.total_traces}")
+        self.trace_info_label = QLabel(f"Event 1 of {self.total_traces}")
         nav_layout.addWidget(self.trace_info_label)
 
-        self.next_trace_btn = QPushButton("Next Trace (E)")
+        self.next_trace_btn = QPushButton("Next event (E)")
         self.next_trace_btn.clicked.connect(self.next_trace)
         nav_layout.addWidget(self.next_trace_btn)
 
-        self.apply_btn = QPushButton("Apply start/stop to all traces and pre-process")
-        self.apply_btn.clicked.connect(self.apply_and_preprocess)
-        self.apply_btn.setEnabled(False)  # Initially greyed out
-        self.apply_btn.setStyleSheet("color: grey;")
-        nav_layout.addWidget(self.apply_btn)
-
         main_layout.addLayout(nav_layout)
+        main_layout.addWidget(self.trace_plot)
+        main_layout.addWidget(self.trial_btn)
+
+        process_layout = QHBoxLayout()
+        self.timestamps_btn = QPushButton("Load/create event timestamps")
+        self.timestamps_btn.clicked.connect(self.load_event_timestamps)
+        process_layout.addWidget(self.timestamps_btn)
+        self.timestamp_status = QLabel()
+        self.update_timestamp_status()
+        process_layout.addWidget(self.timestamp_status)
+        self.apply_btn = QPushButton("Process events and Create HDF5")
+        self.apply_btn.clicked.connect(self.apply_and_preprocess)
+        self.apply_btn.setEnabled(self.has_tab0_limits())
+        process_layout.addWidget(self.apply_btn)
+
+        main_layout.addLayout(process_layout)
+
+    def load_event_timestamps(self):
+        self.parent.load_or_create_event_timestamps(self)
+        self.update_timestamp_status()
+
+    def update_timestamp_status(self):
+        times = self.parent.timestamps
+        self.timestamp_status.setText(
+            "Timestamps optional" if times is None else f"{len(times)} timestamps ready"
+        )
 
     def show_explanation(self):
         """Show explanation dialog for threshold-based method."""
@@ -268,7 +397,7 @@ class PreprocessingDialog(QDialog):
             "Threshold-based Explanation",
             "Start: From index X walk backward until value > Y.\n"
             "Optional: Enforce a minimum index (Xmin).\n"
-            "Stop: From -X (from end) walk forward until value < Y.",
+            "Stop: From -X (from end) walk backward until value < Y.",
         )
 
     def update_trace_display(self):
@@ -287,8 +416,81 @@ class PreprocessingDialog(QDialog):
 
         # Update info label
         self.trace_info_label.setText(
-            f"Trace {self.current_trace_idx + 1} of {self.total_traces}"
+            f"Event {self.current_trace_idx + 1} of {self.total_traces}"
         )
+        bounds = self.previous_bounds()
+        self.previous_limits_label.setText(
+            f"Previous Tab 0 limits: start {bounds[0]}, stop {bounds[1]} (exclusive)." if bounds is not None else ""
+        )
+        if bounds is not None:
+            for position, label, height in zip(
+                bounds, ("Previous start", "Previous stop"), (0.9, 0.75)
+            ):
+                self.trace_plot.addItem(pg.InfiniteLine(
+                    pos=position, angle=90,
+                    pen=pg.mkPen("#888888", width=1, style=Qt.PenStyle.DashLine),
+                    label=label, labelOpts={"color": "#666666", "position": height},
+                ))
+
+    def has_tab0_limits(self):
+        bounds = getattr(self.parent, "tab0_event_bounds", None)
+        return bounds is not None and len(bounds) == self.total_traces and self.total_traces > 0
+
+    def previous_bounds(self):
+        return self.parent.tab0_event_bounds[self.current_trace_idx] if self.has_tab0_limits() else None
+
+    def on_algorithm_selected(self, index):
+        self.algorithm_stack.setCurrentIndex(index)
+        self.algorithm_selected = True
+        self.last_method_used = self.algorithm_combo.currentData()
+        self.apply_btn.setEnabled(True)
+
+    def read_algorithm_settings(self):
+        method = self.algorithm_combo.currentData()
+        if method == "Duration length":
+            settings = {"numpoints_start_end": int(self.length_points_input.text())}
+        elif method == "Threshold":
+            xmin = self.threshold_start_xmin_input.text().strip()
+            settings = {
+                "threshold_start_x": int(self.threshold_start_x_input.text()),
+                "threshold_start_y": float(self.threshold_start_y_input.text()),
+                "threshold_start_xmin": None if xmin.lower() in ("", "none") else int(xmin),
+                "threshold_stop_x": int(self.threshold_stop_x_input.text()),
+                "threshold_stop_y": float(self.threshold_stop_y_input.text()),
+            }
+        elif method == "Simple threshold":
+            settings = {"simple_threshold": -abs(float(self.simple_threshold_input.text()))}
+        else:
+            settings = {key: (int(field.text()) if key in ("noise_window", "noise_settling")
+                              else abs(float(field.text()))) for key, field in self.noise_fields.items()}
+        for key, value in settings.items():
+            if value is not None and (not np.isfinite(value)
+                    or (key in ("numpoints_start_end", "threshold_start_x", "threshold_start_xmin", "threshold_stop_x") and value < 0)
+                    or (key.startswith("noise_") and value <= 0)):
+                raise ValueError(f"Invalid setting: {key}.")
+        return method, settings
+
+    def trial_selected_algorithm(self):
+        try:
+            method, settings = self.read_algorithm_settings()
+            trace = self.parent.raw_traces_mem[self.current_trace_idx]
+            start, stop = self.parent.calculate_event_bounds(
+                trace, method, settings=settings, previous_bounds=self.previous_bounds()
+            )
+            if not self.parent._is_valid_event_bounds(start, stop, len(trace)):
+                raise ValueError("This algorithm did not find valid event limits in the current event.")
+            self.update_trace_display()
+            self.add_start_stop_visualization(start, stop, method)
+            if method == "Threshold":
+                _, search_start = self.parent.calculate_threshold_start(trace, settings["threshold_start_x"], settings["threshold_start_y"], settings["threshold_start_xmin"])
+                _, search_stop = self.parent.calculate_threshold_stop(trace, settings["threshold_stop_x"], settings["threshold_stop_y"])
+                self.add_threshold_visualization(trace, start, stop, search_start, search_stop)
+            self.preview_bounds = (start, stop)
+            self.algorithm_selected = True
+            self.last_method_used = method
+            self.apply_btn.setEnabled(True)
+        except (ValueError, IndexError) as exc:
+            self.warning(str(exc))
 
     def add_start_stop_visualization(self, start_idx, stop_idx, method=""):
         """Add visualization for start and stop points."""
@@ -457,68 +659,14 @@ class PreprocessingDialog(QDialog):
             )
 
     def trial_length_based(self):
-        """Trial length-based start/stop calculation on current trace."""
-        try:
-            points = int(self.length_points_input.text())
-            self.length_based_points = points
-
-            # Update display and reset view to show full trace
-            self.update_trace_display()
-            self.trace_plot.autoRange()  # Reset x and y limits to show current trace
-
-            # Calculate start/stop using length-based method
-            current_trace = self.parent.raw_traces_mem[self.current_trace_idx]
-            start_idx = points
-            stop_idx = len(current_trace) - points
-
-            self.add_start_stop_visualization(start_idx, stop_idx, "Length")
-
-            # Track that length-based method was used last and enable apply button
-            self.last_method_used = "length"
-            self.apply_btn.setEnabled(True)
-            self.apply_btn.setStyleSheet("")  # Remove grey styling
-
-        except ValueError:
-            self.parent.warning("Invalid number of points.")
+        """Trial length-based event limit detection on current trace."""
+        self.algorithm_combo.setCurrentIndex(0)
+        self.trial_selected_algorithm()
 
     def trial_threshold_based(self):
-        """Trial threshold-based start/stop calculation on current trace."""
-        try:
-            # Get parameters
-            x_start = int(self.threshold_start_x_input.text())
-            y_thresh_start = float(self.threshold_start_y_input.text())
-            x_min_text = self.threshold_start_xmin_input.text().strip()
-            x_min = None if x_min_text == "None" else int(x_min_text)
-            x_stop = int(self.threshold_stop_x_input.text())
-            y_thresh_stop = float(self.threshold_stop_y_input.text())
-
-            # Update display and reset view to show full trace
-            self.update_trace_display()
-            self.trace_plot.autoRange()  # Reset x and y limits to show current trace
-
-            # Get current trace
-            current_trace = self.parent.raw_traces_mem[self.current_trace_idx]
-
-            # Calculate start/stop using threshold-based method (similar to tab4)
-            start_idx, search_start = self.parent.calculate_threshold_start(
-                current_trace, x_start, y_thresh_start, x_min
-            )
-            stop_idx, search_stop = self.parent.calculate_threshold_stop(
-                current_trace, x_stop, y_thresh_stop
-            )
-
-            self.add_start_stop_visualization(start_idx, stop_idx, "Threshold")
-            self.add_threshold_visualization(
-                current_trace, start_idx, stop_idx, search_start, search_stop
-            )
-
-            # Track that threshold-based method was used last and enable apply button
-            self.last_method_used = "threshold"
-            self.apply_btn.setEnabled(True)
-            self.apply_btn.setStyleSheet("")  # Remove grey styling
-
-        except ValueError:
-            self.parent.warning("Invalid numeric input.")
+        """Trial threshold-based event limit detection on current trace."""
+        self.algorithm_combo.setCurrentIndex(1)
+        self.trial_selected_algorithm()
 
     def prev_trace(self):
         """Navigate to previous trace."""
@@ -542,45 +690,31 @@ class PreprocessingDialog(QDialog):
             super().keyPressEvent(event)
 
     def apply_and_preprocess(self):
-        """Apply start/stop calculation to all traces and run preprocessing."""
-        # Check which method was used last
-        if self.last_method_used is None:
-            self.parent.warning("Please trial a method first before applying.")
-            return
-
-        # Store current parameters in parent for use during processing
-        if self.last_method_used == "length":
-            # Update parent's numpoints_start_end
-            try:
-                self.parent.numpoints_start_end = int(self.length_points_input.text())
-                self.parent.processing_method = "Duration length"
-            except ValueError:
-                self.parent.warning("Invalid number of points.")
+        """Apply event limit detection to all traces and run preprocessing."""
+        if self.has_tab0_limits() and not self.algorithm_selected:
+            reply = QMessageBox.question(
+                self, "Use incoming Tab 0 limits?",
+                "No refinement algorithm has been selected. The incoming Tab 0 event "
+                "limits use a simple threshold and may not be the most accurate limits.\n\n"
+                "Do you want to continue using these limits?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
                 return
-
-            # Update parent's button text if it exists
-            if hasattr(self.parent, "btn_num_points"):
-                self.parent.btn_num_points.setText(
-                    f"Number of Points (start/end): {self.parent.numpoints_start_end}\n (click to change)"
-                )
-        else:  # threshold-based
-            # Store threshold parameters in parent
-            try:
-                self.parent.threshold_start_x = int(self.threshold_start_x_input.text())
-                self.parent.threshold_start_y = float(
-                    self.threshold_start_y_input.text()
-                )
-                self.parent.threshold_start_xmin = (
-                    None
-                    if self.threshold_start_xmin_input.text().strip() == "None"
-                    else int(self.threshold_start_xmin_input.text())
-                )
-                self.parent.threshold_stop_x = int(self.threshold_stop_x_input.text())
-                self.parent.threshold_stop_y = float(self.threshold_stop_y_input.text())
-                self.parent.processing_method = "Threshold"
-            except ValueError:
-                self.parent.warning("Invalid numeric input for threshold method.")
+            method, settings = "Tab0 limits", {}
+        else:
+            if not self.algorithm_selected:
+                self.warning("Please trial or select an algorithm first before applying.")
                 return
+            try:
+                method, settings = self.read_algorithm_settings()
+            except ValueError as exc:
+                self.warning(str(exc))
+                return
+        for key, value in settings.items():
+            setattr(self.parent, key, value)
+        self.parent.processing_method = method
 
         # Initialize metadata DataFrame
         self.parent.metadata_df = pd.DataFrame()
@@ -625,6 +759,8 @@ class LoadAndHistPyQtGraph(QWidget):
         # Parameters
         self.threshold = 1000
         self.sample_rate_khz = 1000.0
+        self._timestamp_rate_scale = 1.0
+        self._tab0_export_factor = None
         self.nbins = 100
         self.numpoints_start_end = 250
         self.xpeak_DNA = None
@@ -653,18 +789,9 @@ class LoadAndHistPyQtGraph(QWidget):
         controls_layout = QHBoxLayout(controls_group)
 
         # Main controls in one row
-        self.btn_load_data = QPushButton("Load Data")
-        self.btn_load_data.clicked.connect(lambda: self.on_load_data_clicked(tdms=True))
+        self.btn_load_data = QPushButton("Load events")
+        self.btn_load_data.clicked.connect(self.open_load_events_dialog)
         controls_layout.addWidget(self.btn_load_data)
-
-        """
-        # hdf5 loading button for max custom hdf5 loading 
-        self.btn_load_data_hdf5 = QPushButton("Load Data (hdf5)")
-        self.btn_load_data_hdf5.clicked.connect(
-            lambda: self.on_load_data_clicked(tdms=False)
-        )
-        controls_layout.addWidget(self.btn_load_data_hdf5)
-        """
 
         self.btn_threshold = QPushButton(
             f"Event duration limit: {self.threshold}\n(click to change)"
@@ -678,7 +805,7 @@ class LoadAndHistPyQtGraph(QWidget):
         self.btn_dna_level.clicked.connect(self.open_DNA_dialog)
         controls_layout.addWidget(self.btn_dna_level)
 
-        self.btn_process = QPushButton("Pre-process data")
+        self.btn_process = QPushButton("Refine event limits and create HDF5")
         self.btn_process.clicked.connect(self.on_process_data_clicked)
         controls_layout.addWidget(self.btn_process)
 
@@ -730,16 +857,10 @@ class LoadAndHistPyQtGraph(QWidget):
         self.btn_denoise = QPushButton("Denoising")
         self.btn_denoise.clicked.connect(self.run_denoising)
         additional_controls_layout.addWidget(self.btn_denoise)
-
-        self.btn_timestamps = QPushButton("Calculate timestamps\n(Full trace only)")
-        self.btn_timestamps.clicked.connect(self.calculate_timestamps)
-        additional_controls_layout.addWidget(self.btn_timestamps)
-
-        self.btn_timestamps_direct = QPushButton(
-            "Load timestamps\nevent statistics (jamie)"
-        )
-        self.btn_timestamps_direct.clicked.connect(self.calculate_timestampsdirect)
-        additional_controls_layout.addWidget(self.btn_timestamps_direct)
+        self.btn_sample_rate = QPushButton()
+        self.update_sample_rate_label()
+        self.btn_sample_rate.clicked.connect(self.open_samplerate_dialog)
+        additional_controls_layout.addWidget(self.btn_sample_rate)
 
         main_layout.addWidget(additional_controls_group)
 
@@ -800,8 +921,27 @@ class LoadAndHistPyQtGraph(QWidget):
         self.rawfilelengths = [length for _, length in valid_pairs]
         self.numfiles = len(self.raw_traces_mem)
 
+        sources = self.trace_sources
+        bounds = self.tab0_event_bounds
+        self._loaded_event_indices = [index for index, _, _ in valid_pairs]
+        if tab0_event_timestamps is not None:
+            self.tab0_event_timestamps = [
+                tab0_event_timestamps[index] for index, _, _ in valid_pairs
+            ]
+        if bounds is not None:
+            self.tab0_event_bounds = ([tuple(bounds[index]) for index, _, _ in valid_pairs]
+                                     if len(bounds) == len(self.raw_traces_mem) else None)
+        if sources is not None:
+            if len(sources) == len(self.raw_traces_mem):
+                self.trace_sources = [sources[index] for index, _, _ in valid_pairs]
+            else:
+                self.trace_sources = None
+        self.raw_traces_mem = [arr for _, arr, _ in valid_pairs]
+        self.rawfilelengths = [length for _, _, length in valid_pairs]
+        self.numfiles = len(self.raw_traces_mem)
+
         self.data_loaded = True
-        print(f"Successfully loaded {len(self.raw_traces_mem)} traces.")
+        print(f"Successfully loaded {len(self.raw_traces_mem)} events.")
 
         # Set automatic threshold to 3x median of trace lengths
         if self.rawfilelengths:
@@ -836,6 +976,13 @@ class LoadAndHistPyQtGraph(QWidget):
             for f in tdms_files
             if "Timed events.tdms" not in f and "Multicolumn.tdms" not in f
         ]
+
+        if not filtered_files:
+            self.warning("No TDMS event files found in the selection.")
+            return False
+
+        self.datapath = os.path.dirname(os.path.abspath(filtered_files[0]))
+        self.parent.datapath = self.datapath
 
         self.file_names = filtered_files
         self.numfiles = len(filtered_files)
@@ -1205,19 +1352,22 @@ class LoadAndHistPyQtGraph(QWidget):
             else:
                 self.detect_dna_peak(self.xpeak_DNA)
 
-    def persist_dna_level(self):
+    def persist_dna_level(self, raise_on_error=False):
         """
         Preserve the originally saved DNA level and write the current DNA level.
 
         Existing files with only ``xpeak_DNA`` are migrated on first use:
         that value becomes ``initial_xpeak_DNA`` before ``xpeak_DNA`` is updated.
         """
+        if getattr(self, "_importing_hdf", False):
+            return
         hf_path = getattr(self.parent, "hdf_filepath", None)
         if not hf_path or not os.path.exists(hf_path) or self.xpeak_DNA is None:
             return
 
         try:
-            with tb.open_file(hf_path, mode="a") as f:
+            context = nullcontext(hf_path) if raise_on_error else staged_hdf_save(hf_path, source=hf_path)
+            with context as working_path, tb.open_file(working_path, mode="a") as f:
                 if not hasattr(f.root, "program_attributes"):
                     prog_grp = f.create_group(
                         "/", "program_attributes", "Program Metadata"
@@ -1233,7 +1383,11 @@ class LoadAndHistPyQtGraph(QWidget):
                         attributes.initial_xpeak_DNA = self.xpeak_DNA
                 attributes.xpeak_DNA = self.xpeak_DNA
         except Exception as exc:
+            if raise_on_error:
+                raise
             self.warning(f"Failed to save the DNA level: {exc}")
+            return False
+        return True
 
     def open_num_points_dialog(self):
         """Open dialog to manually set number of points for start/end."""
@@ -1250,19 +1404,50 @@ class LoadAndHistPyQtGraph(QWidget):
                 f"Number of Points (start/end): {self.numpoints_start_end}\n (click to change)"
             )
 
+    def update_sample_rate_label(self):
+        self.btn_sample_rate.setText(
+            f"Rate (kHz): {self.sample_rate_khz:g}\n(click to change)"
+        )
+
+    def set_sample_rate(self, value, sync_tab0=True):
+        """Apply one rate and its time multiplier to the complete dataset."""
+        value = float(value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("Sample rate must be finite and positive.")
+        multiplier = self.sample_rate_khz / value
+        self.sample_rate_khz = value
+        self._timestamp_rate_scale *= multiplier
+        if self.timestamps is not None:
+            self.timestamps = np.asarray(self.timestamps, dtype=float) * multiplier
+        if self.tab0_event_timestamps is not None:
+            self.tab0_event_timestamps = [
+                None if time is None else time * multiplier
+                for time in self.tab0_event_timestamps
+            ]
+        metadata = getattr(self, "metadata_df", None)
+        if metadata is not None:
+            for column in ("Event duration (us)", "Event charge deficit (fC)", "Timestamps"):
+                if column in metadata:
+                    metadata[column] = metadata[column] * multiplier
+        self.update_sample_rate_label()
+        if sync_tab0 and self._tab0_export_factor is not None:
+            tab0 = getattr(self.parent, "plot0", None)
+            if tab0 is not None:
+                tab0.set_tdms_time_increment(
+                    1.0 / (value * 1000.0 * self._tab0_export_factor), sync_tab1=False
+                )
+
     def open_samplerate_dialog(self):
         """Open dialog to manually set sample rate."""
         val, ok = QInputDialog.getDouble(
-            None,
+            self,
             "Set Sample Rate",
             "Enter new sample rate (kHz):",
             self.sample_rate_khz,
+            0.000001, 1e9, 6,
         )
         if ok:
-            self.sample_rate_khz = val
-            self.btn_sample_rate.setText(
-                f"Rate(kHz): {self.sample_rate_khz}\n(click to change)"
-            )
+            self.set_sample_rate(val)
 
     def on_process_data_clicked(self):
         """Open preprocessing dialog instead of directly processing data."""
@@ -1270,15 +1455,11 @@ class LoadAndHistPyQtGraph(QWidget):
             self.warning("No data loaded yet.")
             return
 
-        # Ensure we have an HDF file
-        if not self.parent.hdf_filepath:
-            self.parent.create_hdf(folder=self.datapath)
-
         # Open the preprocessing dialog
         self.preprocessing_dialog = PreprocessingDialog(self)
         self.preprocessing_dialog.exec()
 
-    def filter_cut_normalize_stretch(self, offsetlength=250):
+    def filter_cut_normalize_stretch(self, offsetlength=250, progress_dialog=None):
         """Build stretched traces and metadata in one pass."""
         N = self.numfiles
         th = self.threshold
@@ -1308,19 +1489,22 @@ class LoadAndHistPyQtGraph(QWidget):
         self.processing_method = eventlength
         self.filtered_mem = np.full((N, th), np.nan, dtype=np.float32)
 
-        print(f"Processing {self.numfiles} traces...")
-        progress_dialog = QProgressDialog(
-            "Pre-processing traces...", "Cancel", 0, self.numfiles, self
-        )
-        progress_dialog.setWindowTitle("Pre-processing Progress")
-        progress_dialog.setModal(True)
-        progress_dialog.show()
+        print(f"Processing {self.numfiles} events...")
+        owns_progress = progress_dialog is None
+        if owns_progress:
+            progress_dialog = QProgressDialog(
+                "Pre-processing events...", "Cancel", 0, self.numfiles, self
+            )
+            progress_dialog.setWindowTitle("Pre-processing Progress")
+            progress_dialog.setModal(True)
+            progress_dialog.show()
 
         for i, arr in enumerate(self.raw_traces_mem):
             if len(arr) < th:
                 self.filtered_mem[i, : len(arr)] = arr
                 self.filtered_mem[i, len(arr) :] = np.zeros(th - len(arr))
-                start_idx, stop_idx = self.calculate_event_bounds(arr, eventlength)
+                previous = self.tab0_event_bounds[i] if self.tab0_event_bounds is not None else None
+                start_idx, stop_idx = self.calculate_event_bounds(arr, eventlength, previous_bounds=previous)
                 if self._is_valid_event_bounds(start_idx, stop_idx, len(arr)):
                     self._store_processed_event(i, arr, start_idx, stop_idx)
                 else:
@@ -1339,65 +1523,98 @@ class LoadAndHistPyQtGraph(QWidget):
                 progress_dialog.close()
                 return False
 
-            if (i + 1) % 100 == 0 or (i + 1) == self.numfiles:
-                print(f"Processed {i + 1}/{self.numfiles} traces")
+            if progress_dialog.wasCanceled():
+                print("Pre-processing cancelled by user")
+                if owns_progress:
+                    progress_dialog.close()
+                return False
 
         progress_dialog.close()
         print("Pre-processing completed!")
         return True
 
     def calculate_threshold_start(self, trace, x_start, y_thresh, x_min):
-        """Calculate start index using threshold method."""
+        """Calculate start index, returning None when the cutoff is never crossed."""
         # START: walk backward from the requested index until the cutoff is crossed.
+        if not len(trace):
+            return None, 0
         search_start = min(max(x_start, 0), len(trace) - 1)
-        i = search_start
-        while i >= 0 and i < len(trace):
-            try:
-                if trace[i] > y_thresh:
-                    if x_min is not None and i < x_min:
-                        i = x_min
-                    break
-                i -= 1
-            except IndexError:
-                break
-        start_idx = max(i, 0)
-
-        return start_idx, search_start
+        for i in range(search_start, -1, -1):
+            if trace[i] > y_thresh:
+                return max(i, x_min) if x_min is not None else i, search_start
+        return None, search_start
 
     def calculate_threshold_stop(self, trace, x_stop, y_thresh):
-        """Calculate stop index using threshold method."""
+        """Calculate stop index, returning None when the cutoff is never crossed."""
         # STOP: walk backward from the requested position until the cutoff is crossed.
+        if not len(trace):
+            return None, 0
         search_start = max(len(trace) - x_stop - 1, 0)
-        i = search_start
-        while i >= 0:
-            try:
-                if trace[i] < y_thresh:
-                    break
-                i -= 1
-            except IndexError:
-                break
-        stop_idx = max(i, 0)
+        for i in range(search_start, -1, -1):
+            if trace[i] < y_thresh:
+                return i, search_start
+        return None, search_start
 
-        return stop_idx, search_start
+    def _threshold_fallback_bounds(self, trace_len, previous_bounds, start_idx, x_start):
+        """Prefer incoming bounds; otherwise fit a ten-sample interval in the trace."""
+        if previous_bounds is not None and self._is_valid_event_bounds(*previous_bounds, trace_len):
+            return tuple(previous_bounds)
+        width = min(10, trace_len)
+        anchor = start_idx if start_idx is not None else x_start
+        start = min(max(anchor, 0), trace_len - width)
+        return start, start + width
 
-    def calculate_event_bounds(self, trace, eventlength=None):
+    def calculate_event_bounds(self, trace, eventlength=None, settings=None, previous_bounds=None):
         """Return the selected start/stop indices for a trace."""
         method = eventlength or getattr(self, "processing_method", "Duration length")
+        settings = settings or {}
+        def setting(key, default):
+            return settings.get(key, getattr(self, key, default))
+
+        if method == "Tab0 limits":
+            return tuple(previous_bounds) if previous_bounds is not None else (0, 0)
+
+        if method in ("Simple threshold", "Local baseline noise"):
+            if not len(trace):
+                return 0, 0
+            window = int(setting("noise_window", 250)) if method == "Local baseline noise" else int(setting("numpoints_start_end", 250))
+            baseline_samples = previous_bounds[0] if previous_bounds is not None else min(window, max(1, len(trace) // 4))
+            level = float(np.median(trace[:max(1, baseline_samples)]))
+            depth = (abs(setting("simple_threshold", -0.005)) if method == "Simple threshold"
+                     else abs(setting("noise_seed_threshold", 0.1)))
+            low, high = previous_bounds if previous_bounds is not None else (0, len(trace))
+            candidates = np.flatnonzero(trace[low:high] < level - depth)
+            if not len(candidates):
+                return 0, 0
+            start, end = int(candidates[0] + low), int(candidates[-1] + low)
+            if method == "Simple threshold":
+                start = walk_edge_to_threshold(trace, start, -1, -depth, level)
+                end = walk_edge_to_threshold(trace, end, 1, -depth, level)
+            else:
+                sigma = float(setting("noise_sigma", 2.0))
+                tolerance = int(setting("noise_settling", 5))
+                start = refine_edge_to_baseline(trace, start, -1, window, tolerance, sigma)
+                end = refine_edge_to_baseline(trace, end, 1, window, tolerance, sigma)
+            return start, end + 1  # Tab 1 stores half-open limits.
 
         if method == "Threshold":
-            x_start = getattr(self, "threshold_start_x", 275)
-            y_thresh_start = getattr(self, "threshold_start_y", -0.005)
-            x_min = getattr(self, "threshold_start_xmin", None)
-            x_stop = getattr(self, "threshold_stop_x", 0)
-            y_thresh_stop = getattr(self, "threshold_stop_y", -0.12)
+            x_start = setting("threshold_start_x", int(setting("numpoints_start_end", 250)) + 10)
+            y_thresh_start = setting("threshold_start_y", -0.005)
+            x_min = setting("threshold_start_xmin", None)
+            x_stop = setting("threshold_stop_x", 0)
+            y_thresh_stop = setting("threshold_stop_y", -0.12)
             start_idx, _ = self.calculate_threshold_start(
                 trace, x_start, y_thresh_start, x_min
             )
             stop_idx, _ = self.calculate_threshold_stop(trace, x_stop, y_thresh_stop)
+            if not self._is_valid_event_bounds(start_idx, stop_idx, len(trace)):
+                return self._threshold_fallback_bounds(
+                    len(trace), previous_bounds, start_idx, x_start
+                )
             return start_idx, stop_idx
 
         if method == "Duration length":
-            points = int(getattr(self, "numpoints_start_end", 250))
+            points = int(setting("numpoints_start_end", 250))
             return points, len(trace) - points
 
         if method == "DNA level":
@@ -1474,34 +1691,9 @@ class LoadAndHistPyQtGraph(QWidget):
 
         return firstpoint, lastpoint, cutoff
 
-    def calculate_threshold_cutoff(self, trace):
-        """Calculate start and stop using threshold-based method (similar to tab4)."""
-        # Get parameters from preprocessing dialog settings
-        x_start = getattr(self, "threshold_start_x", 275)
-        y_thresh_start = getattr(self, "threshold_start_y", -0.005)
-        x_min = getattr(self, "threshold_start_xmin", None)
-        x_stop = getattr(self, "threshold_stop_x", 0)
-        y_thresh_stop = getattr(self, "threshold_stop_y", -0.12)
-
-        # START: walk backward from x_start to 0 (same as tab4)
-        i = x_start
-        while i >= 0 and i < len(trace):
-            if trace[i] > y_thresh_start:
-                if x_min is not None and i < x_min:
-                    i = x_min
-                break
-            i -= 1
-        start_idx = max(i, 0)
-
-        # STOP: walk backward from len - x_stop - 1 (same as tab4)
-        i = len(trace) - x_stop - 1
-        while i >= 0:
-            if trace[i] < y_thresh_stop:
-                break
-            i -= 1
-        stop_idx = max(i, 0)
-
-        return start_idx, stop_idx
+    def calculate_threshold_cutoff(self, trace, previous_bounds=None):
+        """Use the shared threshold calculation, including its fallback."""
+        return self.calculate_event_bounds(trace, "Threshold", previous_bounds=previous_bounds)
 
     def get_event_metadata(self):
         """Metadata is generated during preprocessing; keep compatibility."""
@@ -1559,9 +1751,7 @@ class LoadAndHistPyQtGraph(QWidget):
                     ds = f.create_carray(raw_grp, ds_name, atom, arr.shape)
                     ds[:] = arr
                 except Exception as e:
-                    print(
-                        f"Error occurred while creating carray for trace {i}: {e}. \n Trace data: {arr}\n Continuing with next trace."
-                    )
+                    raise OSError(f"Failed to write raw event {i}: {e}") from e
 
     def write_filtered_traces_to_hdf(self, hf_path):
         with tb.open_file(hf_path, mode="a") as f:
@@ -1626,6 +1816,23 @@ class LoadAndHistPyQtGraph(QWidget):
                 data_columns=True,
             )
 
+    def _write_settings_attributes(self, attrs):
+        attrs.sample_rate_khz = self.sample_rate_khz
+        settings = {
+            key: getattr(self, key) for key in THRESHOLD_PARAMETER_KEYS
+            if hasattr(self, key)
+        }
+        settings.setdefault("processing_method", "Duration length")
+        attrs.threshold_parameters = encode_settings(settings)
+        if self.detection_parameters is not None:
+            attrs.detection_parameters = encode_settings(
+                global_detection_settings(self.detection_parameters)
+            )
+
+    def write_settings_to_hdf(self, hf_path):
+        with tb.open_file(hf_path, mode="a") as hdf:
+            self._write_settings_attributes(hdf.root.program_attributes._v_attrs)
+
     def write_program_attributes_to_hdf(self, hf_path):
         with tb.open_file(hf_path, mode="a") as f:
             if not hasattr(f.root, "program_attributes"):
@@ -1635,8 +1842,7 @@ class LoadAndHistPyQtGraph(QWidget):
 
             prog_grp._v_attrs.processed = True
             prog_grp._v_attrs.numfiles = self.numfiles
-            prog_grp._v_attrs.threshold = self.threshold
-            prog_grp._v_attrs.sample_rate_khz = self.sample_rate_khz
+            self._write_settings_attributes(prog_grp._v_attrs)
             if not hasattr(prog_grp._v_attrs, "initial_xpeak_DNA"):
                 if hasattr(prog_grp._v_attrs, "xpeak_DNA"):
                     prog_grp._v_attrs.initial_xpeak_DNA = prog_grp._v_attrs.xpeak_DNA
@@ -1662,6 +1868,8 @@ class LoadAndHistPyQtGraph(QWidget):
                 sub_grp._v_attrs.active = cat_properties[1]
 
     def write_duration_data_to_hdf(self, overwrite=False):
+        if getattr(self, "_importing_hdf", False):
+            return
         # save rawfilelengths as an attribute
         with tb.open_file(self.parent.hdf_filepath, mode="a") as f:
             if not hasattr(f.root.program_attributes, "histogram_data"):
@@ -1677,16 +1885,16 @@ class LoadAndHistPyQtGraph(QWidget):
                 )
                 ds[:] = self.rawfilelengths
 
-    def write_histogram_data_to_hdf(self, overwrite=False):
+    def write_histogram_data_to_hdf(self, overwrite=False, raise_on_error=False):
+        if getattr(self, "_importing_hdf", False):
+            return
         hf_path = self.parent.hdf_filepath
         # Write program attributes
         try:
-            with tb.open_file(hf_path, mode="a") as f:
+            context = nullcontext(hf_path) if raise_on_error else staged_hdf_save(hf_path, source=hf_path)
+            with context as working_path, tb.open_file(working_path, mode="a") as f:
                 if not hasattr(f.root, "program_attributes"):
-                    self.warning(
-                        "No program_attributes group found in HDF. Can't save histogram data."
-                    )
-                    return
+                    raise ValueError("No program_attributes group found in HDF. Can't save histogram data.")
                 else:
                     prog_grp = f.root.program_attributes
                 hist_grp_name = "histogram_data"
@@ -1720,8 +1928,11 @@ class LoadAndHistPyQtGraph(QWidget):
                 if not hasattr(hist_grp._v_attrs, "allpoints_bin_width") or overwrite:
                     hist_grp._v_attrs.allpoints_bin_width = self.bin_width
         except Exception as e:
+            if raise_on_error:
+                raise
             self.warning(f"Failed to write histogram data to HDF: {e}")
-            print(f"Failed to write histogram data to HDF: {e}")
+            return False
+        return True
 
     def load_histogram_data_from_hdf(self):
         """Load histogram data from HDF file, following the same structure as write_histogram_data_to_hdf."""
@@ -1785,25 +1996,42 @@ class LoadAndHistPyQtGraph(QWidget):
                     for nk, k in enumerate(keys):
                         analysis_group._v_attrs[k] = values[nk]
             except Exception as e:
-                print(
-                    f"Failed to read analysis parameters file '{analysis_params_path}': {e}"
-                )
+                raise OSError(f"Failed to save analysis parameters from '{analysis_params_path}': {e}") from e
 
     def import_hdf_data(self):
         """Import data from existing HDF file and recreate plots."""
         hf_path = self.parent.hdf_filepath
         if not hf_path or not os.path.exists(hf_path):
             return
+        self.tab0_event_bounds = None
+        self.tab0_event_timestamps = None
+        self.timestamps = None
+        self.detection_parameters = None
+        self._importing_hdf = True
+        self._timestamp_rate_scale = 1.0
+        self._tab0_export_factor = None
+        self.btn_sample_rate.setEnabled(True)
+        self._loaded_event_count = None
+        self._loaded_event_indices = []
         try:
             # Read program attributes
             with tb.open_file(hf_path, mode="r") as f:
                 if hasattr(f.root, "program_attributes"):
                     pa = f.root.program_attributes._v_attrs
-
-                    if hasattr(pa, "threshold"):
-                        self.threshold = pa.threshold
+                    settings = decode_settings(getattr(pa, "threshold_parameters", {}))
+                    for key in THRESHOLD_PARAMETER_KEYS:
+                        if key in settings:
+                            setattr(self, key, settings[key])
+                        elif hasattr(pa, key):
+                            # Read legacy settings without rewriting the input file.
+                            setattr(self, key, getattr(pa, key))
+                    # Retain provenance for a later save; never resume detection.
+                    parameters = getattr(pa, "detection_parameters", None)
+                    if parameters is not None:
+                        self.detection_parameters = global_detection_settings(parameters)
                     if hasattr(pa, "sample_rate_khz"):
                         self.sample_rate_khz = pa.sample_rate_khz
+                    self.update_sample_rate_label()
                     if hasattr(pa, "xpeak_DNA"):
                         self.xpeak_DNA = pa.xpeak_DNA
                     elif hasattr(pa, "initial_xpeak_DNA"):
@@ -1818,6 +2046,8 @@ class LoadAndHistPyQtGraph(QWidget):
             store = pd.HDFStore(hf_path, mode="r")
             if "/trace_metadata/trace_metadata_table" in store:
                 self.metadata_df = store["/trace_metadata/trace_metadata_table"]
+                if "Timestamps" in self.metadata_df:
+                    self.timestamps = self.metadata_df["Timestamps"].to_numpy(copy=True)
             store.close()
 
             # Update UI
@@ -1875,6 +2105,7 @@ class LoadAndHistPyQtGraph(QWidget):
 
             print("HDF data imported successfully into Tab1.")
             self.parent.unlock_tabs()
+            self.parent.plot0.block_sending()
             # grey out the "Load Data" button to indicate that data has been loaded
             self.btn_load_data.setEnabled(False)
             self.parent.load_button.setEnabled(False)
@@ -1882,96 +2113,136 @@ class LoadAndHistPyQtGraph(QWidget):
 
         except Exception as e:
             print(f"Failed to import HDF data: {e}")
+        finally:
+            self._importing_hdf = False
 
-    def calculate_timestamps(self):
-        """Calculate timestamps from event statistics file."""
-        if hasattr(self, "datapath"):
-            filepath = self.datapath + "/Event statistics.dat"
+    def load_or_create_event_timestamps(self, dialog_parent=None):
+        """Use the exported Tab 0 times, or offer the external statistics loaders."""
+        if self.tab0_event_timestamps is None:
+            return EventTimestampsDialog(self, dialog_parent).exec() == QDialog.DialogCode.Accepted
+        QMessageBox.warning(
+            dialog_parent or self, "Full recording required",
+            "Event timestamps are seconds relative to the experiment start, from "
+            "the channel used for detection in Tab 0.\n\n"
+            "These timestamps and the times between events only produce meaningful "
+            "results when the full trace was recorded."
+        )
+        if any(value is None for value in self.tab0_event_timestamps):
+            self.warning(
+                "Some events have no experiment timing in their recording metadata. "
+                "Timestamps have not been changed."
+            )
+            return False
+        return self._set_event_timestamps(self.tab0_event_timestamps, apply_rate_scale=False)
+
+    def find_timestamp_statistics(self):
+        """Find a full-trace statistics file, ignoring analysis-parameter .dat files."""
+        folder = getattr(self, "datapath", "")
+        preferred = os.path.join(folder, "Event statistics.dat")
+        candidates = []
+        for path in sorted(glob.glob(os.path.join(folder, "*.dat"))):
             try:
-                data = pd.read_csv(filepath, sep="\t", header=0)
-                loadmanually = False
-            except Exception as e:
-                print(
-                    f"Failed to read event statistics file: {e}. Please select the file manually."
-                )
-                loadmanually = True
-        if not hasattr(self, "datapath") or loadmanually:
-            filepath, _ = QFileDialog.getOpenFileName(
-                None, "Open .dat file", "", "dat files (*.dat)"
-            )
-            if not filepath:
-                return
-        folderoffiles = os.path.dirname(filepath)
-        self.analysis_params(
-            datapath=folderoffiles
-        )  # Try to load analysis parameters from the same folder
+                columns = pd.read_csv(path, sep="\t", nrows=0).columns
+                if {"Time in file/s", "File number"}.issubset(columns):
+                    candidates.append(path)
+            except (OSError, ValueError):
+                continue
+        if preferred in candidates:
+            return preferred
+        if len(candidates) == 1:
+            return candidates[0]
+        self.warning(
+            "No full-trace event statistics .dat file was found in the event folder. "
+            "Use Select .dat file."
+            if not candidates else
+            "Several event statistics .dat files were found. Use Select .dat file."
+        )
+        return None
+
+    def load_timestamp_statistics(self, filepath, *, direct=False, duration=3.0):
+        """Validate and stage times in seconds, preserving the loaded event order."""
         try:
-            data = pd.read_csv(filepath, sep="\t", header=0)
-            key_t = "Time in file/s"
-            key_n = "File number"
-
-            if key_t in data.keys() and key_n in data.keys():
-                if len(data[key_t]) != self.numfiles:
-                    self.warning(
-                        f"Data dimensions mismatch.\nlength_data={self.numfiles}, "
-                        f"length_stat={len(data[key_t])}"
+            data = pd.read_csv(filepath, sep="\t")
+            if direct:
+                timestamps = pd.to_numeric(data["Event timestamp (s)"], errors="raise").to_numpy()
+            else:
+                within_file = pd.to_numeric(data["Time in file/s"], errors="raise").to_numpy()
+                file_numbers = pd.to_numeric(data["File number"], errors="raise").to_numpy()
+                if not np.isfinite(duration) or duration <= 0:
+                    raise ValueError("Recording duration must be positive and finite.")
+                if (not np.isfinite(file_numbers).all() or
+                        (file_numbers < 1).any() or (file_numbers % 1 != 0).any()):
+                    raise ValueError("File numbers must be positive whole numbers starting at 1.")
+                # Recording duration is physical time; downsampling does not change it.
+                timestamps = within_file + duration * (file_numbers - 1)
+            if len(timestamps) != self.numfiles:
+                original_count = getattr(self, "_loaded_event_count", self.numfiles)
+                indices = getattr(self, "_loaded_event_indices", [])
+                if len(timestamps) == original_count and len(indices) == self.numfiles:
+                    timestamps = timestamps[indices]
+                else:
+                    raise ValueError(
+                        f"Event count mismatch: {self.numfiles} loaded events, "
+                        f"{len(timestamps)} statistics rows."
                     )
-                    return
+            if not self._set_event_timestamps(timestamps):
+                return False
+            if not direct:
+                self.fulltracelength = duration
+            return True
+        except (OSError, ValueError, KeyError) as exc:
+            self.warning(f"Failed to load event timestamps: {exc}")
+            return False
 
-                timestamps = np.zeros(self.numfiles)
-                standardlength = 3
-                self.fulltracelength = standardlength * self.sample_rate_khz / 1000
-
-                for n in range(len(data[key_t])):
-                    timestamps[n] = data[key_t][n] + self.fulltracelength * (
-                        data[key_n][n] - 1
-                    )
-
-                self.metadata_df["Timestamps"] = timestamps
-                self.timestamps = timestamps
-                self.parent.save_hdf()
-                self.plot_timestamps()
-                print("Timestamps calculated and stored.")
-
-        except Exception as e:
-            self.warning(f"Failed to calculate timestamps: {e}")
-
-    def calculate_timestampsdirect(self):
-        """Load timestamps directly from event statistics."""
-        if hasattr(self, "datapath"):
-            filepath = self.datapath + "/Event statistics.dat"
-        else:
-            filepath, _ = QFileDialog.getOpenFileName(
-                None, "Open .dat file", "", "dat files (*.dat)"
-            )
-            if not filepath:
-                return
-
-        try:
-            data = pd.read_csv(filepath, sep="\t", header=0)
-            self.timestamps = data["Event timestamp (s)"]
-            self.metadata_df["Timestamps"] = self.timestamps
-            self.parent.save_hdf()
-            self.plot_timestamps()
-            print("Timestamps loaded directly.")
-
-        except Exception as e:
-            self.warning(f"Failed to load timestamps: {e}")
+    def _set_event_timestamps(self, timestamps, apply_rate_scale=True):
+        times = np.asarray(timestamps, dtype=float)
+        if times.shape != (self.numfiles,) or not np.isfinite(times).all():
+            self.warning("Provide one finite timestamp in seconds for every loaded event.")
+            return False
+        self.timestamps = times * self._timestamp_rate_scale if apply_rate_scale else times.copy()
+        metadata = getattr(self, "metadata_df", None)
+        if metadata is not None and "Timestamps" in metadata and len(metadata) == len(times):
+            metadata["Timestamps"] = self.timestamps
+        self.plot_timestamps()
+        return True
 
     def plot_timestamps(self):
         """Plot distribution of times between events."""
-        import matplotlib.pyplot as plt
 
-        fig, ax = plt.subplots(1, 1, figsize=(7, 7))
-        ax.set_title("Distribution of times between events")
+        # Sorting is only for the histogram: keep event-to-timestamp rows unchanged.
+        timediffs = np.diff(np.sort(self.timestamps))
+        if not len(timediffs):
+            return
+        rangemax = float(np.percentile(timediffs, 95))
+        if rangemax <= 0:
+            return
 
-        timediffs = np.diff(self.timestamps).tolist()
-        rangemax = np.percentile(timediffs, 95)
-
-        ax.set_xlabel("Time (s)")
-        ax.set_xlim(0, rangemax)
-        ax.hist(timediffs, range=(0, rangemax))
-        fig.show()
+        previous = getattr(self, "timestamp_plot_dialog", None)
+        if previous is not None:
+            previous.close()
+            previous.deleteLater()
+        parent = QApplication.activeModalWidget() or self
+        if isinstance(parent, EventTimestampsDialog):
+            # The loader accepts immediately after loading. Attach the plot to
+            # the longer-lived preprocessing dialog so it remains visible.
+            parent = parent.parentWidget() or self
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("Distribution of times between events")
+        dialog.resize(650, 500)
+        layout = QVBoxLayout(dialog)
+        plot = pg.PlotWidget(background="w")
+        plot.setLabel("bottom", "Time", units="s")
+        plot.setLabel("left", "Count")
+        counts, edges = np.histogram(timediffs, bins=10, range=(0, rangemax))
+        plot.plot(edges, counts, stepMode="center", fillLevel=0,
+                  brush=pg.mkBrush(70, 130, 180, 100), pen=pg.mkPen("#4682b4"))
+        plot.setXRange(0, rangemax, padding=0)
+        layout.addWidget(plot)
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+        self.timestamp_plot_dialog = dialog
+        dialog.open()
 
     def run_denoising(self):
         """Launch denoising dialog."""

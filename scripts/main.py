@@ -1,7 +1,10 @@
 import sys
 import os
+from contextlib import nullcontext
 import numpy as np
 
+# Set scaling before importing PyQt6
+os.environ["QT_SCALE_FACTOR"] = "1"
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window.*=false"
 from datetime import datetime
 import tables as tb
@@ -19,7 +22,6 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6 import QtCore
 import pandas as pd
-import shutil
 
 # Import tab implementations:
 # import tab1_load_preprocess
@@ -33,6 +35,8 @@ import tab3_pyqtgraph
 
 # import tab3_classvisualizer
 import tab4_singletrace
+import peaks
+from hdf_saving import staged_hdf_save
 
 
 class App(QMainWindow):
@@ -72,6 +76,33 @@ class App(QMainWindow):
 
         # Create Tab Widget
         self.tab_widget = QTabWidget()
+        self.tab_widget.setDocumentMode(False)
+
+        self.tab_widget.tabBar().setStyleSheet("""
+            QTabBar::tab {
+                background: #2f2f31;
+                color: #c8c8c8;
+                padding: 5px 11px;
+                margin-right: 2px;
+                border: 1px solid #454545;
+                border-bottom: none;
+            }
+
+            QTabBar::tab:selected {
+                background: #3b3b3f;
+                color: #f2f2f2;
+            }
+
+            QTabBar::tab:hover:!selected:!disabled {
+                background: #36363a;
+                color: #e0e0e0;
+            }
+
+            QTabBar::tab:disabled {
+                background: #2b2b2d;
+                color: #7f7f7f;
+            }
+        """)
         layout.addWidget(self.tab_widget)
 
         # Create 5 tabs
@@ -185,17 +216,23 @@ class App(QMainWindow):
             else:
                 comboindex = 0
             if not self.tab4active:
-                self.init_tab4(init_combo=comboindex)
+                self.init_tab4(init_combo=comboindex, trace_source=trace_source)
             else:
                 if len(self.selected) == 1:
                     self.plot4.re_init(
                         initial_init=True,
                         init_combo=comboindex,
                         trace_idx=self.selected[0],
+                        trace_source=trace_source,
                     )
                 else:
-                    self.plot4.re_init(init_combo=comboindex, initial_init=True)
+                    self.plot4.re_init(
+                        init_combo=comboindex,
+                        initial_init=True,
+                        trace_source=trace_source,
+                    )
         self.current_tab = tabindex
+        self.update_window_title()
 
     def init_tab2(self):
         """Initializes the second tab."""
@@ -248,11 +285,14 @@ class App(QMainWindow):
         self.tab3active = True
         self.tab_widget.setTabEnabled(4, True)
 
-    def init_tab4(self, trace_idx=0, init_combo=0):
+    def init_tab4(self, trace_idx=0, init_combo=0, trace_source="Raw traces"):
         self.tab4_layout = QVBoxLayout(self.tab4)
         # add dimensionality dropdown
         self.plot4 = tab4_singletrace.SingleEventViewer(
-            parent=self, trace_idx=trace_idx, init_combo=init_combo
+            parent=self,
+            trace_idx=trace_idx,
+            init_combo=init_combo,
+            trace_source=trace_source,
         )
         self.tab4_layout.addWidget(self.plot4)
         self.tab4active = True
@@ -262,20 +302,8 @@ class App(QMainWindow):
     # -------------------------------
     def create_hdf(self, folder=None, custom_path=None):
         """Creates a new HDF5 file with PyTables."""
-        if custom_path:
-            final_name = custom_path
-            folder = os.path.dirname(custom_path)
-        else:
-            date_str = datetime.now().strftime("%d%b%y")
-            base_name = f"Analysis_{date_str}"
-            final_name = base_name + ".h5"
-
-            suffix = 0
-            while os.path.exists(final_name):
-                suffix += 1
-                final_name = f"{base_name}_{suffix}.h5"
-            if folder:
-                final_name = os.path.join(folder, final_name)
+        final_name = custom_path or self.new_hdf_path(folder)
+        folder = os.path.dirname(final_name)
         with tb.open_file(final_name, mode="w") as f:
             f.create_group("/", "trace_data", "Trace Data")
             f.create_group("/", "trace_metadata", "Trace Metadata")
@@ -286,8 +314,17 @@ class App(QMainWindow):
             grp4._v_attrs.processed = False
 
         self.hdf_filepath = final_name
-        # print(f"Created new HDF file: {final_name}")
-        # self.warning(f"Created new HDF file: {final_name}")
+
+    def new_hdf_path(self, folder=None):
+        """Choose an unused analysis filename without creating a partial file."""
+        date_str = datetime.now().strftime("%d%b%y")
+        base_name = f"Analysis_{date_str}"
+        final_name = os.path.join(folder or "", base_name + ".h5")
+        suffix = 0
+        while os.path.exists(final_name):
+            suffix += 1
+            final_name = os.path.join(folder or "", f"{base_name}_{suffix}.h5")
+        return final_name
 
     def unlock_tabs(self):
         """Unlock tabs after creating a new HDF5 file."""
@@ -429,7 +466,7 @@ class App(QMainWindow):
             f"Requested trace type not found: {target_trace_type}. Available trace types: {available_labels}"
         )
 
-    def save_peak_df(self, object=None, name=None):
+    def save_peak_df(self, object=None, name=None, _staged=False):
         """
         Saves the current DataFrame to the HDF5 file under /peak_data with the given name.
         If a table with the same name already exists, it will be overwritten.
@@ -441,13 +478,13 @@ class App(QMainWindow):
         # Save the peak DataFrame from tab3 if it exist
         if self.current_tab == 3:
             if not hasattr(self.plot3, "peak_df") or self.plot3.peak_df is None:
-                return
+                return True
             else:
                 df = self.plot3.peak_df
         elif self.current_tab == 4:
             print("Saving peak_df from tab4")
             if not hasattr(self.plot4, "peak_df") or self.plot4.peak_df is None:
-                return
+                return True
             else:
                 df = self.plot4.peak_df
                 print("Get peak_df from tab4")
@@ -471,16 +508,46 @@ class App(QMainWindow):
         else:
             text = name
         text = text.replace(" ", "_")  # Remove spaces for compatibility
-        self.plot3.peak_df_name = text
-        if hasattr(self, "plot4"):
-            self.plot4.peak_df_name = text
         # Define the full path in the HDF5 structure
         table_path = f"/peak_data/{text}"
         try:
-            with pd.HDFStore(hf_path, mode="r+") as store:
-                store.put(table_path, df, format="table", data_columns=True)
+            context = (
+                nullcontext(hf_path)
+                if _staged
+                else staged_hdf_save(hf_path, source=hf_path)
+            )
+            with context as working_path, pd.HDFStore(working_path, mode="r+") as store:
+                hdf_peak_df = peaks.prepare_peak_df_for_hdf(df)
+                store.put(table_path, hdf_peak_df, format="table", data_columns=True)
+                source = self.plot3 if self.current_tab == 3 else self.plot4
+                table_attrs = store.get_storer(table_path).attrs
+                table_attrs.plot_slope = bool(getattr(source, "peak_plot_slope", False))
+                table_attrs.anchor_amplitude = bool(
+                    getattr(source, "peak_anchor_amplitude", False)
+                )
+                fit_parameters = getattr(
+                    source,
+                    "peak_fit_parameters",
+                    df.attrs.get("fit_parameters", peaks.bigaussian_parameters()),
+                )
+                table_attrs.fit_parameters = peaks.bigaussian_parameters(fit_parameters)
+                fit_df = None
+                if self.current_tab == 3:
+                    fit_df = getattr(self.plot3, "peak_fit_df", None)
+                elif self.current_tab == 4:
+                    fit_df = getattr(self.plot4, "peak_fit_df", None)
+                fit_key = peaks.peak_fit_key(text)
+                if fit_df is not None and not fit_df.empty:
+                    hdf_fit_df = peaks.prepare_peak_fit_df_for_hdf(fit_df)
+                    store.put(fit_key, hdf_fit_df, format="table", data_columns=True)
+                elif fit_key in store:
+                    store.remove(fit_key)
             # Store the name for future reference
-            print(f"DataFrame saved as {table_path} in {hf_path}")
+            self.plot3.peak_df_name = text
+            if hasattr(self, "plot4"):
+                self.plot4.peak_df_name = text
+            if not _staged:
+                print(f"DataFrame saved as {table_path} in {hf_path}")
             return True
 
         except Exception as e:
@@ -546,6 +613,66 @@ class App(QMainWindow):
         if returnlabel:
             return full_label
 
+    def delete_categories(self, category_ids, metadata_df):
+        """Persist reassignment before removing the corresponding category definitions."""
+        category_ids = set(category_ids)
+        if category_ids & {11, 12}:
+            raise ValueError("The combined event views cannot be deleted.")
+        if metadata_df["category"].isin(category_ids).any():
+            raise ValueError("Move the events out of a category before deleting it.")
+        if not category_ids:
+            return
+        backups = {}
+        with tb.open_file(self.hdf_filepath, mode="r") as hdf:
+            root = hdf.root.program_attributes.active_categories
+            for number in category_ids:
+                node = root._f_get_child(f"cat_{number}")
+                backups[number] = (
+                    node._v_title,
+                    {key: node._v_attrs[key] for key in node._v_attrs._f_list("user")},
+                )
+        key = "/trace_metadata/trace_metadata_table"
+        with pd.HDFStore(self.hdf_filepath, mode="a") as store:
+            original = store[key]
+            try:
+                store.put(
+                    key,
+                    metadata_df.loc[:, original.columns],
+                    format="table",
+                    data_columns=True,
+                )
+            except Exception:
+                store.put(key, original, format="table", data_columns=True)
+                raise
+        try:
+            with tb.open_file(self.hdf_filepath, mode="r+") as hdf:
+                root = hdf.root.program_attributes.active_categories
+                for number in category_ids:
+                    hdf.remove_node(root, f"cat_{number}")
+        except Exception:
+            # Restore definitions and assignments together if deletion fails.
+            with tb.open_file(self.hdf_filepath, mode="r+") as hdf:
+                root = hdf.root.program_attributes.active_categories
+                for number, (title, attributes) in backups.items():
+                    if f"cat_{number}" not in root:
+                        node = hdf.create_group(root, f"cat_{number}", title)
+                        for name, value in attributes.items():
+                            node._v_attrs[name] = value
+            with pd.HDFStore(self.hdf_filepath, mode="a") as store:
+                store.put(key, original, format="table", data_columns=True)
+            raise
+
+    def delete_empty_categories(self, metadata_df):
+        """Remove unused numbered categories; preserve built-in category/view entries."""
+        occupied = set(metadata_df["category"].dropna())
+        empty = [
+            number
+            for number, *_ in (self.get_categories() or [])
+            if 1 <= number <= 9 and number not in occupied
+        ]
+        self.delete_categories(empty, metadata_df)
+        return empty
+
     def get_categories(self, getlength=False, onlygetactive=False):
         hf_path = self.hdf_filepath
         if not hf_path or not os.path.exists(hf_path):
@@ -607,6 +734,8 @@ class App(QMainWindow):
 
         except Exception as e:
             self.warning(f"Failed to load file:\n{e}")
+            return
+        self.plot0.block_sending()
         self.plot1.import_hdf_data()
 
         # show warning when people try to load in later tab
@@ -660,8 +789,11 @@ class App(QMainWindow):
             self.warning(f"Error reading attributes: {e}")
 
     def update_window_title(self):
-        """Updates the window title to include the HDF filename."""
-        if self.hdf_filepath:
+        """Show the input folder in Tab 0 and the analysis filename in later tabs."""
+        folder = self.plot0.input_folder
+        if folder and (self.current_tab == 0 or not self.hdf_filepath):
+            self.setWindowTitle(f"{self.base_title} - {folder}")
+        elif self.hdf_filepath:
             hdf_filename = os.path.basename(self.hdf_filepath)
             self.setWindowTitle(f"{self.base_title} - {hdf_filename}")
         else:
@@ -670,9 +802,10 @@ class App(QMainWindow):
     # -------------------------------
     # HDF5 Saving using PyTables
     # -------------------------------
-    def save_hdf(self, saveas=False):
-        """Saves/updates the current data into the HDF5 file."""
-        # --- 1) Save relevant dataframes using pandas.HDFStore (or PyTables) ---
+    def save_hdf(self, saveas=False, include_peaks=False):
+        """Commit settings and metadata together, preserving the file on failure."""
+        original_path = self.hdf_filepath
+        filename = original_path
         if saveas:
             filename, _ = QFileDialog.getSaveFileName(
                 self, "Save HDF5 File", "", "HDF5 files (*.h5 *.hdf5)"
@@ -739,6 +872,21 @@ class App(QMainWindow):
         """
         Override the closeEvent to save the peak DataFrame before exiting.
         """
+        plot2 = getattr(self, "plot2", None)
+        if plot2 is not None and plot2.clustering_is_running():
+            # Estimators cannot be interrupted inside fit_predict. Discard the
+            # result and finish closing once their worker has stopped safely.
+            event.ignore()
+            if not getattr(self, "_closing_after_clustering", False):
+                self._closing_after_clustering = True
+                plot2.cancel_clustering()
+                plot2.clustering_progress.setLabelText(
+                    "Finishing clustering before closing..."
+                )
+                plot2.clustering_progress.setCancelButton(None)
+                plot2.clustering_progress.show()
+                plot2.clustering_thread.finished.connect(self._close_after_clustering)
+            return
         if self.hdf_filepath:
             reply = QMessageBox.question(
                 self,
@@ -753,9 +901,11 @@ class App(QMainWindow):
             if reply == QMessageBox.StandardButton.Yes:
                 if self.current_tab == 4:
                     self.plot4.update_df()
-                    self.save_peak_df(object=self, name="old")
+                    success = self.save_hdf(include_peaks=True)
+                else:
+                    success = self.save_hdf()
                 # Call your custom save function
-                if self.save_hdf():
+                if success:
                     print("Data saved successfully.")
                     event.accept()
 
@@ -768,6 +918,10 @@ class App(QMainWindow):
                 event.ignore()  # Cancel the close event
         else:
             event.accept()
+
+    def _close_after_clustering(self):
+        self._closing_after_clustering = False
+        self.close()
 
     # -------------------------------
     # Show Warning Helper

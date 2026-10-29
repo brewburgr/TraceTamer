@@ -134,7 +134,7 @@ class Trace:
             raise ValueError("Baseline has not been set.")
         if self.downsampled is None:
             raise ValueError("Trace has not been downsampled.")
-        self.baseline_removed = self.downsampled - self.baseline
+        self.baseline_removed = self.get_detection_data(downsampled=True) - self.baseline
         return self.baseline_removed
 
     def set_baseline(self, baseline: np.ndarray) -> None:
@@ -161,10 +161,12 @@ class Trace:
             raise ValueError("Baseline has not been removed.")
         return self.baseline_removed < threshold
 
-    def extract_event(self, name: str, sample_idx_start: int, sample_idx_end: int, padding: int) -> Event:
+    def extract_event(self, name: str, sample_idx_start: int, sample_idx_end: int, padding: int,
+                      raw_bounds: tuple[int, int] | None = None) -> Event:
         """`sample_idx_start`/`sample_idx_end` are downsampled-space indices, while
         `padding` is a number of raw samples; the raw-data window is scaled up by
         `downsample_factor` so it covers the same physical time range.
+        Optional `raw_bounds` retains exact raw limits within that aligned window.
 
         The window has to start and end on a downsampled sample so that
         downsampled sample k stays at raw sample k * downsample_factor, which is
@@ -206,7 +208,9 @@ class Trace:
             lead_padding_raw = lead_padding_ds * self.downsample_factor
         else:
             lead_padding_raw = lead_padding_ds
-        return Event(name,
+        if raw_bounds is not None:
+            lead_padding_raw = raw_bounds[0] - raw_locs.start
+        event = Event(name,
                      self.name,
                      (sample_idx_start, sample_idx_end),
                      raw_data,
@@ -305,6 +309,9 @@ def refine_edge_to_baseline(
     tolerance: int = 5,
     n_sigma: float = 3.0,
     maxsteps: int | None = None,
+    *,
+    baseline: float | np.ndarray | None = None,
+    baseline_factor: int = 1,
 ) -> int:
     """Walk an event limit outwards until the signal settles back to baseline.
 
