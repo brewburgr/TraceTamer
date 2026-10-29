@@ -66,6 +66,7 @@ RANK = "Percentile/median"
 MEAN = "Mean"
 TDMS_FILES = "TDMS (select files)"
 TDMS_FOLDER = "TDMS (folder)"
+TDMS_FOLDER_TS = "TDMS (folder, JB timestamp)"
 ABF_FILES = ".abf"
 
 ACCEPTED_EVENT_COLOR = (87, 227, 137)
@@ -181,6 +182,7 @@ class EventExtractorPyQtGraph(QWidget):
         self._plotting_timer.setSingleShot(True)
         self._plotting_timer.timeout.connect(self._advance_plotting_run)
         self._raw_sample_fields = []
+        self.has_tick_files = False
 
         self.setup_ui()
         self.connect_events()
@@ -278,7 +280,7 @@ class EventExtractorPyQtGraph(QWidget):
 
         button_row = QHBoxLayout()
         self.input_format_combo = QComboBox()
-        self.input_format_combo.addItems([TDMS_FILES, TDMS_FOLDER])
+        self.input_format_combo.addItems([TDMS_FILES, TDMS_FOLDER, TDMS_FOLDER_TS])
         if abf_available():
             self.input_format_combo.addItem(ABF_FILES)
         button_row.addWidget(self.input_format_combo, stretch=1)
@@ -1210,11 +1212,7 @@ class EventExtractorPyQtGraph(QWidget):
 
     def on_filter_all_events_clicked(self):
         """Replace all manual assignments only after the user confirms."""
-        if (
-            self._plotting_is_running()
-            or self.event_manager is None
-            or not self.events
-        ):
+        if self._plotting_is_running() or self.event_manager is None or not self.events:
             return
         try:
             limits = self.read_event_filters()
@@ -1573,7 +1571,10 @@ class EventExtractorPyQtGraph(QWidget):
 
     def on_time_increment_changed(self):
         # ABF keeps its acquisition rate; its display must not change TDMS timing.
-        if self.tdms_files and self.tdms_files[self.current_trace_idx] in self.abf_sources:
+        if (
+            self.tdms_files
+            and self.tdms_files[self.current_trace_idx] in self.abf_sources
+        ):
             return
         try:
             increment = float(self.time_increment_input.text())
@@ -1600,7 +1601,8 @@ class EventExtractorPyQtGraph(QWidget):
                 if source not in self.abf_sources:
                     self.event_manager.experiment_time_offsets[source] *= multiplier
         if update_display and not (
-            self.tdms_files and self.tdms_files[self.current_trace_idx] in self.abf_sources
+            self.tdms_files
+            and self.tdms_files[self.current_trace_idx] in self.abf_sources
         ):
             self._show_time_increment(increment)
         plot1 = getattr(self.parent, "plot1", None)
@@ -1663,13 +1665,6 @@ class EventExtractorPyQtGraph(QWidget):
             )
 
         refresh_progress()
-        # Check whether the files contain tick counts for timestamping or not, get the timestamp for the start of the measurement if so
-        if self.has_tick_files == False: # This makes sure not to halve the file list if it's already been halved
-            self.first_tick_file_index = int(len(self.tdms_files)/2)
-            if "time" in self.tdms_files[self.first_tick_file_index]:
-                self.tick_files = self.tdms_files[self.first_tick_file_index:] # Splits the file list in two
-                self.tdms_files = self.tdms_files[:self.first_tick_file_index]
-                self.has_tick_files = True
         try:
             self.traces_manager = traces_manager_from_filelist(
                 [name for name in self.tdms_files if name not in self.abf_sources],
@@ -1684,7 +1679,10 @@ class EventExtractorPyQtGraph(QWidget):
                     refresh_progress()
             self.traces_manager.traces.sort(key=lambda trace: trace.get_name())
             if self._timing_reference_increment is None:
-                tdms = next((name for name in self.tdms_files if name not in self.abf_sources), None)
+                tdms = next(
+                    (name for name in self.tdms_files if name not in self.abf_sources),
+                    None,
+                )
                 if tdms is not None:
                     try:
                         channel = select_tdms_channel(TdmsFile.read_metadata(tdms))
@@ -1710,8 +1708,10 @@ class EventExtractorPyQtGraph(QWidget):
                     self.ticks_manager.traces.sort(key=lambda trace: trace.get_name())
                     first_tick_file = self.ticks_manager[0]
                     tick_view = self.trace_view_combo.currentText()
-                    tick_samples, tick_timebase = self.trace_view_data(first_tick_file, tick_view)
-                    self.first_timestamp = tick_samples[0]/1000
+                    tick_samples, tick_timebase = self.trace_view_data(
+                        first_tick_file, tick_view
+                    )
+                    self.first_timestamp = tick_samples[0] / 1000
                 except Exception as exc:
                     self.warning(f"Could not build ticks_manager")
                     return
@@ -1814,9 +1814,14 @@ class EventExtractorPyQtGraph(QWidget):
                 tick_file = self.ticks_manager[self.current_trace_idx]
                 tick_samples, tick_timebase = self.trace_view_data(tick_file, view)
                 self.current_ticks = tick_samples
-                self.current_ticks_index = [tick_idx*len(samples)/len(tick_samples) for tick_idx in tick_samples]
+                self.current_ticks_index = [
+                    tick_idx * len(samples) / len(tick_samples)
+                    for tick_idx in tick_samples
+                ]
             except Exception as exc:
-                self.warning(f"Could not read {os.path.basename(tick_file.get_name())}: {exc}")
+                self.warning(
+                    f"Could not read {os.path.basename(tick_file.get_name())}: {exc}"
+                )
                 return
 
         self.trace_plot.plot(timebase, samples, pen="k", name=view)
@@ -1858,7 +1863,6 @@ class EventExtractorPyQtGraph(QWidget):
             f"Trace {self.current_trace_idx + 1}/{len(self.tdms_files)}: "
             f"{os.path.basename(trace.get_name())}"
         )
-
 
     # -------------------------------
     # Baseline estimation
@@ -1955,8 +1959,12 @@ class EventExtractorPyQtGraph(QWidget):
                 if trace.experiment_time_offset is not None:
                     manager.experiment_time_offsets[trace.get_name()] = (
                         trace.experiment_time_offset
-                        * (self._tdms_increment / (self._timing_reference_increment or 1e-6)
-                           if trace.get_name() not in self.abf_sources else 1.0)
+                        * (
+                            self._tdms_increment
+                            / (self._timing_reference_increment or 1e-6)
+                            if trace.get_name() not in self.abf_sources
+                            else 1.0
+                        )
                     )
 
     def set_events(
@@ -2257,8 +2265,10 @@ class EventExtractorPyQtGraph(QWidget):
         )
         if self.has_tick_files == True:
             # Use event start to determine event timestamp
-            interpolated_tick = np.interp(start, self.current_ticks_index, self.current_ticks)
-            event.timestamp = interpolated_tick/1000 - self.first_timestamp
+            interpolated_tick = np.interp(
+                start, self.current_ticks_index, self.current_ticks
+            )
+            event.timestamp = interpolated_tick / 1000 - self.first_timestamp
 
         self.event_plot.setTitle(
             f"{caption} - {self.event_position()} - samples {start}-{end}",
@@ -2335,7 +2345,6 @@ class EventExtractorPyQtGraph(QWidget):
     # Handlers
     # -------------------------------
     def on_select_input_clicked(self):
-        self.has_tick_files = False # Flags whether the events have tick counts or not; resets whenever new files are loaded
         if self._plotting_run is not None:
             return
         if self.tdms_files:
@@ -2369,6 +2378,8 @@ class EventExtractorPyQtGraph(QWidget):
             self.on_select_files_clicked()
         elif source == TDMS_FOLDER:
             self.on_select_folder_clicked()
+        elif source == TDMS_FOLDER_TS:
+            self.on_select_folder_clicked(jbtimestamp=True)
         elif source == ABF_FILES and abf_available():
             self.on_select_abf_clicked()
 
@@ -2433,8 +2444,10 @@ class EventExtractorPyQtGraph(QWidget):
         self._refresh_file_list(os.path.dirname(os.path.abspath(filenames[0])))
         self.rebuild_traces_manager()
 
-    def on_select_folder_clicked(self):
+    def on_select_folder_clicked(self, jbtimestamp=False):
         """Add every TDMS file in a chosen folder to the input list."""
+        if jbtimestamp:
+            self.has_tick_files = True
         folder = QFileDialog.getExistingDirectory(self, "Select TDMS folder")
         if not folder:
             return
@@ -2786,7 +2799,9 @@ class EventExtractorPyQtGraph(QWidget):
             )
             try:
                 source = self.abf_sources.get(trace.get_name())
-                trace.set_time_increment(source.increment if source else self._tdms_increment)
+                trace.set_time_increment(
+                    source.increment if source else self._tdms_increment
+                )
                 trace_events = EventManager()
                 extractor.process_trace(trace, trace_events)
                 trace_events.apply_filters(limits)
@@ -2986,7 +3001,9 @@ class EventExtractorPyQtGraph(QWidget):
         self.plotting_progress_panel.repaint()
         try:
             source = self.abf_sources.get(source_name)
-            trace.set_time_increment(source.increment if source else self._tdms_increment)
+            trace.set_time_increment(
+                source.increment if source else self._tdms_increment
+            )
             staged = EventManager()
             run.extractor.process_trace(trace, staged)
             staged.apply_filters(run.limits)
@@ -3074,7 +3091,9 @@ class EventExtractorPyQtGraph(QWidget):
         extractor = self.build_extractor()
         if extractor is None:
             return
-        settings = self.settings_with_filters(self.detection_settings(extractor), limits)
+        settings = self.settings_with_filters(
+            self.detection_settings(extractor), limits
+        )
         skip_processed = bool(self.automatic_resume_combo.currentData())
         targets = {
             self.traces_manager[i].get_name()
@@ -3534,15 +3553,28 @@ class EventExtractorPyQtGraph(QWidget):
 
         # Snapshot the exported order: later review in Tab 0 must not realign Tab 1.
         times = [self.event_manager.experiment_time_bounds(event) for event in accepted]
+        if self.has_tick_files:
+            times = [event.timestamp for event in accepted]
+
         plot1.on_traces_loaded(
             tab0_event_timestamps=[
-                (bounds[0] * (event.downsample_factor
-                              if downsampled and event.file not in self.abf_sources else 1)
-                 if bounds is not None else None)
+                (
+                    bounds[0]
+                    * (
+                        event.downsample_factor
+                        if downsampled and event.file not in self.abf_sources
+                        else 1
+                    )
+                    if bounds is not None
+                    else None
+                )
                 for event, bounds in zip(accepted, times)
             ],
-            tab0_sample_factor=(accepted[0].downsample_factor if downsampled else 1)
-            if all(event.file not in self.abf_sources for event in accepted) else None,
+            tab0_sample_factor=(
+                (accepted[0].downsample_factor if downsampled else 1)
+                if all(event.file not in self.abf_sources for event in accepted)
+                else None
+            ),
         )
         plot1.btn_sample_rate.setEnabled(
             all(event.file not in self.abf_sources for event in accepted)
