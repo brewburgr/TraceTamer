@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QProgressDialog,
     QDialog,
+    QDialogButtonBox,
 )
 from PyQt6.QtCore import Qt, QEvent
 from PyQt6.QtGui import QPalette, QColor

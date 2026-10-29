@@ -605,16 +605,15 @@ class SingleEventViewer(QWidget):
     def update_df(self, metadata_only=False):
         start = self.data_list[0]["pos"][0]
         end = self.data_list[1]["pos"][0]
-        rate = self.parent.sample_rate_khz
         self.metadata_df.at[self.trace_idx, "start"] = start
         self.metadata_df.at[self.trace_idx, "stop"] = end
         self.metadata_df.at[self.trace_idx, "Event duration (us)"] = misc.samples_to_us(
-            end - start, rate
+            end - start, self.parent.sample_rate_khz
         )
         cut_trace = self.trace[start:end]
         mean_ = cut_trace.mean()
         peak_ = cut_trace.min()
-        ECD = misc.charge_deficit_fC(mean_, end - start, rate)
+        ECD = misc.charge_deficit_fC(mean_, end - start, self.parent.sample_rate_khz)
         self.metadata_df.at[self.trace_idx, "Mean event current (nA)"] = mean_
         self.metadata_df.at[self.trace_idx, "Peak current value (nA)"] = peak_
         self.metadata_df.at[self.trace_idx, "Event charge deficit (fC)"] = ECD

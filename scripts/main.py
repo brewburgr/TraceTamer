@@ -112,11 +112,11 @@ class App(QMainWindow):
         self.tab3 = QWidget()
         self.tab4 = QWidget()
 
-        self.tab_widget.addTab(self.tab0, "Event extraction")
-        self.tab_widget.addTab(self.tab1, "Load and Histogram")
-        self.tab_widget.addTab(self.tab2, "2D Representation")
-        self.tab_widget.addTab(self.tab3, "Class overview & Peak analysis")
-        self.tab_widget.addTab(self.tab4, "Single event viewer")
+        self.tab_widget.addTab(self.tab0, "Tab 0: Event extraction")
+        self.tab_widget.addTab(self.tab1, "Tab 1: Histograms, HDF5 creation")
+        self.tab_widget.addTab(self.tab2, "Tab 2: 2D Representation")
+        self.tab_widget.addTab(self.tab3, "Tab 3: Class overview & Peak analysis")
+        self.tab_widget.addTab(self.tab4, "Tab 4: Single event viewer")
 
         # Add tab0 content
         self.tab0_layout = QVBoxLayout(self.tab0)
@@ -177,14 +177,16 @@ class App(QMainWindow):
         """Handles tab change events."""
         if self.current_tab == 0:
             self.plot0.on_exit()
+        saved = True
         if self.current_tab == 1:
-            self.save_hdf()
-        if self.current_tab == 2:
-            self.plot2.on_exit()
-        if self.current_tab == 3:
-            self.plot3.on_exit()
-        if self.current_tab == 4:
-            self.plot4.on_exit()
+            saved = self.save_hdf()
+        elif self.current_tab in (2, 3, 4):
+            saved = getattr(self, f"plot{self.current_tab}").on_exit()
+        if saved is False:
+            self.tab_widget.blockSignals(True)
+            self.tab_widget.setCurrentIndex(self.current_tab)
+            self.tab_widget.blockSignals(False)
+            return
 
         if tabindex == 0:
             self.plot0.re_init()
@@ -204,11 +206,19 @@ class App(QMainWindow):
             if not self.tab3active:
                 self.init_tab3()
             elif self.current_tab == 4:
-                self.plot3.re_init(peak_df_from_tab4=self.plot4.peak_df_name)
+                self.plot3.re_init(
+                    peak_df_from_tab4=self.plot4.peak_df_name,
+                    loadname=self.plot4.trace_source,
+                )
             else:
                 self.plot3.re_init()
 
         if tabindex == 4:
+            trace_source = (
+                getattr(self.plot3, "trace_source", "Raw traces")
+                if self.current_tab == 3
+                else getattr(getattr(self, "plot4", None), "trace_source", "Raw traces")
+            )
             if self.current_tab == 2:
                 comboindex = 1
             elif self.current_tab == 3:
@@ -712,8 +722,10 @@ class App(QMainWindow):
     # -------------------------------
     def load_hdf_file(self):
         """Loads an existing HDF5 file."""
-        if self.current_tab != 1:
-            self.warning("Please load the HDF5 file in the Load and Histogram tab.")
+        if self.current_tab not in (0, 1):
+            self.warning(
+                "Please load the HDF5 file in Event extraction or Load and Histogram."
+            )
             return
         filename, _ = QFileDialog.getOpenFileName(
             self, "Open HDF5 File", "", "HDF5 files (*.h5 *.hdf5)"
@@ -811,49 +823,56 @@ class App(QMainWindow):
                 self, "Save HDF5 File", "", "HDF5 files (*.h5 *.hdf5)"
             )
             if not filename:
-                return
-            # 2) If we have an existing file, copy it to the new location
-            #    so the new file starts off as a copy of the old data
-            if self.hdf_filepath and os.path.exists(self.hdf_filepath):
-                # shutil.copy2 preserves file metadata where possible
-                shutil.copy(self.hdf_filepath, filename)
-            else:
-                self.create_hdf(custom_path=filename)
-            self.hdf_filepath = filename
-            self.update_window_title()
+                return False
 
-        # Tab 1's DNA level is a program attribute rather than a DataFrame
-        # column, so persist it explicitly during every normal save as well.
-        if hasattr(self, "plot1") and hasattr(self.plot1, "persist_dna_level"):
-            self.plot1.persist_dna_level()
-
+        # Before pre-processing there is no analysis file to update.
+        if not filename:
+            return True
+        peak_names = {
+            number: getattr(getattr(self, f"plot{number}", None), "peak_df_name", None)
+            for number in (3, 4)
+        }
         try:
-            with pd.HDFStore(self.hdf_filepath, mode="a", swmr=True) as store:
-                if self.current_tab == 1:
-                    df = self.plot1.metadata_df
-                    print("Saving metadata from tab1")
-                elif self.current_tab == 2:
-                    df = self.plot2.metadata_df
-                    print("Saving metadata from tab2")
-                elif self.current_tab == 3:
-                    df = self.plot3.metadata_df
-                    print("Saving metadata from tab3")
-                elif self.current_tab == 4:
-                    df = self.plot4.metadata_df
-                    print("Saving metadata from tab4")
-                else:
-                    df = None
-                if df is not None:
-                    store.put(
-                        "/trace_metadata/trace_metadata_table",
-                        df,
-                        format="table",
-                        data_columns=True,
-                    )
-                    print("Saved DF to HDF")
+            with staged_hdf_save(filename, source=original_path) as working_path:
+                try:
+                    if original_path is None:
+                        self.create_hdf(custom_path=working_path)
+                    self.hdf_filepath = working_path
+                    self.plot1.persist_dna_level(raise_on_error=True)
+                    self.plot1.write_settings_to_hdf(working_path)
+                    if include_peaks:
+                        source = getattr(self, f"plot{self.current_tab}")
+                        peak_name = (
+                            getattr(source, "peak_df_name", None) or "peak_df_tab4"
+                        )
+                        if self.save_peak_df(name=peak_name, _staged=True) is False:
+                            raise OSError("Peak data could not be saved.")
+                    with pd.HDFStore(working_path, mode="a") as store:
+                        plot = getattr(self, f"plot{self.current_tab}", None)
+                        df = (
+                            getattr(plot, "metadata_df", None)
+                            if self.current_tab
+                            else None
+                        )
+                        if df is not None:
+                            store.put(
+                                "/trace_metadata/trace_metadata_table",
+                                df,
+                                format="table",
+                                data_columns=True,
+                            )
+                finally:
+                    self.hdf_filepath = original_path
         except Exception as e:
+            if include_peaks:
+                for number, name in peak_names.items():
+                    plot = getattr(self, f"plot{number}", None)
+                    if plot is not None:
+                        plot.peak_df_name = name
             self.warning(f"Failed to save updated DF: {e}")
             return False
+        self.hdf_filepath = filename
+        self.update_window_title()
         return True
 
     def reset_program(self):
