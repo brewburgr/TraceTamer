@@ -1709,12 +1709,12 @@ class EventExtractorPyQtGraph(QWidget):
                     )
                     self.ticks_manager.traces.sort(key=lambda trace: trace.get_name())
                     first_tick_file = self.ticks_manager[0]
-                    tick_view = self.trace_view_combo.currentText()
-                    tick_samples, tick_timebase = self.trace_view_data(first_tick_file, tick_view)
-                    self.first_timestamp = tick_samples[0]/1000
+                    tick_samples = first_tick_file.get_data()
+                    self.first_timestamp = tick_samples[0] / 1000
                 except Exception as exc:
-                    self.warning(f"Could not build ticks_manager")
+                    self.warning(f"Could not build ticks manager.")
                     return
+                
         finally:
             progress.close()
         if any(trace.include for trace in self.traces_manager):
@@ -1812,7 +1812,7 @@ class EventExtractorPyQtGraph(QWidget):
         if self.has_tick_files == True:
             try:
                 tick_file = self.ticks_manager[self.current_trace_idx]
-                tick_samples, tick_timebase = self.trace_view_data(tick_file, view)
+                tick_samples = tick_file.get_data()
                 self.current_ticks = tick_samples
                 self.current_ticks_index = [tick_idx*len(samples)/len(tick_samples) for tick_idx in tick_samples]
             except Exception as exc:
@@ -2447,6 +2447,9 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"No TDMS files found in {folder}")
             return
         self.tdms_files = sorted(set(self.tdms_files) | set(found))
+        if self.has_tick_files:
+            self.tick_files = self.tdms_files[int(len(self.tdms_files)/2):]
+            self.tdms_files = self.tdms_files[:int(len(self.tdms_files)/2)]
         self._refresh_file_list(folder)
         self.rebuild_traces_manager()
 
