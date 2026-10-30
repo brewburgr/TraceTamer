@@ -1505,6 +1505,17 @@ class EventExtractorPyQtGraph(QWidget):
             found = self.events_in_trace(trace)
             if found or trace.get_name() in self.detected_trace_names:
                 text = f"{len(found)} event(s)"
+        if self.has_tick_files == True:
+            # Use event start to determine event timestamp
+            for event in found:
+                interpolated_tick_start = np.interp(
+                    event.file_idx_start, self.current_ticks_index, self.current_ticks
+                )
+                interpolated_tick_end = np.interp(
+                    event.file_idx_end, self.current_ticks_index, self.current_ticks
+                )
+                event.timestamp_start = interpolated_tick_start / 1000 - self.first_timestamp
+                event.timestamp_end = interpolated_tick_end / 1000 - self.first_timestamp
         self.trace_event_count_label.setText(text)
 
     def _refresh_file_list(self, folder=None):
@@ -2244,13 +2255,7 @@ class EventExtractorPyQtGraph(QWidget):
             for label in self.metric_labels.values():
                 label.setText("--")
             return
-        
-        if self.has_tick_files == True:
-            # Use event start to determine event timestamp
-            interpolated_tick = np.interp(
-                event.file_idx_start, self.current_ticks_index, self.current_ticks
-            )
-            event.timestamp = interpolated_tick / 1000 - self.first_timestamp
+    
         metrics = event.filter_values()
         for key, label in self.metric_labels.items():
             value = metrics[key]
@@ -2810,16 +2815,40 @@ class EventExtractorPyQtGraph(QWidget):
                 event_manager.experiment_time_offsets.update(
                     trace_events.experiment_time_offsets
                 )
+                if self.has_tick_files == True:
+                    try:
+                        tick_file = self.ticks_manager[index]
+                        current_ticks = tick_file.get_data()
+                        samples = trace.get_data()
+                        current_ticks_index = [
+                            tick_idx * len(samples) / len(current_ticks)
+                            for tick_idx in range(0,len(current_ticks))
+                        ]
+                    except Exception as exc:
+                        self.warning(
+                            f"Could not read {os.path.basename(tick_file.get_name())}: {exc}"
+                        )
+                        return
                 for event in trace_events.events.values():
                     event.name = f"Event {len(event_manager) + 1}"
                     event_manager.add_event(event)
+                    if self.has_tick_files == True:
+                        # Use event start to determine event timestamp
+                        event_start_idx,event_end_idx = event.raw_file_coords()
+                        interpolated_tick_start = np.interp(
+                            event_start_idx, current_ticks_index, current_ticks
+                        )
+                        interpolated_tick_end = np.interp(
+                            event_end_idx, current_ticks_index, current_ticks
+                        )
+                        event.timestamp_start = interpolated_tick_start / 1000 - self.first_timestamp
+                        event.timestamp_end = interpolated_tick_end / 1000 - self.first_timestamp
                 completed.append(index)
             except Exception as exc:
                 failures.append(f"{os.path.basename(trace.get_name())}: {exc}")
             finally:
                 # Release each trace as we go; the events keep their own copies.
                 trace.unload()
-
             attempted += 1
             progress.setValue(index - start + 1)
             QApplication.processEvents()  # Keep UI responsive
@@ -3560,8 +3589,8 @@ class EventExtractorPyQtGraph(QWidget):
             # Wrap them so the shared handover can read the first bound.
             times = [
                 (
-                    (event.timestamp,)
-                    if getattr(event, "timestamp", None) is not None
+                    (event.timestamp_start,event.timestamp_end,)
+                    if getattr(event, "timestamp_start", None) is not None
                     else (None,)
                 )
                 for event in accepted
