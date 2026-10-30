@@ -3,8 +3,10 @@ import os
 from contextlib import nullcontext
 import numpy as np
 
-# Set scaling before importing PyQt6
-os.environ["QT_SCALE_FACTOR"] = "1"
+# Set logging rules before importing PyQt6. Display scaling is deliberately
+# left to Qt and the OS: the layouts size themselves from the font metrics, so
+# overriding QT_SCALE_FACTOR here would only discard the user's own display
+# preference.
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window.*=false"
 from datetime import datetime
 import tables as tb

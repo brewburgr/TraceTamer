@@ -3,10 +3,130 @@
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtWidgets import QGroupBox, QLineEdit, QVBoxLayout, QWidget
 from support import make_event, navigation_setup, mock_detection
 import tab0_pyqtgraph as tab0
 import pyqtgraph as pg
 from tab1_pyqtgraph import PreprocessingDialog
+
+
+@pytest.mark.parametrize("point_size", [9, 13, 15])
+def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_size):
+    """No row inside a panel may touch the row beneath it, at any font size.
+
+    The input list has an Ignored vertical policy, so its preferred height is
+    left out of its panel's and the panel sits at exactly its own minimum. The
+    gap between the panel's rows is then the only thing keeping the list off
+    the time increment field below it, and a gap that was fine for one
+    platform's font was not for the other's.
+    """
+    original = QFont(qapp.font())
+    font = QFont(original)
+    font.setPointSize(point_size)
+    qapp.setFont(font)
+    try:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        view = tab0.EventExtractorPyQtGraph()
+        layout.addWidget(view)
+        qtbot.addWidget(host)
+        host.resize(1440, 796)
+        host.show()
+        qtbot.waitUntil(lambda: view.width() > 1400)
+
+        # The gap has to grow with the font, because the rows it separates do.
+        # A gap that left the list clear of the increment field at 9pt did not
+        # at 13pt, where every row around it is taller.
+        clearance = (view.time_increment_input.geometry().top()
+                     - view.file_list.geometry().bottom())
+        assert clearance >= QFontMetrics(font).height() // 3
+        # A panel squeezed below its minimum is what makes its rows overlap.
+        for container in (view.top_controls, view.output_controls):
+            for panel in container.findChildren(QGroupBox):
+                if panel.parentWidget() is container:
+                    assert panel.height() >= panel.minimumSizeHint().height()
+        rows_of_text = (tab0._FILE_LIST_ROWS
+                        * QFontMetrics(view.file_list.font()).height())
+        assert view.file_list.height() >= rows_of_text
+
+        # A field shows its placeholder until it is filled in, so that is what
+        # has to fit. A field sized for digits alone clipped "No limit".
+        probe = view._make_field("")
+        for_digits = probe.width()
+        view._set_placeholder(probe, "No limit at all")
+        assert probe.width() > for_digits
+        assert probe.width() > view._text_width("No limit at all")
+        placeholders = [field for field in view.findChildren(QLineEdit)
+                        if field.placeholderText()]
+        assert len(placeholders) >= 3
+        for field in placeholders:
+            assert field.width() > view._text_width(field.placeholderText())
+    finally:
+        qapp.setFont(original)
+
+
+@pytest.mark.parametrize("point_size", [9, 13])
+def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point_size):
+    """Tab 0 has to fit the smaller of the screens it runs on, at either font.
+
+    Windows lays the GUI out at 9pt and macOS at 13pt, so a row of panels whose
+    minimum width is the sum of its children fits one platform and overflows
+    the other. 1440x796 is the usable area of a 1440x900 laptop screen.
+    """
+    original = QFont(qapp.font())
+    font = QFont(original)
+    font.setPointSize(point_size)
+    qapp.setFont(font)
+    try:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        view = tab0.EventExtractorPyQtGraph()
+        layout.addWidget(view)
+        qtbot.addWidget(host)
+        host.resize(1440, 796)
+        host.show()
+        qtbot.waitUntil(lambda: view.width() > 1400)
+        minimum = view.minimumSizeHint()
+        assert minimum.width() <= 1440
+        assert minimum.height() <= 796
+
+        # Entry fields are sized in digits, so they hold a parameter whatever
+        # the font: a width in pixels would clip at the larger one.
+        assert view.threshold_input.width() > view._text_width("0" * 6)
+        # The increment is shown to three significant figures, so the field has
+        # to hold scientific notation rather than just a few digits.
+        assert view.time_increment_input.width() > view._text_width("-1.234e-06")
+
+        # Each row of panels asks for its widest panel rather than the sum of
+        # them all, which is what let the sum outgrow the screen.
+        rows = [view.top_controls, view.output_controls]
+        for container in rows:
+            panels = [child for child in container.findChildren(QGroupBox)
+                      if child.parentWidget() is container]
+            assert len(panels) > 1
+            wanted = [panel.minimumSizeHint().width() for panel in panels]
+            assert container.minimumSizeHint().width() < sum(wanted)
+            assert container.minimumSizeHint().width() <= max(wanted) + 2 * tab0._LAYOUT_GAP
+
+        # Squeezed to that minimum, the panels wrap onto further rows instead
+        # of running off the edge.
+        host.resize(minimum.width(), 796)
+        qtbot.waitUntil(lambda: view.width() <= minimum.width() + 2)
+        for container in rows:
+            panels = [child for child in container.findChildren(QGroupBox)
+                      if child.parentWidget() is container]
+            assert len({panel.geometry().top() for panel in panels}) > 1
+            for panel in panels:
+                assert panel.geometry().right() <= container.width() + 1
+                # Packing a row by preferred width alone put panels on a row
+                # whose minimums did not fit, and they then overflowed it.
+                assert panel.width() >= panel.minimumSizeHint().width()
+                assert panel.height() >= panel.minimumSizeHint().height()
+    finally:
+        qapp.setFont(original)
 
 
 def test_controls_splitter_can_enlarge_file_list(app, qtbot, project_root):

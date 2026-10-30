@@ -5,7 +5,7 @@ import pytest
 import pyqtgraph as pg
 import tables as tb
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QGroupBox
+from PyQt6.QtWidgets import QGroupBox, QPushButton
 
 import abf_reader
 import tab0_pyqtgraph as tab0
@@ -252,7 +252,8 @@ def test_abf_is_hidden_and_every_entry_point_is_guarded_when_missing(app, qtbot,
     monkeypatch.setattr(tab0.QFileDialog, "getOpenFileNames", lambda *args: calls.append("dialog"))
     view = tab0.EventExtractorPyQtGraph()
     qtbot.addWidget(view)
-    assert [view.input_format_combo.itemText(i) for i in range(view.input_format_combo.count())] == [tab0.TDMS_FILES, tab0.TDMS_FOLDER]
+    assert [view.input_format_combo.itemText(i) for i in range(view.input_format_combo.count())] == [
+        tab0.TDMS_FILES, tab0.TDMS_FOLDER, tab0.TDMS_FOLDER_TS]
     view.on_select_abf_clicked()
     view.input_format_combo.addItem(tab0.ABF_FILES)
     view.input_format_combo.setCurrentText(tab0.ABF_FILES)
@@ -272,7 +273,9 @@ def test_loading_dropdown_dispatches_tdms_modes_and_handles_existing_files(app, 
     calls = []
     def choose(dialog):
         calls.append("dialog")
-        assert dialog.windowTitle() == "Files already loaded"
+        # macOS discards a message box's window title outright, as its own
+        # guidelines require, so the identifying text has to be in the body.
+        assert dialog.windowTitle() in ("Files already loaded", "")
         assert "files and detected events" in dialog.text()
         buttons = {button.text(): button for button in dialog.buttons()}
         assert set(buttons) == {"Continue", "Clear && continue", "Cancel"}
@@ -509,16 +512,37 @@ def test_filter_quantities_use_raw_core_and_correct_physical_units(factor):
                                    "peak_current": 5., "mean_current": -3.5})
 
 
-def test_preprocessing_baseline_detection_and_filters_sit_side_by_side(app, qapp):
+def test_inputs_and_detection_sit_side_by_side_with_settings_in_dialogs(app, qapp):
+    """The row kept on screen, and the panels moved out of it into windows.
+
+    Trace pre-processing, baseline estimation and the event filters are set
+    once and then watched rather than used, so they live in their own windows
+    and leave the width to the input list and the plots.
+    """
     view = app.plot0
-    groups = {group.title(): group for group in view.findChildren(QGroupBox)}
-    baseline = groups["Baseline estimation"]
-    assert baseline.parentWidget() is view.top_controls
-    titles = [view.controls_layout.itemAt(i).widget().title() for i in range(5)]
-    assert titles == ["Input files", "Trace pre-processing", "Baseline estimation",
-                      "Detection parameters", "Filter events"]
-    assert [view.controls_layout.stretch(i) for i in range(5)] == [4, 2, 2, 2, 3]
-    assert view.downsample_input.parentWidget() is groups["Trace pre-processing"]
+    titles = [view.controls_layout.itemAt(i).widget().title() for i in range(3)]
+    assert titles == ["Input files", "Detection parameters", "Settings"]
+    assert [view.controls_layout.itemAt(i).widget().parentWidget() is view.top_controls
+            for i in range(3)] == [True, True, True]
+    # The settings panels are in windows of their own, not in the row.
+    assert view.manual_filter_group.window().windowTitle() == "Filter events"
+    dialog_titles = {dialog.windowTitle() for dialog in view._settings_dialogs}
+    assert dialog_titles == {"Trace pre-processing", "Baseline estimation",
+                             "Filter events"}
+    for group, dialog in [(view.preprocessing_group, "Trace pre-processing"),
+                          (view.baseline_group, "Baseline estimation"),
+                          (view.event_filter_group, "Filter events")]:
+        assert group.window().windowTitle() == dialog
+        assert group.window() is not view.window()
+        assert not group.window().isVisible()
+    assert view.downsample_input.window().windowTitle() == "Trace pre-processing"
+
+    # Each button opens its own window and leaves it open, so a panel left up
+    # keeps tracking the event on display.
+    buttons = {button.text(): button for button in view.findChildren(QPushButton)}
+    buttons["Event filters\u2026"].click()
+    assert view.event_filter_group.window().isVisible()
+
     app.showNormal()
     app.resize(1800, 1000)
     qapp.processEvents()
@@ -526,15 +550,16 @@ def test_preprocessing_baseline_detection_and_filters_sit_side_by_side(app, qapp
                - view.input_file_count_label.geometry().center().y()) <= 1
     assert abs(view.time_increment_input.geometry().center().y()
                - view.btn_toggle_file_inclusion.geometry().center().y()) <= 1
-    assert groups["Filter events"].geometry().left() > groups["Detection parameters"].geometry().left()
+    assert view.detection_parameters_group.geometry().left() > view.file_list.geometry().left()
     assert len(view.filter_fields) == 5
     assert "current_range" not in view.filter_fields
-    filters = groups["Filter events"]
-    grid = filters.layout()
+    grid = view.event_filter_group.layout()
     assert grid.itemAtPosition(0, 1).widget().text() == "Lower limit"
     assert grid.itemAtPosition(0, 2).widget().text() == "Upper limit"
     assert grid.itemAtPosition(0, 3).widget().text() == "Current event\n(raw trace)"
+    groups = {group.title(): group for group in view.findChildren(QGroupBox)}
     assert not any(title.startswith("Current event metrics") for title in groups)
+    filters = view.event_filter_group
     for row, (key, (_, lower, upper)) in enumerate(view.filter_fields.items(), 1):
         metric = view.metric_labels[key]
         assert metric.parentWidget() is filters
@@ -549,20 +574,34 @@ def test_preprocessing_baseline_detection_and_filters_sit_side_by_side(app, qapp
     assert view.filter_new_events_check.isChecked()
     assert "Shortcuts" not in groups
     assert not hasattr(view, "btn_apply_filters")
+    # Leaving the tab puts the settings windows away with it.
+    view.on_exit()
+    assert not any(dialog.isVisible() for dialog in view._settings_dialogs)
     manual = groups["Detection - manual analysis"]
     filtering = groups["Filtering - manual analysis"]
     automatic = groups["Detection - automatic"]
     sending = groups["Sending"]
-    assert manual.geometry().right() < filtering.geometry().left()
-    assert filtering.geometry().right() < automatic.geometry().left()
-    assert automatic.width() < manual.width()
+    # Applying the filters belongs with defining them, so that panel is in the
+    # event filters window rather than the row along the bottom.
+    assert filtering.window() is view.event_filter_group.window()
+    assert filtering.parentWidget() is not view.output_controls
+    # The three that remain fit one row at this width, in order, none squeezed
+    # below the width it asked for: the wrapping layout only starts a second
+    # row when a row really is full.
+    assert manual.geometry().right() < automatic.geometry().left()
+    assert automatic.geometry().right() < sending.geometry().left()
     assert sending.width() < manual.width()
     for group in (manual, filtering, automatic, sending):
         assert group.layout().count() == 2
+    for group in (manual, automatic, sending):
+        assert group.width() >= group.minimumSizeHint().width()
+        assert group.geometry().top() == manual.geometry().top()
     trace = groups["Trace"]
     exploration = groups["Event exploration"]
-    assert trace.geometry().right() < view.btn_key_controls.geometry().left()
-    assert view.btn_key_controls.geometry().right() < exploration.geometry().left()
+    assert trace.geometry().right() < exploration.geometry().left()
+    # Reference, not a control: it opens a window, so it sits with the other
+    # buttons that do, not in the row beside the plots.
+    assert view.btn_key_controls.parentWidget() is groups["Settings"]
     assert not view.skip_rejected_events_check.isChecked()
     top_height = groups["Input files"].height()
     app.resize(app.width(), 1300)

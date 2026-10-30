@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QGridLayout,
@@ -53,6 +54,8 @@ from abf_reader import abf_available, open_abf, current_scale, sweep_sources
 from denoise import TraceDenoiser, available_filter_methods
 from utils import select_tdms_channel
 
+from flow_layout import FlowLayout
+
 # Seed the parameter fields from the extractor's own defaults so the GUI and
 # the extraction API cannot drift apart.
 _DEFAULT_RULES = EventRules([], [])
@@ -80,15 +83,37 @@ BASELINE_CORRECTED = "Baseline corrected"
 DENOISED = "Denoised"
 DENOISED_DOWNSAMPLED = "Denoised downsampled"
 
-# Parameter entry widths. Fixed so that the value a field holds can never widen
-# the layout and push controls off-screen. Parameters are short numbers; the time
-# increment is the exception, holding a value like 9.9999999999997e-07.
-_FIELD_MAX_WIDTH = 60
-_WIDE_FIELD_WIDTH = 110
+# Parameter entry widths, counted in digits rather than pixels. Fixed so that
+# the value a field holds can never widen the layout and push controls
+# off-screen, but fixed in characters because a pixel width holds fewer digits
+# under a larger default font: Windows lays the GUI out at 9pt and macOS at
+# 13pt, so a 60px field that fits a parameter on one clips it on the other.
+# Parameters are short numbers; the time increment is the exception, holding a
+# value in scientific notation such as -1.234e-06.
+_FIELD_CHARS = 7
+_WIDE_FIELD_CHARS = 14
+# Room for the entry's frame and text margins on top of the digits themselves.
+_FIELD_PADDING = 12
+
+# How many file names the input list shows without scrolling. In rows rather
+# than pixels for the same reason as the field widths above.
+_FILE_LIST_ROWS = 5
+
+# Characters a combo box asks for. Without this a combo demands the width of
+# its longest entry, which is how one verbose option sets a minimum width the
+# whole window then has to honour. The narrower count is for the combos in the
+# rows beside the plots, where the width is worth more than the extra letters.
+_COMBO_CHARS = 14
+_NARROW_COMBO_CHARS = 10
 
 # Gap used between panels, at the window edge, and inside the bottom panels, so
 # the spacing is uniform and the panels stay short enough to leave the plots room.
 _LAYOUT_GAP = 6
+# Gap between the rows within a panel. A panel whose contents all sit at their
+# minimum -- the input list does, because an Ignored policy leaves its preferred
+# height out of the panel's own -- has nothing but this between one row and the
+# next, so it has to be enough on its own for the rows not to touch.
+_PANEL_ROW_GAP = 8
 
 # Keyboard shortcuts, as (keys, what they do), shown in the key controls dialog.
 # `keyPressEvent` is what actually implements them; these are only the labels.
@@ -182,6 +207,7 @@ class EventExtractorPyQtGraph(QWidget):
         self._plotting_timer.setSingleShot(True)
         self._plotting_timer.timeout.connect(self._advance_plotting_run)
         self._raw_sample_fields = []
+        self._settings_dialogs = []
         self.has_tick_files = False
 
         self.setup_ui()
@@ -201,16 +227,16 @@ class EventExtractorPyQtGraph(QWidget):
         )
         main_layout.setSpacing(_LAYOUT_GAP)
 
-        self.controls_layout = QHBoxLayout()
-        # Integer stretches express the requested 2 : 1 : 1 : 1 : 1.5 widths.
-        self.controls_layout.addWidget(self._build_input_group(), stretch=4)
-        self.controls_layout.addWidget(self._build_preprocessing_group(), stretch=2)
-        self.controls_layout.addWidget(self._build_baseline_group(), stretch=2)
-        self.controls_layout.addWidget(self._build_detection_group(), stretch=2)
-        self.controls_layout.addWidget(self._build_filter_group(), stretch=3)
-        self.top_controls = QWidget()
-        self.top_controls.setLayout(self.controls_layout)
-        self.controls_layout.setContentsMargins(0, 0, 0, 0)
+        # Only the panels used while working stay on screen; the three that are
+        # configured and then left alone live in their own windows, reached from
+        # the settings panel. Between that and the wrapping row, the controls
+        # fit a laptop screen without anything tuned per platform.
+        self.top_controls = self._flow_row(
+            (self._build_input_group(), 4),
+            (self._build_detection_group(), 2),
+            (self._build_settings_group(), 0),
+        )
+        self.controls_layout = self.top_controls.layout()
         self.plot_area = QWidget()
         plot_area_layout = QVBoxLayout(self.plot_area)
         plot_area_layout.setContentsMargins(0, 0, 0, 0)
@@ -231,12 +257,12 @@ class EventExtractorPyQtGraph(QWidget):
         self.vertical_splitter.setStretchFactor(1, 1)
         main_layout.addWidget(self.vertical_splitter, stretch=1)
 
-        navigation_row = QHBoxLayout()
-        navigation_row.addWidget(self._build_run_group(), stretch=2)
-        self.btn_key_controls = QPushButton("All key controls")
-        navigation_row.addWidget(self.btn_key_controls)
-        navigation_row.addWidget(self._build_exploration_panel(), stretch=1)
-        plot_area_layout.addLayout(navigation_row)
+        plot_area_layout.addWidget(
+            self._flow_row(
+                (self._build_run_group(), 2),
+                (self._build_exploration_panel(), 1),
+            )
+        )
         plot_area_layout.addWidget(self._build_plotting_progress_panel())
 
         plots_layout = QHBoxLayout()
@@ -261,7 +287,8 @@ class EventExtractorPyQtGraph(QWidget):
         self._plots_with_data = set()
         self.vertical_splitter.setSizes([self.top_controls.sizeHint().height(), 600])
 
-        main_layout.addWidget(self._build_output_group())
+        self.output_controls = self._build_output_group()
+        main_layout.addWidget(self.output_controls)
 
         # Needed for the tab to receive the navigation key presses itself.
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -279,7 +306,7 @@ class EventExtractorPyQtGraph(QWidget):
         self._tighten(layout)
 
         button_row = QHBoxLayout()
-        self.input_format_combo = QComboBox()
+        self.input_format_combo = self._compact_combo(QComboBox())
         self.input_format_combo.addItems([TDMS_FILES, TDMS_FOLDER, TDMS_FOLDER_TS])
         if abf_available():
             self.input_format_combo.addItem(ABF_FILES)
@@ -299,7 +326,9 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(self.current_folder_label)
 
         self.file_list = QListWidget()
-        self.file_list.setMinimumHeight(70)
+        self.file_list.setMinimumHeight(
+            self._rows_height(self.file_list, _FILE_LIST_ROWS)
+        )
         self.file_list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
         )
@@ -308,7 +337,7 @@ class EventExtractorPyQtGraph(QWidget):
         increment_field = QHBoxLayout()
         increment_field.setSpacing(_LAYOUT_GAP)
         increment_field.addWidget(QLabel("Time increment (s):"))
-        self.time_increment_input = self._make_field("1e-6", _WIDE_FIELD_WIDTH)
+        self.time_increment_input = self._make_field("1e-6", _WIDE_FIELD_CHARS)
         increment_field.addWidget(self.time_increment_input)
         self.btn_get_increment = QPushButton("Get from file")
         increment_field.addWidget(self.btn_get_increment)
@@ -316,6 +345,10 @@ class EventExtractorPyQtGraph(QWidget):
             self._help_icon("Time increment", _TIME_INCREMENT_HELP)
         )
         self.input_file_count_label = QLabel("0 files in folder")
+        # Takes the row's slack without ever demanding width of its own.
+        self.input_file_count_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         self.input_file_count_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
@@ -343,7 +376,7 @@ class EventExtractorPyQtGraph(QWidget):
             ),
         )
 
-        self.denoising_combo = QComboBox()
+        self.denoising_combo = self._compact_combo(QComboBox())
         self.denoising_combo.addItems(["None", *available_filter_methods()])
         self.denoising_combo.setToolTip(
             "Denoise the entire raw trace before downsampling and detection. "
@@ -358,8 +391,12 @@ class EventExtractorPyQtGraph(QWidget):
         self._tighten(lowpass_form)
         lowpass_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.denoising_cutoff_input = self._make_field("50")
+        self.denoising_cutoff_input.setToolTip(
+            "Low-pass cutoff frequency in kHz."
+        )
         self.denoising_order_input = self._make_field("5")
-        lowpass_form.addRow("Cutoff frequency (kHz):", self.denoising_cutoff_input)
+        self.denoising_order_input.setToolTip("Order of the low-pass filter.")
+        lowpass_form.addRow("Cutoff (kHz):", self.denoising_cutoff_input)
         lowpass_form.addRow("Order:", self.denoising_order_input)
         self.denoising_stack.addWidget(lowpass_page)
 
@@ -367,15 +404,18 @@ class EventExtractorPyQtGraph(QWidget):
         wavelet_form = QFormLayout(wavelet_page)
         self._tighten(wavelet_form)
         wavelet_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        self.denoising_wavelet_combo = QComboBox()
+        self.denoising_wavelet_combo = self._compact_combo(QComboBox())
         self.denoising_wavelet_combo.addItems(["bior1.5"])
         self.denoising_level_input = self._make_field("4")
-        self.denoising_threshold_combo = QComboBox()
+        self.denoising_level_input.setToolTip(
+            "Number of wavelet decomposition levels."
+        )
+        self.denoising_threshold_combo = self._compact_combo(QComboBox())
         self.denoising_threshold_combo.addItem("Garrote (nanopore)", "garrote")
         self.denoising_threshold_combo.addItem("Hard (ion channel)", "hard")
         self.denoising_threshold_combo.addItem("Soft", "soft")
         wavelet_form.addRow("SWT wavelet:", self.denoising_wavelet_combo)
-        wavelet_form.addRow("Decomposition level:", self.denoising_level_input)
+        wavelet_form.addRow("Level:", self.denoising_level_input)
         wavelet_form.addRow("Threshold:", self.denoising_threshold_combo)
         self.denoising_stack.addWidget(wavelet_page)
         self.denoising_stack.hide()
@@ -408,7 +448,7 @@ class EventExtractorPyQtGraph(QWidget):
         )
         self._add_raw_sample_row(
             layout,
-            "gap joining window [raw samples]:",
+            "Gap window [raw samples]:",
             self.dip_tolerance_input,
             "Window used to join brief interruptions above the detection threshold. "
             "Entered in raw samples, then divided by the downsampling factor and "
@@ -423,7 +463,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.event_padding_input = self._make_field(_DEFAULT_RULES["event padding"])
         self._add_raw_sample_row(
             layout,
-            "Event padding (raw samples):",
+            "Padding [raw samples]:",
             self.event_padding_input,
             _DEFAULT_RULES.descriptions["event padding"],
             "raw",
@@ -456,7 +496,7 @@ class EventExtractorPyQtGraph(QWidget):
         definitions = [
             (
                 "charge",
-                "Electric charge deficit (fC)",
+                "Charge deficit (fC)",
                 "Negative integral of the raw event current relative to its leading "
                 "padding baseline. Event padding is excluded.",
                 True,
@@ -465,7 +505,7 @@ class EventExtractorPyQtGraph(QWidget):
             ),
             (
                 "duration",
-                "Translocation time (us)",
+                "Duration (\u00b5s)",
                 "Duration between the detected limits, excluding padding, in microseconds.",
                 True,
                 50,
@@ -482,7 +522,7 @@ class EventExtractorPyQtGraph(QWidget):
             ),
             (
                 "mean_current",
-                "Mean event current (nA)",
+                "Mean current (nA)",
                 "Mean event current after subtracting the leading-padding baseline. "
                 "Negative for a blockade; padding is excluded.",
                 False,
@@ -505,13 +545,13 @@ class EventExtractorPyQtGraph(QWidget):
             check = QCheckBox(label)
             check.setToolTip(help_text)
             lower = self._make_field(
-                str(lowerval) if lowerval is not None else "", _FIELD_MAX_WIDTH + 10
+                str(lowerval) if lowerval is not None else "", _FIELD_CHARS + 1
             )
             upper = self._make_field(
-                str(upperval) if upperval is not None else "", _FIELD_MAX_WIDTH + 10
+                str(upperval) if upperval is not None else "", _FIELD_CHARS + 1
             )
-            lower.setPlaceholderText("-inf")
-            upper.setPlaceholderText("+inf")
+            self._set_placeholder(lower, "-inf")
+            self._set_placeholder(upper, "+inf")
             lower.setToolTip("Inclusive lower limit. Leave blank for no lower limit.")
             upper.setToolTip("Inclusive upper limit. Leave blank for no upper limit.")
             self.filter_fields[key] = (check, lower, upper)
@@ -537,7 +577,7 @@ class EventExtractorPyQtGraph(QWidget):
 
         # Combo order must match the pages in the stack. The default is selected
         # after all pages have been added.
-        self.estimator_combo = QComboBox()
+        self.estimator_combo = self._compact_combo(QComboBox())
         self.estimator_combo.addItems([RANK, MORPHOLOGICAL, MEAN])
         layout.addLayout(
             self._with_help(
@@ -556,20 +596,20 @@ class EventExtractorPyQtGraph(QWidget):
         )
         self._add_raw_sample_row(
             rank_form,
-            "Rolling window size [raw samples]:",
+            "Window [raw samples]:",
             self.rank_kernel_input,
             _RANK_HELP["kernel_size"].replace("downsampled samples", "raw samples")
             + " Converted to downsampled samples internally, rounding up.",
             "window",
         )
-        self.rank_full_trace_check = QCheckBox("Average over full trace")
+        self.rank_full_trace_check = QCheckBox("Full trace")
         self.rank_full_trace_check.setToolTip(
             "Use one constant percentile of the whole trace; at 50 this is its median."
         )
         rank_form.addRow(self.rank_full_trace_check)
         self.rank_percentile_input = self._make_field(_DEFAULT_RANK["rank"])
         rank_form.addRow(
-            "percentile (50=median):",
+            "Percentile:",
             self._with_help(
                 self.rank_percentile_input,
                 self._help_icon("Percentile", _RANK_HELP["rank"]),
@@ -585,7 +625,7 @@ class EventExtractorPyQtGraph(QWidget):
         )
         self._add_raw_sample_row(
             morphological_form,
-            "Rolling window size [raw samples]:",
+            "Window [raw samples]:",
             self.morph_kernel_input,
             _MORPHOLOGICAL_HELP["kernel_size"].replace(
                 "downsampled samples", "raw samples"
@@ -598,7 +638,7 @@ class EventExtractorPyQtGraph(QWidget):
         )
         self._add_raw_sample_row(
             morphological_form,
-            "smoothing gaussian width [raw samples]:",
+            "Smoothing width [raw samples]:",
             self.morph_smoothing_input,
             _MORPHOLOGICAL_HELP["smoothing"]
             + " Width means the Gaussian standard deviation (sigma), entered in raw "
@@ -617,13 +657,13 @@ class EventExtractorPyQtGraph(QWidget):
         )
         self._add_raw_sample_row(
             mean_form,
-            "Averaging window [raw samples]:",
+            "Window [raw samples]:",
             self.mean_kernel_input,
             "Rolling arithmetic mean of the trace, with the window entered in raw samples. "
             "Converted to downsampled samples internally, rounding up.",
             "window",
         )
-        self.mean_full_trace_check = QCheckBox("Average over full trace")
+        self.mean_full_trace_check = QCheckBox("Full trace")
         self.mean_full_trace_check.setToolTip(
             "Use one constant mean of the whole trace."
         )
@@ -639,33 +679,63 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(self.sample_time_label)
         return group
 
+    def _build_settings_group(self):
+        """Buttons opening the panels that are configured rather than used."""
+        group = QGroupBox("Settings")
+        layout = QVBoxLayout(group)
+        self._tighten(layout)
+        layout.addWidget(
+            self._settings_button(self._build_preprocessing_group(), "Pre-processing…")
+        )
+        layout.addWidget(
+            self._settings_button(self._build_baseline_group(), "Baseline…")
+        )
+        layout.addWidget(
+            self._settings_button(
+                self._build_filter_group(),
+                "Event filters…",
+                self._build_manual_filtering_panel(),
+            )
+        )
+        # Reference rather than a control, and it opens a window like the rest
+        # of this panel, so it costs the navigation row beside the plots nothing.
+        self.btn_key_controls = QPushButton("Key controls…")
+        layout.addWidget(self.btn_key_controls)
+        layout.addStretch(1)
+        return group
+
     def _build_run_group(self):
         """Trace navigation and the choice of what the trace plot shows."""
         group = QGroupBox("Trace")
         layout = QHBoxLayout(group)
 
-        self.btn_prev_trace = QPushButton("< Prev (q)")
+        self.btn_prev_trace = QPushButton("Prev (q)")
         self.btn_prev_trace.setToolTip("Previous trace (q)")
         layout.addWidget(self.btn_prev_trace)
-        self.btn_next_trace = QPushButton("Next > (e)")
+        self.btn_next_trace = QPushButton("Next (e)")
         self.btn_next_trace.setToolTip("Next trace (e)")
         layout.addWidget(self.btn_next_trace)
 
         # These display controls do not change event detection.
-        self.trace_view_combo = QComboBox()
+        self.trace_view_combo = self._compact_combo(
+            QComboBox(), _NARROW_COMBO_CHARS
+        )
         self.trace_view_combo.addItems([DOWNSAMPLED, RAW, BASELINE_CORRECTED])
         self.trace_view_combo.setToolTip("Which version of the trace to plot")
         layout.addWidget(self.trace_view_combo)
 
-        self.show_baseline_check = QCheckBox("Show baseline")
+        self.show_baseline_check = QCheckBox("Baseline")
+        self.show_baseline_check.setToolTip(
+            "Draw the estimated baseline over the trace."
+        )
         layout.addWidget(self.show_baseline_check)
-        self.show_events_check = QCheckBox("Highlight events")
+        self.show_events_check = QCheckBox("Highlight")
         self.show_events_check.setChecked(True)
         self.show_events_check.setToolTip(
             "Show detected event regions and the current-event marker on the trace."
         )
         layout.addWidget(self.show_events_check)
-        self.reset_view_check = QCheckBox("Reset view on change")
+        self.reset_view_check = QCheckBox("Reset view")
         self.reset_view_check.setChecked(True)
         self.reset_view_check.setToolTip(
             "Reset trace and event zoom/pan when the display changes. "
@@ -680,14 +750,11 @@ class EventExtractorPyQtGraph(QWidget):
 
     def _build_output_group(self):
         """Manual review, automatic detection, and sending in separate panels."""
-        container = QWidget()
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(_LAYOUT_GAP)
-        layout.addWidget(self._build_detection_panel(), stretch=2)
-        layout.addWidget(self._build_manual_filtering_panel(), stretch=2)
-        layout.addWidget(self._build_automatic_panel(), stretch=2)
-        layout.addWidget(self._build_sending_panel(), stretch=1)
+        container = self._flow_row(
+            (self._build_detection_panel(), 2),
+            (self._build_automatic_panel(), 2),
+            (self._build_sending_panel(), 1),
+        )
         self._set_event_controls_enabled(False)
         return container
 
@@ -707,7 +774,7 @@ class EventExtractorPyQtGraph(QWidget):
         detect_row = QHBoxLayout()
         # Labels are kept short so a row does not set a minimum width that the
         # whole window then has to honour; the tooltips carry the full meaning.
-        self.continuous_detection_check = QCheckBox("Continuous detection")
+        self.continuous_detection_check = QCheckBox("Continuous")
         self.continuous_detection_check.setChecked(True)
         self.continuous_detection_check.setToolTip(
             "Detect in the first loaded trace and each trace visited. Event navigation continues past empty traces. "
@@ -733,19 +800,19 @@ class EventExtractorPyQtGraph(QWidget):
         rows.addLayout(detect_row)
 
         review_row = QHBoxLayout()
-        self.btn_reject_event = QPushButton("Reject event (r)")
+        self.btn_reject_event = QPushButton("Reject (r)")
         self.btn_reject_event.setToolTip(
             "Reject the displayed event and move to the next (r)"
         )
-        self.btn_accept_event = QPushButton("Accept / next (a / \u2192)")
+        self.btn_accept_event = QPushButton("Accept (a/\u2192)")
         self.btn_accept_event.setToolTip(
             "Accept the displayed event and move to the next (a)"
         )
-        self.btn_reject_trace = QPushButton("Reject whole trace (f)")
+        self.btn_reject_trace = QPushButton("Reject trace (f)")
         self.btn_reject_trace.setToolTip(
             "Reject all events in the displayed trace and move to the next trace (f)"
         )
-        self.btn_clear_events = QPushButton("Clear all detected events")
+        self.btn_clear_events = QPushButton("Clear all")
         self.btn_clear_events.setToolTip(
             "Delete all detected events and their accept/reject decisions"
         )
@@ -764,9 +831,7 @@ class EventExtractorPyQtGraph(QWidget):
         rows = QVBoxLayout(self.manual_filter_group)
         self._tighten(rows)
         column = QHBoxLayout()
-        self.filter_new_events_check = QCheckBox(
-            "Apply filtering to newly detected events"
-        )
+        self.filter_new_events_check = QCheckBox("Filter new events")
         self.filter_new_events_check.setChecked(True)
         self.filter_new_events_check.setToolTip(
             "Apply the checked filters to newly detected manual traces. Revisiting a detected trace "
@@ -774,14 +839,14 @@ class EventExtractorPyQtGraph(QWidget):
         )
         rows.addWidget(self.filter_new_events_check)
 
-        self.btn_filter_current_trace = QPushButton("Apply to current trace")
+        self.btn_filter_current_trace = QPushButton("Current trace")
         self.btn_filter_current_trace.setToolTip(
             "Update filter rejection for events in the displayed trace, preserving manual rejections."
         )
         column.addWidget(self.btn_filter_current_trace)
         rows.addLayout(column)
 
-        self.btn_filter_all_events = QPushButton("Apply to all events")
+        self.btn_filter_all_events = QPushButton("All events")
         self.btn_filter_all_events.setToolTip(
             "Replace all previous event decisions with the results of the checked filters, after confirmation."
         )
@@ -793,9 +858,7 @@ class EventExtractorPyQtGraph(QWidget):
         rows = QVBoxLayout(group)
         self._tighten(rows)
         option_row = QHBoxLayout()
-        self.automatic_append_check = QCheckBox(
-            "Run from next file and append to previous events"
-        )
+        self.automatic_append_check = QCheckBox("Append from next file")
         self.automatic_append_check.setChecked(True)
         self.automatic_append_check.setToolTip(
             "Start after the displayed file. Keep the current and earlier files, and replace events only "
@@ -803,18 +866,21 @@ class EventExtractorPyQtGraph(QWidget):
         )
         option_row.addWidget(self.automatic_append_check)
         action_row = QHBoxLayout()
-        stop_after_text = QLabel("Stop after ... files:")
+        stop_after_text = QLabel("Files:")
+        stop_after_text.setToolTip("How many further files the run stops after.")
         action_row.addWidget(stop_after_text)
-        self.stop_after_input = self._make_field("", _FIELD_MAX_WIDTH)
-        self.stop_after_input.setPlaceholderText("No limit")
+        self.stop_after_input = self._make_field("")
+        self._set_placeholder(self.stop_after_input, "No limit")
         self.stop_after_input.setToolTip(
             "Starting file counts as 0: 2 processes the starting file and the next two. "
             "Leave blank or enter None to process all remaining files."
         )
         action_row.addWidget(self.stop_after_input)
-        option_row.addWidget(QLabel("Time limit (s):"))
-        self.stop_after_time_input = self._make_field("", _FIELD_MAX_WIDTH)
-        self.stop_after_time_input.setPlaceholderText("No limit")
+        time_limit_text = QLabel("Time (s):")
+        time_limit_text.setToolTip("Elapsed processing time the run stops after.")
+        option_row.addWidget(time_limit_text)
+        self.stop_after_time_input = self._make_field("")
+        self._set_placeholder(self.stop_after_time_input, "No limit")
         self.stop_after_time_input.setToolTip(
             "Elapsed processing time in seconds. Stop between files when the limit is reached. "
             "Paused time does not count. Leave blank or enter None for no time limit."
@@ -828,7 +894,7 @@ class EventExtractorPyQtGraph(QWidget):
             "Manual filtering is controlled in Filtering - manual analysis."
         )
         action_row.addWidget(self.apply_filtering_check)
-        self.automatic_plotting_check = QCheckBox("Plotting (slow)")
+        self.automatic_plotting_check = QCheckBox("Plotting")
         self.automatic_plotting_check.setToolTip(
             "Display every processed trace and detected event. Show a persistent "
             "progress panel with pause, review, resume and stop controls."
@@ -853,16 +919,16 @@ class EventExtractorPyQtGraph(QWidget):
         controls.addWidget(self.plotting_progress_bar, stretch=1)
         self.btn_pause_automatic = QPushButton("Pause")
         controls.addWidget(self.btn_pause_automatic)
-        self.automatic_resume_combo = QComboBox()
-        self.automatic_resume_combo.addItem(
-            "Continue from next file (override previous assignments)", False
-        )
-        self.automatic_resume_combo.addItem("Continue from next unprocessed file", True)
+        self.automatic_resume_combo = self._compact_combo(QComboBox())
+        self.automatic_resume_combo.addItem("From next file", False)
+        self.automatic_resume_combo.addItem("From next unprocessed", True)
         self.automatic_resume_combo.setCurrentIndex(1)
         self.automatic_resume_combo.setToolTip(
-            "Resume after the file where detection paused. Browsing does not change "
-            "that position. Resume uses the current detection settings and keeps the "
-            "run's remaining file and time limits."
+            "Where Resume restarts: from the next file, overriding whatever this run "
+            "already assigned to the files after it, or from the next file this run "
+            "has not processed. Either way it resumes after the file where detection "
+            "paused -- browsing does not change that position -- using the current "
+            "detection settings and the run's remaining file and time limits."
         )
         controls.addWidget(self.automatic_resume_combo)
         self.btn_resume_automatic = QPushButton("Resume")
@@ -888,9 +954,13 @@ class EventExtractorPyQtGraph(QWidget):
         self.sending_status_label.setWordWrap(True)
         rows.addWidget(self.sending_status_label)
         send_row = QHBoxLayout()
-        send_row.addWidget(QLabel("Send as:"))
-        self.send_format_combo = QComboBox()
+        self.send_format_combo = self._compact_combo(
+            QComboBox(), _NARROW_COMBO_CHARS
+        )
         self.send_format_combo.addItems([RAW, DOWNSAMPLED])
+        self.send_format_combo.setToolTip(
+            "Send the raw samples of each event, or the downsampled ones."
+        )
         send_row.addWidget(self.send_format_combo)
         self.btn_send_to_tab1 = QPushButton("Send to Tab 1")
         self.btn_send_to_tab1.setToolTip(
@@ -907,16 +977,18 @@ class EventExtractorPyQtGraph(QWidget):
         self._tighten(rows)
 
         browse_row = QHBoxLayout()
-        self.btn_prev_event = QPushButton("< Prev (\u2190)")
+        self.btn_prev_event = QPushButton("Prev (\u2190)")
         self.btn_prev_event.setToolTip("Previous event (left arrow)")
         browse_row.addWidget(self.btn_prev_event)
-        self.btn_next_event = QPushButton("Next > (a / \u2192)")
+        self.btn_next_event = QPushButton("Next (a/\u2192)")
         self.btn_next_event.setToolTip(
             "Next event (right arrow); accept and advance with a"
         )
         browse_row.addWidget(self.btn_next_event)
 
-        self.event_view_combo = QComboBox()
+        self.event_view_combo = self._compact_combo(
+            QComboBox(), _NARROW_COMBO_CHARS
+        )
         self.event_view_combo.addItems([RAW, DOWNSAMPLED])
         self.event_view_combo.setToolTip("Which representation of the event to show")
         browse_row.addWidget(self.event_view_combo)
@@ -928,7 +1000,7 @@ class EventExtractorPyQtGraph(QWidget):
             "corrected, whatever this is set to."
         )
         browse_row.addWidget(self.event_corrected_check)
-        self.skip_rejected_events_check = QCheckBox("Skip filtered/rejected events")
+        self.skip_rejected_events_check = QCheckBox("Skip rejected")
         self.skip_rejected_events_check.setChecked(False)
         self.skip_rejected_events_check.setToolTip(
             "Skip filtered and rejected events when moving to the previous or next event."
@@ -942,17 +1014,119 @@ class EventExtractorPyQtGraph(QWidget):
     def _tighten(self, layout):
         """Trim a panel's internal padding to the standard gap."""
         layout.setContentsMargins(_LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP)
-        layout.setSpacing(_LAYOUT_GAP // 2)
+        layout.setSpacing(_PANEL_ROW_GAP)
 
-    def _make_field(self, value, width=_FIELD_MAX_WIDTH):
-        """Parameter entry of fixed width.
+    def _text_width(self, text):
+        """Width `text` occupies in this widget's font.
+
+        Every width in this tab is derived from this rather than hardcoded,
+        because the default font differs between platforms and a layout sized
+        in pixels on one of them does not fit on the other.
+        """
+        return QFontMetrics(self.font()).horizontalAdvance(text)
+
+    def _make_field(self, value, chars=_FIELD_CHARS):
+        """Parameter entry wide enough for `chars` digits, and no wider.
 
         Fixed rather than merely capped, so that neither the value it holds nor
         the space its row happens to have can change how wide it is.
         """
         field = QLineEdit(str(value))
-        field.setFixedWidth(width)
+        field.setFixedWidth(self._text_width("0" * chars) + _FIELD_PADDING)
         return field
+
+    def _rows_height(self, view, rows):
+        """Height for `rows` entries of `view`, measured from a real one.
+
+        An item view pads each row beyond its text, by an amount that is the
+        style's business rather than the font's, so a height of rows times the
+        font height shows noticeably fewer rows than it promises.
+        """
+        view.addItem("")
+        row = max(view.sizeHintForRow(0), QFontMetrics(view.font()).height())
+        view.clear()
+        return rows * row + 2 * view.frameWidth()
+
+    def _set_placeholder(self, field, text):
+        """Set a field's placeholder, widening the field if it would not fit.
+
+        The placeholder is what the field shows until it is filled in, so it is
+        what has to be legible; a width chosen for digits alone clips a word
+        like "No limit".
+        """
+        field.setPlaceholderText(text)
+        # A character of slack, so the placeholder is not flush to the frame.
+        needed = self._text_width(text + "0") + _FIELD_PADDING
+        if field.minimumWidth() < needed:
+            field.setFixedWidth(needed)
+        return field
+
+    def _compact_combo(self, combo, chars=_COMBO_CHARS):
+        """Stop a combo box demanding the width of its longest entry.
+
+        By default a combo's minimum width is set by its longest item, so a
+        descriptive option can widen the window past the screen. The popup
+        still lists every entry in full, and the tooltip keeps the long form of
+        whichever one is selected.
+        """
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(chars)
+        if not combo.toolTip():
+            # Short enough to elide, so the full entry has to be readable
+            # somewhere other than the popup.
+            combo.currentTextChanged.connect(combo.setToolTip)
+            combo.setToolTip(combo.currentText())
+        return combo
+
+    def _flow_row(self, *panels):
+        """Lay panels out side by side, wrapping when the width runs short.
+
+        Each row of panels gets its own container so the wrapping layout only
+        ever reports a minimum height for a widget it owns outright.
+        """
+        container = QWidget()
+        flow = FlowLayout(container, spacing=_LAYOUT_GAP)
+        for panel, stretch in panels:
+            flow.add(panel, stretch)
+        return container
+
+    def _settings_button(self, group, label, *also):
+        """Move a configuration panel into its own window, behind a button.
+
+        These panels are set once and then watched rather than used, so the
+        width they would take in the main row is better spent on the plots.
+        The dialog is deliberately not modal: left open it keeps updating, so
+        the event filter readouts still track the event on display.
+
+        Panels in `also` go into the same window below the first, for controls
+        that belong with it -- applying the filters belongs with defining them.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle(group.title())
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(
+            _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP
+        )
+        # The window title already names the panel, so the box keeps only its
+        # grouping, not a second copy of the heading.
+        group.setTitle("")
+        group.setFlat(True)
+        layout.addWidget(group)
+        for panel in also:
+            layout.addWidget(panel)
+        button = QPushButton(label)
+        button.setToolTip(f"Open the {dialog.windowTitle().lower()} settings")
+        button.clicked.connect(lambda: self._show_settings_dialog(dialog))
+        self._settings_dialogs.append(dialog)
+        return button
+
+    def _show_settings_dialog(self, dialog):
+        """Show a settings window, raising it if it is already open."""
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _add_raw_sample_row(self, layout, title, field, description, conversion):
         label = QLabel(title)
@@ -3600,7 +3774,10 @@ class EventExtractorPyQtGraph(QWidget):
     # -------------------------------
     def on_exit(self):
         """Called when the user switches away from this tab."""
-        pass
+        # The settings windows are separate top-level windows, so they would
+        # otherwise stay in front of whichever tab the user moved to.
+        for dialog in self._settings_dialogs:
+            dialog.hide()
 
     def re_init(self):
         """Called when the user switches back to this tab."""

@@ -6,9 +6,17 @@ and peak analysis into a single program. All data and metadata is stored in a si
 
 ## Common issues
 ### Interface too large/small
-Depending on screen resolution and scaling (often by default enabled in Windows), the user interface may appear to big or small. To alleviate this issue, users can edit line 7 in "main.py" by adapting the scale factor (e.g. 0.7 if the interface is too big).
+The interface sizes itself from the system font and the display scaling the
+operating system reports, so it should fit the screen on any machine. If it
+still does not, the controls at the top of Tab 0 can be dragged shorter with
+the splitter handle above the plots, and the panels there wrap onto further
+rows as the window narrows rather than running off the edge.
+
+Should an override still be needed, Qt reads `QT_SCALE_FACTOR` from the
+environment, so it can be set for a single launch without editing the source:
+
 ```powershell
- os.environ["QT_SCALE_FACTOR"] = "1"
+$env:QT_SCALE_FACTOR = "0.8"; python main.py
 ```
 
 ## Installation and launch
