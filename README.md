@@ -7,10 +7,10 @@ and peak analysis into a single program. All data and metadata is stored in a si
 ## Common issues
 ### Interface too large/small
 The interface sizes itself from the system font and the display scaling the
-operating system reports, so it should fit the screen on any machine. If it
-still does not, the controls at the top of Tab 0 can be dragged shorter with
-the splitter handle above the plots, and the panels there wrap onto further
-rows as the window narrows rather than running off the edge.
+operating system reports, so it should fit the screen on any machine. The
+panels of controls wrap onto further rows as the window narrows, rather than
+running off the edge, and the settings that are configured once rather than
+used live in their own windows reached from the Settings panel.
 
 Should an override still be needed, Qt reads `QT_SCALE_FACTOR` from the
 environment, so it can be set for a single launch without editing the source:

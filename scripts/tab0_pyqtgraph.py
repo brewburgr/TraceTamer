@@ -29,7 +29,6 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QSplitter,
     QStackedWidget,
     QStyle,
     QVBoxLayout,
@@ -241,21 +240,13 @@ class EventExtractorPyQtGraph(QWidget):
         plot_area_layout = QVBoxLayout(self.plot_area)
         plot_area_layout.setContentsMargins(0, 0, 0, 0)
         plot_area_layout.setSpacing(_LAYOUT_GAP)
-        self.vertical_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.vertical_splitter.setChildrenCollapsible(False)
-        self.vertical_splitter.setHandleWidth(_LAYOUT_GAP + 2)
-        self.vertical_splitter.setStyleSheet(
-            "QSplitter::handle:vertical { background: palette(midlight); "
-            "border-top: 1px solid palette(mid); border-bottom: 1px solid palette(mid); }"
-        )
-        self.vertical_splitter.addWidget(self.top_controls)
-        self.vertical_splitter.addWidget(self.plot_area)
-        self.vertical_splitter.handle(1).setToolTip(
-            "Drag to resize the controls and plots"
-        )
-        self.vertical_splitter.setStretchFactor(0, 0)
-        self.vertical_splitter.setStretchFactor(1, 1)
-        main_layout.addWidget(self.vertical_splitter, stretch=1)
+        # The controls take the height they need and the plots take the rest.
+        # They used to be separated by a splitter, because the controls did not
+        # fit and the handle was the way to claw the space back; now that they
+        # do fit, its only remaining use was to trade plot height for rows of
+        # the file list, which scrolls instead.
+        main_layout.addWidget(self.top_controls)
+        main_layout.addWidget(self.plot_area, stretch=1)
 
         plot_area_layout.addWidget(
             self._flow_row(
@@ -285,7 +276,6 @@ class EventExtractorPyQtGraph(QWidget):
         plots_layout.addWidget(self.event_plot, stretch=1)
         plot_area_layout.addLayout(plots_layout, stretch=1)
         self._plots_with_data = set()
-        self.vertical_splitter.setSizes([self.top_controls.sizeHint().height(), 600])
 
         self.output_controls = self._build_output_group()
         main_layout.addWidget(self.output_controls)

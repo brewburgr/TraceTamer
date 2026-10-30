@@ -146,7 +146,13 @@ def test_items_are_measured_in_the_space_a_widget_is_actually_given(qtbot):
 
 
 def test_surplus_height_goes_to_the_rows_that_can_use_it(qtbot):
-    """Without this, dragging the splitter would not enlarge the file list."""
+    """A container given more height than its rows need shares it out.
+
+    Qt's own layouts stretch their items to the height they are given, so this
+    one does too. Nothing in Tab 0 currently hands a row surplus height -- the
+    control rows take exactly what they ask for -- but a layout that silently
+    left the extra unused would be a trap for whoever did.
+    """
     host, flow, labels = build(qtbot, [400, 300], height=40)
     host.resize(1400, 300)
     flow.setGeometry(host.rect())

@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QFontMetrics
-from PyQt6.QtWidgets import QGroupBox, QLineEdit, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (QGroupBox, QLineEdit, QSplitter, QVBoxLayout,
+                             QWidget)
 from support import make_event, navigation_setup, mock_detection
 import tab0_pyqtgraph as tab0
 import pyqtgraph as pg
@@ -129,18 +130,36 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
         qapp.setFont(original)
 
 
-def test_controls_splitter_can_enlarge_file_list(app, qtbot, project_root):
+def test_controls_keep_their_height_and_the_plots_take_the_rest(app, qtbot, project_root):
+    """The controls ask for what they need; everything else goes to the plots.
+
+    A splitter used to divide the two, because the controls did not fit and
+    dragging the handle was how you got the space back. They fit now, so its
+    only remaining use was trading plot height for rows of the file list, and
+    the list scrolls instead.
+    """
     view = app.plot0
     app.resize(1800, 1100)
     app.show()
-    qtbot.waitUntil(lambda: view.vertical_splitter.height() > 400)
+    qtbot.waitUntil(lambda: view.plot_area.height() > 400)
     qtbot.wait(20)
-    before = view.file_list.height()
-    top, bottom = view.vertical_splitter.sizes()
-    view.vertical_splitter.moveSplitter(top + 100, 1)
+    assert not view.findChildren(QSplitter)
+    controls = view.top_controls.height()
+    plots = view.trace_plot.height()
+    assert controls == view.top_controls.sizeHint().height()
+
+    # A taller window is the plots' to take, not the controls'.
+    app.resize(1800, 1300)
+    qtbot.waitUntil(lambda: view.trace_plot.height() > plots)
+    assert view.top_controls.height() == controls
+
+    # More files than fit scroll, rather than the panel growing to hold them.
+    list_height = view.file_list.height()
+    view.file_list.addItems([f"trace_{index}.tdms" for index in range(60)])
     qtbot.wait(20)
-    assert view.file_list.height() > before + 50
-    assert view.vertical_splitter.orientation() == Qt.Orientation.Vertical
+    assert view.file_list.height() == list_height
+    assert view.file_list.verticalScrollBar().maximum() > 0
+    view.file_list.clear()
     assert view.estimator_combo.currentText() == tab0.MORPHOLOGICAL
     assert view.estimator_stack.currentIndex() == view.estimator_combo.currentIndex()
     assert view.reset_view_check.isChecked()
