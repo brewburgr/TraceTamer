@@ -1,5 +1,6 @@
 from utils import get_data, decimate_no_transient, get_experiment_time_offset
 import numpy as np
+from collections import OrderedDict
 from math import ceil
 from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
@@ -291,9 +292,80 @@ class Trace:
         return self.data[sample_idx]
 
 class TracesManager:
+    # Neighbouring edges held for reuse while browsing back and forth. Bounded
+    # because a wide baseline kernel makes each entry large, and a long run
+    # would otherwise accumulate one per file.
+    CONTEXT_CACHE_ENTRIES = 16
+
     def __init__(self) -> None:
         self.traces: list[Trace] = []
         self.current_file_idx: int | None = None
+        self._context_cache: OrderedDict[tuple[str, str, int], np.ndarray] = OrderedDict()
+
+    def index_of(self, trace: Trace) -> int | None:
+        """Where `trace` sits in the file order, or None if it is not ours."""
+        for index, candidate in enumerate(self.traces):
+            if candidate is trace:
+                return index
+        return None
+
+    def clear_context_cache(self) -> None:
+        """Drop the cached neighbour edges, after the file set changes."""
+        self._context_cache.clear()
+
+    def context_for(self, index: int, samples: int) -> tuple[np.ndarray, np.ndarray]:
+        """Raw samples either side of the trace at `index`, from its neighbours.
+
+        Returns `(before, after)`. Either is empty where there is nothing to
+        take: the ends of the file set, or a neighbour excluded from the
+        analysis -- its samples are no more trustworthy for a baseline than for
+        detection, and the file beyond it is not physically adjacent, so the
+        search does not reach past it. The caller pads such an edge itself.
+        """
+        if samples <= 0:
+            return np.empty(0), np.empty(0)
+        return (self._neighbour_edge(index - 1, "tail", samples),
+                self._neighbour_edge(index + 1, "head", samples))
+
+    def cache_edges(self, index: int, samples: int) -> None:
+        """Keep a trace's own head and tail while its samples are already to hand.
+
+        Called for the trace being processed, so that when its neighbour comes
+        to be processed the edge it needs is held already and the file is not
+        read a second time for the sake of a few thousand samples.
+        """
+        if samples <= 0 or not 0 <= index < len(self.traces):
+            return
+        for side in ("head", "tail"):
+            self._edge_samples(index, side, samples)
+
+    def _neighbour_edge(self, index: int, side: str, samples: int) -> np.ndarray:
+        if not 0 <= index < len(self.traces) or not self.traces[index].include:
+            return np.empty(0)
+        return self._edge_samples(index, side, samples)
+
+    def _edge_samples(self, index: int, side: str, samples: int) -> np.ndarray:
+        """`samples` raw values from one end of the trace at `index`.
+
+        A trace that was not already in memory is released again afterwards, so
+        that reading a neighbour for context cannot quietly undo `unload()` and
+        leave the whole file set resident.
+        """
+        trace = self.traces[index]
+        key = (trace.get_name(), side, samples)
+        cached = self._context_cache.get(key)
+        if cached is not None:
+            self._context_cache.move_to_end(key)
+            return cached
+        was_loaded = trace.is_loaded
+        data = trace.data
+        edge = (data[-samples:] if side == "tail" else data[:samples]).copy()
+        if not was_loaded:
+            trace.unload()
+        self._context_cache[key] = edge
+        while len(self._context_cache) > self.CONTEXT_CACHE_ENTRIES:
+            self._context_cache.popitem(last=False)
+        return edge
 
     def switch_trace(self, file_idx: int) -> Trace:
         """Switch to the trace at the given file index and return it."""
@@ -309,6 +381,8 @@ class TracesManager:
 
     def add_trace(self, trace: Trace) -> None:
         self.traces.append(trace)
+        # Which trace neighbours which has just changed.
+        self._context_cache.clear()
         
     def next_file(self) -> None:
         if self.current_file_idx is None:

@@ -1,7 +1,7 @@
 from typing import NoReturn, Any
 import numpy as np
 from scipy.ndimage import gaussian_filter, rank_filter, grey_closing, uniform_filter1d
-from math import floor
+from math import ceil, floor
 
 class BaselineEstimator:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -18,6 +18,18 @@ class BaselineEstimator:
 
     def estimate_baseline(self, *args: Any) -> NoReturn:
         raise NotImplementedError(f"{self.__class__.__name__} does not implement estimate_baseline.")
+
+    def context_samples(self) -> int:
+        """Neighbouring samples needed either side for an edge-free estimate.
+
+        Counted in the same downsampled samples `estimate_baseline` is given.
+        Where a trace is a slice of a longer recording, supplying this many of
+        the samples that physically preceded and followed it makes the estimate
+        over the trace's own extent identical to the one the whole recording
+        would have produced. Zero means the estimate does not depend on where
+        the recording happened to be cut.
+        """
+        return 0
 
     def update_settings(self, settings: dict[str, Any]) -> None:
         for key, value in settings.items():
@@ -43,6 +55,14 @@ class MorphologicalEstimator(BaselineEstimator):
                 "closely.",
         }
         self.name = "Morphological Estimator"
+
+    def context_samples(self) -> int:
+        # The closing is a dilation followed by an erosion, each reaching half
+        # a kernel, so one sample can move the result a whole kernel away; the
+        # Gaussian that follows adds scipy's four-sigma truncation.
+        smoothing = self.settings["smoothing"]
+        reach = max(0, self.settings["kernel_size"] - 1)
+        return reach + (ceil(4 * smoothing) if smoothing else 0)
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
         opened = grey_closing(data, size=self.settings["kernel_size"])
@@ -73,6 +93,12 @@ class RankEstimator(BaselineEstimator):
         }
         self.name = "Rank Estimator"
 
+    def context_samples(self) -> int:
+        # One window, centred, so a sample reaches half of it either way. A
+        # constant percentile of the whole trace has no window to run off.
+        kernel = self.settings["kernel_size"]
+        return 0 if kernel is None else kernel // 2
+
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
         if self.settings["kernel_size"] is None:
             return np.full(data.shape, np.percentile(data, self.settings["rank"]), dtype=float)
@@ -97,6 +123,11 @@ class MeanEstimator(BaselineEstimator):
                            "of the window the events occupy. Widen it until that share is "
                            "small, and prefer another estimator where events are frequent.",
         }
+
+    def context_samples(self) -> int:
+        # As for the rank estimator: one centred window, half a kernel either way.
+        kernel = self.settings["kernel_size"]
+        return 0 if kernel is None else kernel // 2
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:
         if self.settings["kernel_size"] is None:

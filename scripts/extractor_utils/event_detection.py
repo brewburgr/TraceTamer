@@ -5,6 +5,7 @@ from traces import (
     refine_edge_to_baseline,
     robust_noise_sigma,
 )
+from utils import decimate_no_transient
 from events import Event, EventRules, EventManager
 from baseline import BaselineEstimator
 from utils import fix_gaps, get_lims
@@ -80,12 +81,80 @@ class EventExtractor:
         return event_manager
 
     def prepare_trace(self, trace: Trace) -> None:
-        """Apply full-trace denoising, downsample, then estimate/remove the baseline."""
+        """Apply full-trace denoising, downsample, then estimate/remove the baseline.
+
+        The baseline is estimated with the neighbouring files' samples attached
+        either side, so that where a recording was split across files the
+        estimate over this trace is the one the whole recording would have
+        given. Without them the estimators fill the window by mirroring the
+        trace back on itself, which counts a blockade still under way at the
+        cut twice over and drags the baseline down into it.
+        """
         trace.denoise(self.denoiser)
         trace.downsample(self.rules['decimate factor'])
         data = trace.get_detection_data(downsampled=True)
-        trace.set_baseline(self.baseline_estimator.estimate_baseline(data))
+        before, after = self._context_detection_data(trace)
+        if before.size or after.size:
+            padded = np.concatenate([part for part in (before, data, after) if part.size])
+            baseline = self.baseline_estimator.estimate_baseline(padded)
+            baseline = baseline[before.size:before.size + len(data)]
+        else:
+            baseline = self.baseline_estimator.estimate_baseline(data)
+        trace.set_baseline(baseline)
         trace.remove_baseline()
+
+    def _context_detection_data(self, trace: Trace) -> tuple[np.ndarray, np.ndarray]:
+        """The neighbouring files' samples, put through the detection path.
+
+        Empty either side where there is no neighbour to read, where the
+        estimator does not need one, or where the trace is not one of the
+        manager's -- a trace processed on its own keeps the old behaviour.
+        """
+        empty = np.empty(0)
+        # An estimator need only provide estimate_baseline to be usable here,
+        # so a plain callable object keeps working and simply gets no context.
+        context = getattr(self.baseline_estimator, "context_samples", None)
+        samples = context() if callable(context) else 0
+        index = self.traces_manager.index_of(trace)
+        if samples <= 0 or index is None:
+            return empty, empty
+        factor = self.rules['decimate factor']
+        # This trace is loaded already, so hold its own edges for its neighbours.
+        self.traces_manager.cache_edges(index, samples * factor)
+        raw_before, raw_after = self.traces_manager.context_for(index, samples * factor)
+        # A causal denoiser starts up over the first samples it is handed, so
+        # the trailing context is filtered behind the trace's own tail and that
+        # part dropped again. The leading context needs no such care: its join
+        # with the trace is at its far end, by which point the filter has
+        # settled.
+        warmup = empty
+        if raw_after.size and self.denoiser is not None:
+            take = (min(len(trace.get_data()), raw_after.size) // factor) * factor
+            warmup = trace.get_data()[len(trace.get_data()) - take:] if take else empty
+        return (
+            self._context_through_detection(trace, raw_before, factor),
+            self._context_through_detection(
+                trace, np.concatenate((warmup, raw_after)) if warmup.size else raw_after,
+                factor, drop_raw=warmup.size,
+            ),
+        )
+
+    def _context_through_detection(self, trace: Trace, raw: np.ndarray, factor: int,
+                                   drop_raw: int = 0) -> np.ndarray:
+        """Denoise and decimate borrowed samples as the trace's own were.
+
+        `drop_raw` must be a whole number of decimation periods, so that what
+        is left decimates onto the same grid as the trace beside it.
+        """
+        if not raw.size:
+            return np.empty(0)
+        if self.denoiser is not None:
+            raw = self.denoiser(raw, trace.get_time_increment())
+        if drop_raw:
+            raw = raw[drop_raw:]
+        if not len(raw):
+            return np.empty(0)
+        return decimate_no_transient(raw, factor) if factor > 1 else np.asarray(raw, float)
 
     def is_kickout(self, event: Event) -> bool:
         """Whether the event's raw peak-to-peak range marks it as a kickout.

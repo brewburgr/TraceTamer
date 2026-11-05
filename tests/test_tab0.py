@@ -1352,8 +1352,19 @@ def test_clicking_file_list_loads_selected_lazy_trace(app, qtbot):
     qtbot.mouseClick(view.file_list.viewport(), Qt.MouseButton.LeftButton,
                     pos=view.file_list.visualItemRect(item).center())
     assert view.current_trace_idx == 1
-    assert loads == ["first.tdms", "second.tdms"]
+    # Showing a trace also reads its neighbours, because the baseline over its
+    # own samples is estimated with theirs attached either side rather than
+    # with the trace mirrored back on itself. What matters is that a neighbour
+    # read only for that context is released again, and that its edge is then
+    # held so the file is not read once per visit.
+    assert set(loads) == {"first.tdms", "second.tdms"}
     assert not view.traces_manager[0].is_loaded
+    before = len(loads)
+    view.show_trace(0)
+    view.show_trace(1)
+    assert loads[before:] == ["first.tdms", "second.tdms"], (
+        "a revisit should read only its own file, the neighbour edge being held"
+    )
     assert item.toolTip() == "second.tdms"
     assert view.current_folder_label.text() == f"Current folder: {tab0.os.getcwd()}"
     assert view.input_file_count_label.text() == "2 files in folder"
