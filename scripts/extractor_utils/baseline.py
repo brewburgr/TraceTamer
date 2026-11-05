@@ -59,8 +59,11 @@ class RankEstimator(BaselineEstimator):
             "kernel_size":
                 "Width, in downsampled samples, of the window slid along the "
                 "trace. Each output point is a percentile of the samples in one "
-                "window, so this must be wider than the longest event for the "
-                "baseline to step over it rather than follow it.",
+                "window, so the events in a window have to stay the minority of "
+                "it: at the median, more than twice the longest event, and twice "
+                "that again at the very start or end of a trace, where only half "
+                "the window falls on real samples. Too narrow and the baseline "
+                "follows the event down instead of stepping over it.",
             "rank":
                 "Which percentile of each window becomes the baseline. 50 is the "
                 "median, which suits traces where events occupy little of the "
@@ -89,7 +92,10 @@ class MeanEstimator(BaselineEstimator):
         self.name = "Mean Estimator"
         self.descriptions = {
             "kernel_size": "Width of the rolling averaging window in downsampled samples. "
-                           "Use a window wider than the events to avoid following the dips.",
+                           "A mean never steps over an event the way a median or a closing "
+                           "does; it is pulled down by about the event depth times the share "
+                           "of the window the events occupy. Widen it until that share is "
+                           "small, and prefer another estimator where events are frequent.",
         }
 
     def estimate_baseline(self, data: np.ndarray) -> np.ndarray:

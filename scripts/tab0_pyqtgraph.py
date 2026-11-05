@@ -62,6 +62,7 @@ _DEFAULT_MORPHOLOGICAL = MorphologicalEstimator().get_settings()
 _DEFAULT_RANK = RankEstimator().get_settings()
 _MORPHOLOGICAL_HELP = MorphologicalEstimator().get_descriptions()
 _RANK_HELP = RankEstimator().get_descriptions()
+_MEAN_HELP = MeanEstimator().get_descriptions()
 
 MORPHOLOGICAL = "Morphological"
 RANK = "Percentile/median"
@@ -649,8 +650,8 @@ class EventExtractorPyQtGraph(QWidget):
             mean_form,
             "Window [raw samples]:",
             self.mean_kernel_input,
-            "Rolling arithmetic mean of the trace, with the window entered in raw samples. "
-            "Converted to downsampled samples internally, rounding up.",
+            _MEAN_HELP["kernel_size"].replace("downsampled samples", "raw samples")
+            + " Converted to downsampled samples internally, rounding up.",
             "window",
         )
         self.mean_full_trace_check = QCheckBox("Full trace")

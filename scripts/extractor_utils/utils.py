@@ -80,11 +80,23 @@ def fix_gaps(candidates: np.ndarray, maxgap: int = 101) -> np.ndarray:
 
     `maxgap` must be odd so that the closing is centred on each sample; an even
     width would shift the result by half a sample.
+
+    The mask is extended with copies of its own first and last value before the
+    closing and cropped back afterwards. Left to itself scipy treats everything
+    beyond the array as not-an-event, so the closing's erosion step eats
+    `maxgap // 2` samples off any run that reaches the start or end of the
+    trace, and deletes a run shorter than that outright -- exactly the events
+    that carry on into the neighbouring file. Replicating the edge keeps such a
+    run at its true extent, while a border that is already clear stays clear,
+    which is what telling scipy the outside is an event would not give.
     """
     if maxgap % 2 == 0:
         raise ValueError(f"maxgap must be odd, got {maxgap}")
-    opened = binary_closing(candidates, structure=np.ones(maxgap))
-    return opened
+    candidates = np.asarray(candidates, dtype=bool)
+    if not candidates.size:
+        return candidates
+    extended = np.pad(candidates, maxgap, mode="edge")
+    return binary_closing(extended, structure=np.ones(maxgap))[maxgap:-maxgap]
 
 def get_lims(mask: np.ndarray) -> list[tuple[int, int]]:
     """Get the start and end indices of each continuous region of True in mask."""
