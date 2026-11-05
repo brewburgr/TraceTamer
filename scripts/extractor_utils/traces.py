@@ -5,6 +5,8 @@ from math import ceil
 from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
 from events import Event
+# Import-safe: reading this module never imports the optional pyabf.
+from abf_reader import trace_sources
 
 class TraceIterator:
     def __init__(self, trace: np.ndarray, start_sample: int = 0, end_sample: int | None = None) -> None:
@@ -441,18 +443,36 @@ def traces_manager_from_filelist(
     Scan experiment timing metadata without reading sample arrays. With
     `lazy=True` each trace reads its samples the first time it is used, and can
     release them again with `Trace.unload()`.
+
+    An `.abf` path is read through the ABF reader instead of the TDMS one and
+    carries its own sample interval, since an ABF records it and a TDMS does
+    not. A recording of several sweeps contributes one trace per sweep, those
+    not being continuous with one another.
     """
     manager = TracesManager()
     for file in files:
-        offset = get_experiment_time_offset(file)
-        if lazy:
-            manager.add_trace(Trace(None, file, loader=get_data,
-                                    experiment_time_offset=offset))
-        else:
-            manager.add_trace(Trace(get_data(file), file, experiment_time_offset=offset))
+        for trace in _traces_for(file, lazy):
+            manager.add_trace(trace)
         if progress_callback is not None:
             progress_callback()
     return manager
+
+
+def _traces_for(file: str, lazy: bool) -> list[Trace]:
+    """The traces one file contributes, whichever format it is in."""
+    if str(file).lower().endswith(".abf"):
+        traces = []
+        for name, source in trace_sources(file).items():
+            data = None if lazy else source.load(name)
+            loader = source.load if lazy else None
+            traces.append(Trace(data, name, loader=loader)
+                          .set_time_increment(source.increment))
+        return traces
+    # TDMS timing is read from the metadata alone, without the sample arrays.
+    offset = get_experiment_time_offset(file)
+    data = None if lazy else get_data(file)
+    loader = get_data if lazy else None
+    return [Trace(data, file, loader=loader, experiment_time_offset=offset)]
 
 def walk_edge_to_threshold(data: np.ndarray, seed: int, direction: int,
                            threshold: float = -0.005,

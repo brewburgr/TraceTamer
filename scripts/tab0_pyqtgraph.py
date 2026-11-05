@@ -49,7 +49,12 @@ from baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
 from event_detection import EventExtractor, join_open_events
 from events import EventManager, EventRules
 from traces import Trace, traces_manager_from_filelist
-from abf_reader import abf_available, open_abf, current_scale, sweep_sources
+from abf_reader import (
+    abf_available,
+    abf_current_channels,
+    open_abf,
+    trace_sources,
+)
 from denoise import TraceDenoiser, available_filter_methods
 from utils import select_tdms_channel
 
@@ -2624,7 +2629,13 @@ class EventExtractorPyQtGraph(QWidget):
             self.on_select_abf_clicked()
 
     def on_select_abf_clicked(self):
-        """Select a current channel and expose each ABF sweep as a separate trace."""
+        """Select a current channel and turn each ABF into one or more traces.
+
+        A single-sweep recording becomes one trace under its own file name, as
+        a TDMS file does, so it sits in the file list beside them and can take
+        part in joining events between traces. Only a recording of several
+        sweeps is split, those not being continuous with one another.
+        """
         if not abf_available():
             return
         filenames, _ = QFileDialog.getOpenFileNames(
@@ -2634,13 +2645,7 @@ class EventExtractorPyQtGraph(QWidget):
         for path in filenames:
             try:
                 abf = open_abf(path)
-                channels = []
-                for channel in abf.channelList:
-                    try:
-                        current_scale(abf.adcUnits[channel])
-                        channels.append(channel)
-                    except ValueError:
-                        continue
+                channels = abf_current_channels(abf)
                 if not channels:
                     raise ValueError(
                         "No channel labelled with current units was found."
@@ -2662,7 +2667,7 @@ class EventExtractorPyQtGraph(QWidget):
                     if not ok:
                         continue
                     channel = channels[labels.index(selected)]
-                added.update(sweep_sources(path, abf, channel))
+                added.update(trace_sources(path, abf, channel))
             except Exception as exc:
                 self.warning(f"Could not read {os.path.basename(path)}: {exc}")
         if added:

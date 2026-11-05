@@ -13,7 +13,7 @@ import main
 from events import Event, EventManager, EventRules
 from event_detection import EventExtractor
 from baseline import MorphologicalEstimator
-from traces import Trace, TracesManager
+from traces import Trace, TracesManager, traces_manager_from_filelist
 from support import make_event, padded_event, navigation_setup, mock_detection
 
 
@@ -333,6 +333,61 @@ def test_real_abf_sweeps_load_with_correct_current_and_timing(app, monkeypatch, 
     view.on_get_increment_clicked()
     assert float(view.time_increment_input.text()) == 1 / 20000
     assert path.read_bytes() == original
+
+
+def test_single_sweep_abf_loads_as_one_trace_under_its_own_name(app, monkeypatch, tmp_path):
+    """A gap-free recording should arrive the way a TDMS file does.
+
+    One trace, named after the file rather than after a sweep within it, and
+    carrying the sample interval the ABF records. That is what lets it sit in
+    the file list beside TDMS files and take part in joining events between
+    traces, which a per-sweep name could not.
+    """
+    pytest.importorskip("pyabf")
+    from pyabf.abfWriter import writeABF1
+    path = tmp_path / "gapfree.abf"
+    samples = -100 * np.ones((1, 4000))
+    samples[0, 1000:1100] = -500
+    writeABF1(samples, str(path), sampleRateHz=20000, units="pA")
+    monkeypatch.setattr(tab0.QFileDialog, "getOpenFileNames", lambda *args: ([str(path)], ""))
+    view = app.plot0
+    view.continuous_detection_check.setChecked(False)
+    view.on_select_abf_clicked()
+
+    assert view.tdms_files == [str(path)], "named after the file, not a sweep"
+    assert len(view.traces_manager.traces) == 1
+    trace = view.traces_manager[0]
+    assert trace.get_name() == str(path)
+    assert trace.get_time_increment() == 1 / 20000
+    np.testing.assert_allclose(trace.get_data(), samples[0] / 1000, atol=4e-5)
+
+
+def test_abf_paths_load_through_the_ordinary_manager_factory(tmp_path):
+    """The factory takes an ABF path as readily as a TDMS one."""
+    pytest.importorskip("pyabf")
+    from pyabf.abfWriter import writeABF1
+    single, episodic = tmp_path / "one.abf", tmp_path / "many.abf"
+    writeABF1(-100 * np.ones((1, 2000)), str(single), sampleRateHz=20000, units="pA")
+    writeABF1(-100 * np.ones((3, 2000)), str(episodic), sampleRateHz=20000, units="pA")
+
+    manager = traces_manager_from_filelist([str(single), str(episodic)], lazy=True)
+    names = [trace.get_name() for trace in manager]
+    assert names[0] == str(single), "one sweep, one trace, its own name"
+    assert len(names) == 4, "three sweeps become three traces"
+    assert all(name.startswith(str(episodic)) for name in names[1:])
+    assert all(trace.get_time_increment() == 1 / 20000 for trace in manager)
+    assert not any(trace.is_loaded for trace in manager)
+    np.testing.assert_allclose(manager[0].get_data(), -0.1 * np.ones(2000), atol=4e-5)
+
+
+def test_multi_sweep_abf_is_never_run_together_into_one_trace(tmp_path):
+    """Sweeps are separated by real gaps, so concatenating them would lie."""
+    pytest.importorskip("pyabf")
+    from pyabf.abfWriter import writeABF1
+    path = tmp_path / "episodic.abf"
+    writeABF1(-100 * np.ones((3, 2000)), str(path), sampleRateHz=20000, units="pA")
+    with pytest.raises(ValueError, match="not consecutive in time"):
+        abf_reader.abf_data(str(path))
 
 
 def test_real_abf_events_detect_and_transfer_with_recorded_sample_rate(app, monkeypatch, tmp_path):

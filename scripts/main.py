@@ -42,17 +42,17 @@ from hdf_saving import staged_hdf_save
 
 
 class App(QMainWindow):
-    """Main application class for the Interactive Plot GUI."""
+    """Main application class for TraceTamer."""
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Interactive Plot GUI")
+        self.setWindowTitle("TraceTamer")
         # Set initial size to screen dimensions
         screen = QApplication.primaryScreen()
         screen_geom = screen.geometry()
         self.setGeometry(0, 0, screen_geom.width(), screen_geom.height())
         self.showMaximized()
-        self.base_title = "Interactive Plot GUI"
+        self.base_title = "TraceTamer"
 
         self.hdf_filepath = None  # Track the currently open/created HDF5 file
 
