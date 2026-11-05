@@ -46,7 +46,7 @@ if _EXTRACTOR_UTILS_DIR not in sys.path:
     sys.path.insert(0, _EXTRACTOR_UTILS_DIR)
 
 from baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
-from event_detection import EventExtractor
+from event_detection import EventExtractor, join_open_events
 from events import EventManager, EventRules
 from traces import Trace, traces_manager_from_filelist
 from abf_reader import abf_available, open_abf, current_scale, sweep_sources
@@ -133,7 +133,10 @@ _TIME_INCREMENT_HELP = (
 )
 _ESTIMATOR_HELP = (
     "The method used to estimate the baseline for each trace. "
-    "See the documentation for each estimator for details."
+    "See the documentation for each estimator for details. "
+    "The percentile/median estimator is the default: it sits on the trace "
+    "rather than above it, so boundary refinement finds its edges. The "
+    "morphological estimator is under review and may be reworked or removed."
 )
 
 
@@ -307,6 +310,13 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_clear_files = QPushButton("Clear")
         button_row.addWidget(self.btn_clear_files)
         layout.addLayout(button_row)
+
+        # A property of the file set rather than of detection, so it sits with
+        # the choice of how those files were gathered.
+        self.join_traces_check = QCheckBox("Join events between traces")
+        self.join_traces_check.setChecked(_DEFAULT_RULES["join traces"])
+        self.join_traces_check.setToolTip(_DEFAULT_RULES.descriptions["join traces"])
+        layout.addWidget(self.join_traces_check)
         self.current_folder_label = self._make_status_label("No folder selected.")
         self.current_folder_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -662,7 +672,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.estimator_stack.addWidget(mean_page)
 
         layout.addWidget(self.estimator_stack)
-        self.estimator_combo.setCurrentText(MORPHOLOGICAL)
+        self.estimator_combo.setCurrentText(RANK)
         self.estimator_stack.setCurrentIndex(self.estimator_combo.currentIndex())
         # One conversion reference outside the estimator parameter pages.
         self.sample_time_label = self._make_status_label("")
@@ -1262,6 +1272,9 @@ class EventExtractorPyQtGraph(QWidget):
         """Wire the controls to their handlers."""
         self.btn_select_input.clicked.connect(self.on_select_input_clicked)
         self.btn_clear_files.clicked.connect(self.on_clear_files_clicked)
+        # Borrowing a neighbour's samples changes every baseline, so anything
+        # already prepared has to be estimated again.
+        self.join_traces_check.toggled.connect(self.on_baseline_changed)
         self.btn_get_increment.clicked.connect(self.on_get_increment_clicked)
         self.threshold_input.textChanged.connect(self.on_threshold_changed)
         self.time_increment_input.textChanged.connect(self.update_sample_readouts)
@@ -1501,6 +1514,7 @@ class EventExtractorPyQtGraph(QWidget):
             "dip tolerance",
             "event padding",
             "edge noise sigma",
+            "join traces",
         ]
         vals = [
             self.downsample_factor(),
@@ -1508,6 +1522,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.downsampled_window(self.dip_tolerance_input, odd=True),
             int(self.event_padding_input.text()),
             sigma,
+            self.join_traces_check.isChecked(),
         ]
         return EventRules(keys, vals)
 
@@ -2155,6 +2170,7 @@ class EventExtractorPyQtGraph(QWidget):
             if rules is not None:
                 rules = self.settings_with_filters(rules, filter_limits)
         self.events = list(event_manager.events.values())
+        self.join_events_between_traces()
         self.detected_traces = set(detected_traces)
         self.event_rules = dict(rules) if rules is not None else None
         self.detected_trace_names = {event.file for event in self.events}
@@ -2172,6 +2188,52 @@ class EventExtractorPyQtGraph(QWidget):
         self._set_event_controls_enabled(bool(self.events))
         self.update_trace_event_count()
         self.plot_current_event()
+
+    def join_events_between_traces(self):
+        """Join events left open where one file ends and the next begins.
+
+        Run over everything detected so far rather than the latest trace alone,
+        because the two halves of a split event arrive from separate runs, in
+        whatever order the traces were visited.
+        """
+        if not self.join_traces_check.isChecked() or self.traces_manager is None:
+            return 0
+        self.events, joins = join_open_events(self.events, self.traces_manager)
+        return joins
+
+    def _file_order(self):
+        """File names in the order they were loaded, for spanning lookups."""
+        if self.traces_manager is None:
+            return {}
+        return {trace.get_name(): index
+                for index, trace in enumerate(self.traces_manager)}
+
+    def _drop_events_joined_through(self, source_name):
+        """Discard joined events that run through a file being re-detected.
+
+        The half that came from `source_name` lives inside such an event, so
+        replacing that file's results would otherwise leave it stale. The files
+        it covered are marked undetected again so they are detected afresh.
+        """
+        order = self._file_order()
+        position = order.get(source_name)
+        if position is None:
+            return
+        kept, stale = [], set()
+        for event in self.events:
+            first = order.get(event.file)
+            last = order.get(event.continues_into) if event.continues_into else first
+            if first is not None and last is not None and first <= position <= last:
+                stale.update(name for name, index in order.items()
+                             if first <= index <= last)
+            else:
+                kept.append(event)
+        self.events = kept
+        for name in stale - {source_name}:
+            self.detected_trace_names.discard(name)
+            index = order.get(name)
+            if index is not None:
+                self.detected_traces.discard(index)
 
     def events_in_trace(self, trace):
         """The detected events that came from `trace`."""
@@ -2241,14 +2303,27 @@ class EventExtractorPyQtGraph(QWidget):
         self.update_current_event_highlight()
 
     def _event_span(self, event):
-        """The event's start/end times, retaining exact raw limits when available."""
+        """The event's start/end times, retaining exact raw limits when available.
+
+        An event joined across a file boundary carries on past the end of the
+        trace it started in, so the span is clipped to that trace: the plot can
+        only show the part of it that is on screen.
+        """
         if event.raw_coords is not None:
             start, end = event.raw_file_coords()
-            return start * event.time_increment_raw, end * event.time_increment_raw
-        return (
-            event.file_idx_start * event.time_increment_ds,
-            event.file_idx_end * event.time_increment_ds,
-        )
+            span = start * event.time_increment_raw, end * event.time_increment_raw
+        else:
+            span = (
+                event.file_idx_start * event.time_increment_ds,
+                event.file_idx_end * event.time_increment_ds,
+            )
+        if event.continues_into is None:
+            return span
+        trace = self.current_trace()
+        if trace is None or trace.get_name() != event.file:
+            return span
+        limit = (len(trace.get_data()) - 1) * event.time_increment_raw
+        return span[0], min(span[1], limit)
 
     def current_event_span(self):
         """Span of the displayed event, or None if it is not on the plotted trace."""
@@ -2841,11 +2916,13 @@ class EventExtractorPyQtGraph(QWidget):
         self.event_filters = limits
         if replace_existing:
             self.events = [event for event in self.events if event.file != source_name]
+            self._drop_events_joined_through(source_name)
             self.rejected_trace_names.discard(source_name)
         elif source_name in self.rejected_trace_names:
             for event in added:
                 event.rejection_reasons.add("trace")
         self.events.extend(added)
+        self.join_events_between_traces()
         self.detected_traces.add(trace_index)
         self.detected_trace_names.add(source_name)
         self.trace_detection_settings[source_name] = settings
@@ -3185,6 +3262,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.events = [
                 event for event in self.events if event.file != source_name
             ] + added
+            self.join_events_between_traces()
             self.detected_traces.add(index)
             self.detected_trace_names.add(source_name)
             self.rejected_trace_names.discard(source_name)

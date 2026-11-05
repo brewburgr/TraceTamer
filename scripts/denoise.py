@@ -30,12 +30,33 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction
 import scipy
-from scipy.signal import butter, bessel, lfilter
+from scipy.signal import butter, bessel, filtfilt
 
 
 import pyqtgraph as pg
 
 import pyqtgraph.exporters
+
+
+def apply_lowpass(b, a, trace):
+    """Low-pass `trace` with zero phase, filtering forwards and then back.
+
+    filtfilt rather than lfilter. A single causal pass starts the filter from
+    rest, so the opening samples of a trace climb up from zero and read as a
+    deep blockade -- detected as an event at the very start of every file --
+    and it delays the whole signal by the filter's group delay, which shifts
+    every event boundary downstream of it. Running back over the trace cancels
+    both. The cost is that the response is applied twice, so the roll-off is
+    twice as steep as the chosen order suggests and the -3 dB point sits a
+    little below the cutoff asked for.
+    """
+    trace = np.asarray(trace, dtype=float)
+    if trace.size < 2:
+        return trace.copy()
+    # filtfilt extends the ends before filtering, and cannot extend them by
+    # more than the trace holds.
+    padlen = min(3 * max(len(a), len(b)), trace.size - 1)
+    return filtfilt(b, a, trace, padlen=padlen)
 
 
 def available_filter_methods():
@@ -71,7 +92,7 @@ class TraceDenoiser:
             raise ValueError("Denoising order must be between 1 and 40.")
         designer = {"Bessel": bessel, "Butterworth": butter}[self.method]
         b, a = designer(self.order, cutoff, btype="low", analog=False, fs=sample_rate)
-        return lfilter(b, a, trace)
+        return apply_lowpass(b, a, trace)
 
 
 def stationary_wavelet_denoise(
@@ -522,7 +543,7 @@ class DenoisingDialog(QDialog):
                         threshold_mode=self.swt_threshold_dropdown.currentData(),
                     )
                 else:
-                    denoised = lfilter(b, a, arr)
+                    denoised = apply_lowpass(b, a, arr)
                 self.denoised_arr.append(denoised)
             except Exception as error:
                 self.warning(f"Trace unable to be denoised: {error}")

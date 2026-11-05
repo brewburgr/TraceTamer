@@ -13,7 +13,8 @@ class EventRules(dict):
                            "reject kickouts",
                            "kickout range",
                            "skip noisy traces",
-                           "noise limit"]
+                           "noise limit",
+                           "join traces"]
         self.defaults = {"dip tolerance": 11,
                          "event padding": 250,
                          "decimate factor": 10,
@@ -23,7 +24,8 @@ class EventRules(dict):
                          "reject kickouts": False,
                          "kickout range": 10.0,
                          "skip noisy traces": False,
-                         "noise limit": 0.02}
+                         "noise limit": 0.02,
+                         "join traces": True}
         # Kept beside the defaults so a new rule is documented where it is
         # defined, rather than only in whichever interface exposes it.
         self.descriptions = {
@@ -72,6 +74,14 @@ class EventRules(dict):
             "skip noisy traces":
                 "Flag all detected events in a trace whose baseline noise exceeds "
                 "the noise limit as rejected, keeping them for inspection.",
+            "join traces":
+                "Whether the files are consecutive parts of one recording. When "
+                "they are, each trace's baseline is estimated with its neighbours' "
+                "samples attached rather than with the trace mirrored back on "
+                "itself, and an event still under way at the end of one file is "
+                "joined to the one that opens the next. Turn it off for a set of "
+                "unrelated files, where neither is true and both would corrupt "
+                "the result.",
             "noise limit":
                 "Baseline noise, in nA, above which a trace's events are rejected. "
                 "Measured robustly (a scaled median absolute deviation) so that "
@@ -99,7 +109,9 @@ class Event:
                  lead_padding_raw: int = 0,
                  lead_padding_ds: int = 0,
                  reject: bool = False,
-                 raw_coords: tuple[int, int] | None = None) -> None:
+                 raw_coords: tuple[int, int] | None = None,
+                 open_at_start: bool = False,
+                 open_at_end: bool = False) -> None:
         self.name = name
         self.file = file
         self.raw = raw
@@ -118,6 +130,13 @@ class Event:
         # the start of the trace.
         self.lead_padding_raw = lead_padding_raw
         self.lead_padding_ds = lead_padding_ds
+        # Whether the signal had still not returned to baseline when the trace
+        # ran out, at either end: the event may carry on into the file next to
+        # this one. `continues_into` names that file once the two are joined.
+        self.open_at_start = open_at_start
+        self.open_at_end = open_at_end
+        self.continues_into: str | None = None
+        self.continuation_raw = 0
         # Keep causes separate so changing a filter cannot undo a manual rejection.
         self.rejection_reasons: set[str] = {"manual"} if reject else set()
 

@@ -5,7 +5,7 @@ import glob
 import numpy as np
 import pandas as pd
 from scipy.optimize import curve_fit
-from scipy.signal import butter, bessel, lfilter
+from scipy.signal import butter, bessel
 from nptdms import TdmsFile
 from collections import deque
 from contextlib import nullcontext

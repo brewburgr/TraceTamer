@@ -68,10 +68,15 @@ class EventExtractor:
         candidates=trace.threshold_points(self.rules['threshold'])
         fixed=fix_gaps(candidates, maxgap=int(self.rules['dip tolerance']))
         event_seeds=get_lims(fixed)
+        last_raw = len(trace.get_detection_data()) - 1
         for raw_start, raw_end in self._refined_event_bounds(trace, event_seeds):
             name = f"Event {len(event_manager)+1}"
             event=trace.extract_event(name, raw_start // factor, raw_end // factor,
                                       padding, raw_bounds=(raw_start, raw_end))
+            # The signal had not come back to baseline before the trace ran
+            # out, so the event may well carry on into the neighbouring file.
+            event.open_at_start = raw_start <= 0
+            event.open_at_end = raw_end >= last_raw
             event_manager.add_event(event)
             if self.rules['reject kickouts'] and self.is_kickout(event):
                 self.rejected_kickouts += 1
@@ -113,6 +118,8 @@ class EventExtractor:
         empty = np.empty(0)
         # An estimator need only provide estimate_baseline to be usable here,
         # so a plain callable object keeps working and simply gets no context.
+        if not self.rules['join traces']:
+            return empty, empty
         context = getattr(self.baseline_estimator, "context_samples", None)
         samples = context() if callable(context) else 0
         index = self.traces_manager.index_of(trace)
@@ -220,12 +227,89 @@ class EventExtractor:
         event_manager = EventManager()
         for trace in self.traces_manager:
             self.process_trace(trace, event_manager)
+        self.stitch_continuations(event_manager)
         return event_manager
 
+    def stitch_continuations(self, event_manager: EventManager) -> int:
+        """Join open events across the file set, when the rules allow it."""
+        if not self.rules['join traces']:
+            return 0
+        kept, joins = join_open_events(event_manager.events.values(), self.traces_manager)
+        event_manager.events = {event.name: event for event in kept}
+        return joins
 
     def finish(self) -> None:
         print("Finished!")
         pass
+
+def join_open_events(events, traces) -> tuple[list["Event"], int]:
+    """Join an event left open at a file's end to the one opening the next.
+
+    Returns the events that remain, in the order given, and how many joins were
+    made. Works from whatever events it is handed, so it can be run again as
+    more traces are detected: a pair completed later is joined then, and an
+    event already joined is no longer open where it was. An event running
+    through a whole file -- open at both of its ends -- chains across all three.
+
+    `traces` gives the file order, the files being consecutive parts of one
+    recording. One excluded from the analysis breaks the chain rather than
+    being stepped over, since the files either side of it are not adjacent.
+    """
+    events = list(events)
+    by_file: dict[str, list[Event]] = {}
+    for event in events:
+        by_file.setdefault(event.file, []).append(event)
+    absorbed: set[str] = set()
+    joins = 0
+    carry: Event | None = None
+    for trace in traces:
+        if not trace.include:
+            carry = None
+            continue
+        present = sorted(by_file.get(trace.get_name(), []),
+                         key=lambda event: event.raw_file_coords()[0])
+        opener = present[0] if present and present[0].open_at_start else None
+        closer = present[-1] if present and present[-1].open_at_end else None
+        joined = False
+        if carry is not None and opener is not None:
+            _join_events(carry, opener)
+            absorbed.add(opener.name)
+            joins += 1
+            joined = True
+        if joined and opener is closer:
+            continue  # still open at this file's end, so the carry lives on
+        if closer is not None and closer is not opener:
+            carry = closer
+        elif joined:
+            carry = None  # the joined event came to an end inside this file
+        else:
+            carry = closer
+    return [event for event in events if event.name not in absorbed], joins
+
+
+def _join_events(first: "Event", second: "Event") -> None:
+    """Extend `first` with `second`, which continues it in the next file.
+
+    `first` was left open at the end of its own trace, so its stored window
+    reaches that trace's last sample with no trailing padding, and `second`
+    starts at sample 0 of the next with none leading. The two windows are
+    therefore consecutive in time and simply concatenate. Coordinates stay in
+    the first file's frame, with its sample count added to `second`'s, so the
+    event goes on belonging to the file it started in.
+    """
+    raw_length = first.raw_coords[1] + 1
+    ds_length = first.file_idx_end + 1
+    for name in ("raw", "ds", "bsln_removed", "denoised", "denoised_ds"):
+        head, tail = getattr(first, name), getattr(second, name)
+        if head is not None and tail is not None:
+            setattr(first, name, np.concatenate((head, tail)))
+    first.raw_coords = (first.raw_coords[0], raw_length + second.raw_coords[1])
+    first.file_idx_end = ds_length + second.file_idx_end
+    first.continuation_raw += len(second.raw)
+    first.continues_into = second.file
+    first.open_at_end = second.open_at_end
+    first.rejection_reasons |= second.rejection_reasons
+
 
 # Exceptions
 class DataError(Exception):

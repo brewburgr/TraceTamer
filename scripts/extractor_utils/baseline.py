@@ -38,6 +38,18 @@ class BaselineEstimator:
             self.settings[key] = value
 
 class MorphologicalEstimator(BaselineEstimator):
+    """Baseline from a grey closing, which steps over events rather than
+    averaging across them.
+
+    Under review, and may be reworked or removed. The closing is a maximum of
+    minima, so on a noisy trace it settles above the signal rather than on it,
+    by an amount that grows with the kernel. Boundary refinement then looks for
+    a return to within a few multiples of the local noise of that baseline, and
+    for a wide kernel the offset can exceed the band it is looking in, so the
+    walk never finds its edge and runs to the end of the trace. The rank
+    estimator has no such bias and is the default.
+    """
+
     def __init__(self, kernel_size: int = 1000, smoothing: float | None = 5) -> None:
         super().__init__()
         self.settings["kernel_size"] = kernel_size
@@ -47,7 +59,10 @@ class MorphologicalEstimator(BaselineEstimator):
                 "Width, in downsampled samples, of the kernel of the closing morphological operation "
                 "causing the trace to close over the events. Must be comfortably wider than "
                 "the longest event, or the baseline will bend into it and that "
-                "event will be partly cancelled out.",
+                "event will be partly cancelled out. Note that this estimator is "
+                "under review and may be reworked or removed: the closing settles "
+                "above a noisy trace by an amount that grows with this kernel, "
+                "which can outrun the band boundary refinement looks in.",
             "smoothing":
                 "Gaussian blur applied to the baseline after the events have been "
                 "closed over, which removes the steps the closing leaves behind. "

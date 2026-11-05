@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from scipy.signal import bessel, butter, lfilter
+from scipy.signal import bessel, butter
 
 import denoise
 import tab0_pyqtgraph as tab0
@@ -45,7 +45,7 @@ def test_filters_apply_to_the_full_trace_before_baseline_and_preserve_raw(monkey
         if method in ("Bessel", "Butterworth"):
             designer = bessel if method == "Bessel" else butter
             b, a = designer(5, 50000, btype="low", analog=False, fs=1e6)
-            expected = lfilter(b, a, raw)
+            expected = denoise.apply_lowpass(b, a, raw)
         elif method:
             expected = denoise.stationary_wavelet_denoise(raw, level=4)
         else:
@@ -194,6 +194,9 @@ def test_denoised_automatic_detection_skips_excluded_files_and_releases_sources(
     for name in view.tdms_files:
         view.traces_manager.add_trace(Trace(None, name, loader=lambda _: raw.copy()))
     view.traces_manager[0].include = False
+    # The three files here hold the same samples rather than consecutive parts
+    # of one recording, so joining events between them does not apply.
+    view.join_traces_check.setChecked(False)
     view.denoising_combo.setCurrentText("Butterworth")
     monkeypatch.setattr(view, "warning", lambda msg: pytest.fail(msg))
     view.on_detect_all_traces_clicked()

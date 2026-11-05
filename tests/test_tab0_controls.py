@@ -160,7 +160,7 @@ def test_controls_keep_their_height_and_the_plots_take_the_rest(app, qtbot, proj
     assert view.file_list.height() == list_height
     assert view.file_list.verticalScrollBar().maximum() > 0
     view.file_list.clear()
-    assert view.estimator_combo.currentText() == tab0.MORPHOLOGICAL
+    assert view.estimator_combo.currentText() == tab0.RANK
     assert view.estimator_stack.currentIndex() == view.estimator_combo.currentIndex()
     assert view.reset_view_check.isChecked()
     assert view.stop_after_input.text() == ""

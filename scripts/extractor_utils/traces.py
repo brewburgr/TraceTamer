@@ -324,8 +324,8 @@ class TracesManager:
         """
         if samples <= 0:
             return np.empty(0), np.empty(0)
-        return (self._neighbour_edge(index - 1, "tail", samples),
-                self._neighbour_edge(index + 1, "head", samples))
+        return (self._gather(index - 1, -1, samples),
+                self._gather(index + 1, +1, samples))
 
     def cache_edges(self, index: int, samples: int) -> None:
         """Keep a trace's own head and tail while its samples are already to hand.
@@ -339,10 +339,29 @@ class TracesManager:
         for side in ("head", "tail"):
             self._edge_samples(index, side, samples)
 
-    def _neighbour_edge(self, index: int, side: str, samples: int) -> np.ndarray:
-        if not 0 <= index < len(self.traces) or not self.traces[index].include:
+    def _gather(self, index: int, step: int, samples: int) -> np.ndarray:
+        """Collect `samples` walking outwards from `index` in direction `step`.
+
+        More than one file deep where a neighbour is shorter than the context
+        asked for, which is ordinary with many small files. Stops at the end of
+        the set, or at an excluded file, beyond which nothing is adjacent to
+        the trace being prepared.
+        """
+        side = "tail" if step < 0 else "head"
+        pieces = []
+        needed = samples
+        while needed > 0 and 0 <= index < len(self.traces) and self.traces[index].include:
+            piece = self._edge_samples(index, side, needed)
+            if not piece.size:
+                break
+            pieces.append(piece)
+            needed -= piece.size
+            index += step
+        if not pieces:
             return np.empty(0)
-        return self._edge_samples(index, side, samples)
+        if step < 0:
+            pieces.reverse()
+        return np.concatenate(pieces)
 
     def _edge_samples(self, index: int, side: str, samples: int) -> np.ndarray:
         """`samples` raw values from one end of the trace at `index`.
