@@ -1,14 +1,14 @@
 import numpy as np
-from traces import (
+from .traces import (
     TracesManager,
     Trace,
     refine_edge_to_baseline,
     robust_noise_sigma,
 )
-from utils import decimate_no_transient
-from events import Event, EventRules, EventManager
-from baseline import BaselineEstimator
-from utils import fix_gaps, get_lims
+from .utils import decimate_no_transient
+from .events import Event, EventRules, EventManager
+from .baseline import BaselineEstimator
+from .utils import fix_gaps, get_lims
 from typing import Any
 
 class EventExtractor:

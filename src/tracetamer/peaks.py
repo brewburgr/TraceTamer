@@ -3,7 +3,7 @@ import inspect
 import copy
 import numpy as np
 import pandas as pd
-import misc
+from . import misc
 from matplotlib import cm
 
 PEAK_FIT_SUFFIX = "_fits"

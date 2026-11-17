@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 from PyQt6.QtCore import QThread
 
-import tab2_pyqtgraph
-from tab2_pyqtgraph import EmbeddingWorker, TraceVisualizerPyQtGraph
+from tracetamer import tab2_pyqtgraph
+from tracetamer.tab2_pyqtgraph import EmbeddingWorker, TraceVisualizerPyQtGraph
 
 
 def test_legacy_hdf_initializes_current_tab2(app, legacy_hdf_path):

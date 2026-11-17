@@ -25,8 +25,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QAction
 from PyQt6.QtCore import Qt
 import time
-import misc
-import peaks
+from . import misc
+from . import peaks
 
 import pyqtgraph as pg
 import pyqtgraph.exporters

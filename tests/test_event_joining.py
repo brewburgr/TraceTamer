@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from events import EventManager, EventRules
-from event_detection import EventExtractor
-from traces import Trace, TracesManager
+from tracetamer.extractor_utils.events import EventManager, EventRules
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.traces import Trace, TracesManager
 
 
 def controlled_refinement(monkeypatch, seeds, refined, *, factor=1, window=11):

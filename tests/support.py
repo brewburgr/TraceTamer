@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from events import Event, EventManager
-from traces import Trace, TracesManager
+from tracetamer.extractor_utils.events import Event, EventManager
+from tracetamer.extractor_utils.traces import Trace, TracesManager
 
 
 def make_event(name, source, start=10, length=20, amplitude=1, increment=1e-6):

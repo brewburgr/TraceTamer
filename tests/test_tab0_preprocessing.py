@@ -6,13 +6,13 @@ import numpy as np
 import pytest
 from scipy.signal import bessel, butter
 
-import denoise
-import tab0_pyqtgraph as tab0
-from baseline import MeanEstimator, RankEstimator
-from event_detection import EventExtractor
-from events import EventRules
-from traces import Trace, TracesManager
-from utils import decimate_no_transient
+from tracetamer import denoise
+from tracetamer import tab0_pyqtgraph as tab0
+from tracetamer.extractor_utils.baseline import MeanEstimator, RankEstimator
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.events import EventRules
+from tracetamer.extractor_utils.traces import Trace, TracesManager
+from tracetamer.extractor_utils.utils import decimate_no_transient
 
 
 def recording():

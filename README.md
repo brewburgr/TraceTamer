@@ -16,31 +16,50 @@ Should an override still be needed, Qt reads `QT_SCALE_FACTOR` from the
 environment, so it can be set for a single launch without editing the source:
 
 ```powershell
-$env:QT_SCALE_FACTOR = "0.8"; python main.py
+$env:QT_SCALE_FACTOR = "0.8"; tracetamer
 ```
 
 ## Installation and launch
 
-Run the following from the folder containing `main.py`. A dedicated Python
-environment is recommended. Use standard 64-bit Python 3.14 on Windows
-(the dependency upgrade targets Python 3.14.8). Other operating systems and
-free-threaded Python builds have not been validated here.
+TraceTamer installs as a Python package and provides a `tracetamer` command.
+A dedicated environment is recommended. Use standard 64-bit Python 3.14;
+other versions and free-threaded builds have not been validated here.
 
 ```powershell
 py -3.14 -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python main.py
+python -m pip install tracetamer
+tracetamer
+```
+
+`python -m tracetamer` starts it as well, which is useful when the scripts
+directory of the environment is not on the PATH.
+
+To work on the source instead, install the checkout in editable mode. The
+test dependencies come with the `dev` extra, and `requirements.txt` pins the
+exact versions used for development:
+
+```powershell
+py -3.14 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
+pytest
+```
+
+The analysis layer carries no dependency on the interface, so it can be used
+on its own from a script or a notebook:
+
+```python
+from tracetamer.extractor_utils.traces import traces_manager_from_filelist
+from tracetamer.extractor_utils.event_detection import EventExtractor
 ```
 
 The application uses PyQt6 and PyQtGraph. Scientific dependencies include NumPy,
-SciPy, pandas, PyTables and scikit-learn. `requirements.txt` also includes
-PyWavelets, TDMS/ABF readers and the test dependencies. Isomap replaces PHATE in
-the standard installation because the old PHATE dependencies do not support
-this stack. See [DEPENDENCY_UPGRADE.md](DEPENDENCY_UPGRADE.md) for versions and
-compatibility findings. This checkout is launched
-from source; it does not currently provide a packaged installer or a
-`pip install tracetamer` command.
+SciPy, pandas, PyTables and scikit-learn. PyWavelets and the TDMS and ABF
+readers are installed as well. Isomap replaces PHATE in the standard
+installation because the old PHATE dependencies do not support this stack;
+PHATE remains available through the `phate` extra
+(`pip install "tracetamer[phate]"`) where its dependencies can be satisfied.
 
 ## First analysis
 

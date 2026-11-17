@@ -1,12 +1,12 @@
-from utils import get_data, decimate_no_transient, get_experiment_time_offset
+from .utils import get_data, decimate_no_transient, get_experiment_time_offset
 import numpy as np
 from collections import OrderedDict
 from math import ceil
 from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
-from events import Event
+from .events import Event
 # Import-safe: reading this module never imports the optional pyabf.
-from abf_reader import trace_sources
+from .abf_reader import trace_sources
 
 class TraceIterator:
     def __init__(self, trace: np.ndarray, start_sample: int = 0, end_sample: int | None = None) -> None:

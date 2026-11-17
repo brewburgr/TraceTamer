@@ -2,8 +2,8 @@
 
 import numpy as np
 
-import tab0_pyqtgraph as tab0
-from traces import Trace, TracesManager
+from tracetamer import tab0_pyqtgraph as tab0
+from tracetamer.extractor_utils.traces import Trace, TracesManager
 
 
 def test_raw_defaults_preserve_previous_detector_settings(app):

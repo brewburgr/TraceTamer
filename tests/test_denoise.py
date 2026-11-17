@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import tables as tb
 
-import denoise
+from tracetamer import denoise
 
 
 def test_filter_methods_fall_back_when_pywavelets_is_unavailable(monkeypatch):

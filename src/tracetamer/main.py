@@ -27,18 +27,18 @@ import pandas as pd
 
 # Import tab implementations:
 # import tab1_load_preprocess
-import tab0_pyqtgraph
-import tab1_pyqtgraph
+from . import tab0_pyqtgraph
+from . import tab1_pyqtgraph
 
 # Import both visualization options (matplotlib and pyqtgraph)
 # import tab2_2Dvisualization
-import tab2_pyqtgraph
-import tab3_pyqtgraph
+from . import tab2_pyqtgraph
+from . import tab3_pyqtgraph
 
 # import tab3_classvisualizer
-import tab4_singletrace
-import peaks
-from hdf_saving import staged_hdf_save
+from . import tab4_singletrace
+from . import peaks
+from .hdf_saving import staged_hdf_save
 
 
 class App(QMainWindow):
@@ -967,9 +967,18 @@ def suppress_qt_warnings(msg_type, context, message):
 
 QtCore.qInstallMessageHandler(suppress_qt_warnings)
 
+def main(argv=None):
+    """Start the interface. The ``tracetamer`` command calls this.
+
+    Returns the process exit status rather than calling sys.exit, so that it
+    can also be called from a script or a test without ending the interpreter.
+    """
+    app = QApplication(argv if argv is not None else sys.argv)
+    window = App()
+    window.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+    window.setFocus()
+    return app.exec()
+
+
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    ex = App()
-    ex.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
-    ex.setFocus()
-    sys.exit(app.exec())
+    sys.exit(main())

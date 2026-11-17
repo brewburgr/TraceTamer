@@ -5,11 +5,11 @@ import pytest
 import tables as tb
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
-from events import EventRules, EventManager
-from event_detection import EventExtractor
-from traces import Trace, TracesManager, walk_edge_to_threshold
-from utils import fix_gaps, get_lims
-from tab1_pyqtgraph import PreprocessingDialog, THRESHOLD_PARAMETER_KEYS
+from tracetamer.extractor_utils.events import EventRules, EventManager
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.traces import Trace, TracesManager, walk_edge_to_threshold
+from tracetamer.extractor_utils.utils import fix_gaps, get_lims
+from tracetamer.tab1_pyqtgraph import PreprocessingDialog, THRESHOLD_PARAMETER_KEYS
 
 
 def raw_detection(sigma=2.0, factor=10):
@@ -435,6 +435,6 @@ def test_loading_new_traces_clears_incoming_tab0_limits(preprocessing_view, monk
     view = preprocessing_view
     path = tmp_path / "new.npy"
     np.save(path, np.zeros((2, 100)))
-    monkeypatch.setattr("tab1_pyqtgraph.QFileDialog.getOpenFileName", lambda *args: (str(path), ""))
+    monkeypatch.setattr("tracetamer.tab1_pyqtgraph.QFileDialog.getOpenFileName", lambda *args: (str(path), ""))
     view.on_load_data_numpy_clicked()
     assert view.tab0_event_bounds is None

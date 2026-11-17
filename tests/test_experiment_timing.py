@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 from nptdms import ChannelObject, TdmsWriter
 
-from events import EventManager, EventRules
-from event_detection import EventExtractor
-from traces import Trace, TracesManager, traces_manager_from_filelist
-from utils import get_data, get_experiment_time_offset
+from tracetamer.extractor_utils.events import EventManager, EventRules
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.traces import Trace, TracesManager, traces_manager_from_filelist
+from tracetamer.extractor_utils.utils import get_data, get_experiment_time_offset
 from support import make_event, navigation_setup, mock_detection
 
 

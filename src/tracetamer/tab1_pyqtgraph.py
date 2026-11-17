@@ -35,12 +35,12 @@ from PyQt6.QtCore import Qt, QEventLoop
 import pyqtgraph as pg
 import warnings
 
-import denoise
-import misc
-from hdf_saving import (
+from . import denoise
+from . import misc
+from .hdf_saving import (
     staged_hdf_save, encode_settings, decode_settings, global_detection_settings,
 )
-from traces import refine_edge_to_baseline, walk_edge_to_threshold
+from .extractor_utils.traces import refine_edge_to_baseline, walk_edge_to_threshold
 
 BOUNDARY_METHODS = [
     ("Length-based event limit detection", "Duration length"),

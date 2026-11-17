@@ -7,13 +7,13 @@ import tables as tb
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QGroupBox, QPushButton
 
-import abf_reader
-import tab0_pyqtgraph as tab0
-import main
-from events import Event, EventManager, EventRules
-from event_detection import EventExtractor
-from baseline import MorphologicalEstimator
-from traces import Trace, TracesManager, traces_manager_from_filelist
+from tracetamer.extractor_utils import abf_reader
+from tracetamer import tab0_pyqtgraph as tab0
+from tracetamer import main
+from tracetamer.extractor_utils.events import Event, EventManager, EventRules
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.baseline import MorphologicalEstimator
+from tracetamer.extractor_utils.traces import Trace, TracesManager, traces_manager_from_filelist
 from support import make_event, padded_event, navigation_setup, mock_detection
 
 

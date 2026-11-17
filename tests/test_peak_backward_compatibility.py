@@ -6,9 +6,9 @@ import pytest
 import tables as tb
 from PyQt6.QtWidgets import QWidget
 
-import peaks
-from tab3_pyqtgraph import ClassVisualizer
-from tab4_singletrace import SingleEventViewer
+from tracetamer import peaks
+from tracetamer.tab3_pyqtgraph import ClassVisualizer
+from tracetamer.tab4_singletrace import SingleEventViewer
 
 
 class RecordingAxes:

@@ -1,6 +1,5 @@
 import hashlib
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -11,10 +10,8 @@ PROJECT_ROOT = TESTS_DIR.parent
 TESTDATA_DIR = TESTS_DIR / "testdata"
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
-from main import App
+from tracetamer.main import App
 
 
 def _file_digest(path):
