@@ -14,9 +14,8 @@ license-files = ["LICENSE"]
 requires-python = ">=3.14"
 authors = [
     { name = "Simon Brauburger" },
-    # TODO: replace these GitHub handles with the names you want published.
-    { name = "maxearle" },
-    { name = "Jamiewhbee" },
+    { name = "Max K. Earle" },
+    { name = "James Barrett" },
 ]
 maintainers = [
     { name = "Simon Brauburger", email = "sb2551@cam.ac.uk" },
