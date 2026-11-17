@@ -57,6 +57,16 @@ def available_embedding_methods():
     return methods
 
 
+# Stack reserved for the worker threads below, matching what CPython asks for
+# its own threads. QThread instead takes the platform default, which is 512 KB
+# on macOS and 1 MB on Windows, and numba's LLVM back end needs more than that
+# to compile UMAP's kernels the first time one runs: it walks off the end of
+# the stack and the process dies on the guard page, with no Python traceback.
+# The reservation is address space, committed only as it is used, so asking for
+# it costs nothing when the estimator does not compile anything.
+WORKER_STACK_BYTES = 16 * 1024 * 1024
+
+
 class EmbeddingWorker(QObject):
     """Run an estimator outside the GUI thread and allow its result to be ignored."""
 
@@ -2290,6 +2300,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             "delete_empty": self.clustering_reuse_empty_check.isChecked(),
         }
         self.clustering_thread = QThread(self)
+        self.clustering_thread.setStackSize(WORKER_STACK_BYTES)
         clustering_input = coordinates[included].copy()
         if self.clustering_normalize_check.isChecked():
             clustering_input = normalize_clustering_coordinates(clustering_input)
@@ -2820,6 +2831,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.progress_dialog.setAutoReset(False)
 
         self.embedding_thread = QThread(self)
+        self.embedding_thread.setStackSize(WORKER_STACK_BYTES)
         self.embedding_worker = EmbeddingWorker(estimator, embedding_input)
         self.embedding_worker.moveToThread(self.embedding_thread)
         self.pending_embedding = (

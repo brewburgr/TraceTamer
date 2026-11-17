@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,6 +9,107 @@ from PyQt6.QtCore import QThread
 
 from tracetamer import tab2_pyqtgraph
 from tracetamer.tab2_pyqtgraph import EmbeddingWorker, TraceVisualizerPyQtGraph
+
+
+def _thread_stack_bytes():
+    """The stack the calling thread actually has, straight from pthreads."""
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("pthread") or "libc.dylib")
+    libc.pthread_get_stacksize_np.restype = ctypes.c_size_t
+    libc.pthread_self.restype = ctypes.c_void_p
+    return libc.pthread_get_stacksize_np(ctypes.c_void_p(libc.pthread_self()))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("darwin"),
+                    reason="pthread_get_stacksize_np is a macOS call")
+def test_worker_threads_get_a_stack_the_jit_can_compile_on(qtbot):
+    """A QThread's own default is far too small for numba to compile in.
+
+    CPython asks for 16 MB for its threads; QThread takes the platform
+    default, 512 KB on macOS and 1 MB on Windows. The first UMAP run compiles
+    its kernels through numba's LLVM back end, which needs more than that and
+    walks off the end of the stack -- killing the process on the guard page,
+    with no exception to catch. Nothing here can assert against a crash, so
+    assert the condition that prevents it.
+    """
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    class Probe(QObject):
+        measured = pyqtSignal(int)
+
+        def run(self):
+            self.measured.emit(_thread_stack_bytes())
+
+    def stack_of(thread):
+        probe = Probe()
+        probe.moveToThread(thread)
+        seen = []
+        thread.started.connect(probe.run)
+        probe.measured.connect(seen.append)
+        probe.measured.connect(thread.quit)
+        thread.start()
+        qtbot.waitUntil(lambda: bool(seen), timeout=10000)
+        thread.wait()
+        return seen[0]
+
+    bare = QThread()
+    assert bare.stackSize() == 0, "a plain QThread asks for the platform default"
+    assert stack_of(bare) < 2 * 1024 * 1024, (
+        "precondition: the default really is too small to compile in"
+    )
+
+    sized = QThread()
+    sized.setStackSize(tab2_pyqtgraph.WORKER_STACK_BYTES)
+    assert stack_of(sized) >= tab2_pyqtgraph.WORKER_STACK_BYTES
+
+
+def test_embedding_thread_reserves_that_stack_before_it_starts(app, legacy_hdf_path, qtbot,
+                                                               monkeypatch):
+    """The thread that runs UMAP is the one that has to carry the compiler."""
+    app.hdf_filepath = str(legacy_hdf_path)
+    app.init_tab2()
+    panel = app.plot2
+    panel.embedding_method_combo.setCurrentText("UMAP")
+    panel.embedding_parameter_boxes[0].setText("5")
+    panel.selected_only_check.setChecked(False)
+    panel.traces = np.random.default_rng(0).normal(size=(len(panel.metadata_df), 12))
+    warnings = []
+    monkeypatch.setattr(panel, "warning", warnings.append)
+
+    panel.run_embedding()
+    assert warnings == []
+    assert panel.embedding_thread.stackSize() == tab2_pyqtgraph.WORKER_STACK_BYTES
+    qtbot.waitUntil(lambda: not panel.embedding_is_running(), timeout=180000)
+    panel.discard_current_embedding()
+
+
+def test_clustering_thread_reserves_that_stack_too(app, legacy_hdf_path, qtbot, monkeypatch):
+    """Clustering takes whichever estimator is chosen, so it needs it as well.
+
+    Only the step that writes the categories back is stubbed out, because the
+    analysis file this fixture points at is checked in. Letting the rest of
+    `clustering_finished` run matters: it is what shuts the thread down, and a
+    QThread still running when its parent is destroyed aborts the process.
+    """
+    app.hdf_filepath = str(legacy_hdf_path)
+    app.init_tab2()
+    panel = app.plot2
+    rows = len(panel.metadata_df)
+    panel.dataset_lowdim1 = np.random.default_rng(1).normal(size=rows)
+    panel.dataset_lowdim2 = np.random.default_rng(2).normal(size=rows)
+    warnings = []
+    monkeypatch.setattr(panel, "warning", warnings.append)
+    applied = []
+    monkeypatch.setattr(panel, "apply_clustering_result", applied.append)
+
+    panel.run_clustering()
+    if warnings:
+        pytest.skip(f"clustering unavailable in this fixture: {warnings[0]}")
+    assert panel.clustering_thread.stackSize() == tab2_pyqtgraph.WORKER_STACK_BYTES
+    qtbot.waitUntil(lambda: not panel.clustering_is_running(), timeout=60000)
+    assert applied, "the worker should have produced labels"
 
 
 def test_legacy_hdf_initializes_current_tab2(app, legacy_hdf_path):
