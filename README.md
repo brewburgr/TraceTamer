@@ -242,6 +242,17 @@ tests/                       regression suite
 `requirements.txt` pins the exact development set; `pyproject.toml` carries the
 wider ranges an install resolves against.
 
+### Releases
+
+CI runs the suite on Linux, macOS and Windows and builds the distributions on
+every push and pull request.
+
+To publish: bump `__version__` in `src/tracetamer/__init__.py`, tag the commit
+`vX.Y.Z` and push the tag. The release workflow checks the tag against
+`__version__`, builds, and uploads to PyPI through a trusted publisher once the
+`pypi` environment is approved — no API tokens are stored. Running the workflow
+by hand publishes to TestPyPI instead, for a rehearsal.
+
 ## Troubleshooting
 
 **The interface is too large or too small.** It sizes itself from the system
