@@ -1,3 +1,21 @@
+# TraceTamer: extract and analyse events from solid-state nanopore current traces.
+# Copyright (C) 2024-2026 Simon Brauburger, Max K. Earle, James Barrett
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option) any
+# later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+# details.
+#
+# You should have received a copy of the GNU Affero General Public License along
+# with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 """Tab 0: extract events from raw TDMS/ABF traces before loading them in Tab 1."""
 
 import os
@@ -36,29 +54,20 @@ from PyQt6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-# The extractor_utils modules import each other by bare module name
-# (``from utils import ...``), so the directory itself has to be importable
-# rather than being treated as a package.
-_EXTRACTOR_UTILS_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "extractor_utils"
-)
-if _EXTRACTOR_UTILS_DIR not in sys.path:
-    sys.path.insert(0, _EXTRACTOR_UTILS_DIR)
-
-from baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
-from event_detection import EventExtractor, join_open_events
-from events import EventManager, EventRules
-from traces import Trace, traces_manager_from_filelist
-from abf_reader import (
+from .extractor_utils.baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
+from .extractor_utils.event_detection import EventExtractor, join_open_events
+from .extractor_utils.events import EventManager, EventRules
+from .extractor_utils.traces import Trace, traces_manager_from_filelist
+from .extractor_utils.abf_reader import (
     abf_available,
     abf_current_channels,
     open_abf,
     trace_sources,
 )
-from denoise import TraceDenoiser, available_filter_methods
-from utils import select_tdms_channel
+from .denoise import TraceDenoiser, available_filter_methods
+from .extractor_utils.utils import select_tdms_channel
 
-from flow_layout import FlowLayout
+from .flow_layout import FlowLayout
 
 # Seed the parameter fields from the extractor's own defaults so the GUI and
 # the extraction API cannot drift apart.

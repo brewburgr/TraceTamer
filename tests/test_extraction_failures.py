@@ -2,10 +2,10 @@
 
 import numpy as np
 import pytest
-import tab0_pyqtgraph as tab0
+from tracetamer import tab0_pyqtgraph as tab0
 
-from events import EventManager
-from traces import Trace
+from tracetamer.extractor_utils.events import EventManager
+from tracetamer.extractor_utils.traces import Trace
 from support import make_event, navigation_setup, mock_detection
 
 

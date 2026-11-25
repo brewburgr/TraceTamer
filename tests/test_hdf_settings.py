@@ -5,7 +5,7 @@ import h5py
 import numpy as np
 import tables as tb
 
-from hdf_saving import decode_settings, encode_settings
+from tracetamer.hdf_saving import decode_settings, encode_settings
 
 
 def test_settings_are_plain_json_in_external_hdf_reader(app, tmp_path):

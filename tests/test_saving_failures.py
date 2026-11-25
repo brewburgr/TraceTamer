@@ -9,10 +9,10 @@ import pytest
 import tables as tb
 from PyQt6.QtGui import QCloseEvent
 
-import hdf_saving
-import main
-import peaks
-from tab4_singletrace import SingleEventViewer
+from tracetamer import hdf_saving
+from tracetamer import main
+from tracetamer import peaks
+from tracetamer.tab4_singletrace import SingleEventViewer
 
 
 def assert_no_working_files(folder):

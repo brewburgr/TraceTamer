@@ -1,3 +1,21 @@
+# TraceTamer: extract and analyse events from solid-state nanopore current traces.
+# Copyright (C) 2024-2026 Simon Brauburger, Max K. Earle, James Barrett
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option) any
+# later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+# details.
+#
+# You should have received a copy of the GNU Affero General Public License along
+# with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 import sys
 import os
 import re
@@ -35,12 +53,12 @@ from PyQt6.QtCore import Qt, QEventLoop
 import pyqtgraph as pg
 import warnings
 
-import denoise
-import misc
-from hdf_saving import (
+from . import denoise
+from . import misc
+from .hdf_saving import (
     staged_hdf_save, encode_settings, decode_settings, global_detection_settings,
 )
-from traces import refine_edge_to_baseline, walk_edge_to_threshold
+from .extractor_utils.traces import refine_edge_to_baseline, walk_edge_to_threshold
 
 BOUNDARY_METHODS = [
     ("Length-based event limit detection", "Duration length"),

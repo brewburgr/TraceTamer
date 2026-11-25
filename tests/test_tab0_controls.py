@@ -7,9 +7,9 @@ from PyQt6.QtGui import QFont, QFontMetrics
 from PyQt6.QtWidgets import (QGroupBox, QLineEdit, QSplitter, QVBoxLayout,
                              QWidget)
 from support import make_event, navigation_setup, mock_detection
-import tab0_pyqtgraph as tab0
+from tracetamer import tab0_pyqtgraph as tab0
 import pyqtgraph as pg
-from tab1_pyqtgraph import PreprocessingDialog
+from tracetamer.tab1_pyqtgraph import PreprocessingDialog
 
 
 @pytest.mark.parametrize("point_size", [9, 13, 15])

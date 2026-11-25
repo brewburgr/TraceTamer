@@ -1,18 +1,15 @@
 # TraceTamer test suite
 
-Run the suite from the `tests` directory:
+Run the suite from the repository root, with the package installed in
+editable mode so the tests import it the way an installed copy would:
 
 ```powershell
-cd tests
+python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-From the repository root, pass the directory so pytest discovers
-`tests/pytest.ini`:
-
-```powershell
-python -m pytest -q tests
-```
+pytest reads its settings from `[tool.pytest.ini_options]` in
+`pyproject.toml`, so no arguments are needed to discover the tests.
 
 The suite is split by subsystem:
 

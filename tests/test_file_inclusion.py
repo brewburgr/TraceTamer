@@ -4,9 +4,9 @@ import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
 
-import tab0_pyqtgraph as tab0
+from tracetamer import tab0_pyqtgraph as tab0
 from support import make_event, padded_event, navigation_setup, mock_detection
-from traces import Trace, TracesManager
+from tracetamer.extractor_utils.traces import Trace, TracesManager
 
 
 @pytest.fixture

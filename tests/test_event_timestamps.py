@@ -8,7 +8,7 @@ import pytest
 import tables as tb
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
-import tab1_pyqtgraph as tab1
+from tracetamer import tab1_pyqtgraph as tab1
 from support import navigation_setup, padded_event
 
 

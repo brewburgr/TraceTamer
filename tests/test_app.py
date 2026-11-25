@@ -3,7 +3,7 @@ from datetime import datetime
 import pandas as pd
 import tables as tb
 
-import main
+from tracetamer import main
 
 
 def test_application_starts_with_current_controls(app):

@@ -1,196 +1,188 @@
 # TraceTamer
 
-TraceTamer is a desktop application for solid-state nanopore event analysis.
-It unifies current trace inspection, event extraction, event classification
-and peak analysis into a single program. All data and metadata is stored in a single, easily portable HDF5 file.
+Extract and analyse events from solid-state nanopore current traces.
 
-## Common issues
-### Interface too large/small
-The interface sizes itself from the system font and the display scaling the
-operating system reports, so it should fit the screen on any machine. The
-panels of controls wrap onto further rows as the window narrows, rather than
-running off the edge, and the settings that are configured once rather than
-used live in their own windows reached from the Settings panel.
+TraceTamer takes raw TDMS or ABF recordings through event extraction,
+classification and peak analysis, and stores everything — data, metadata and
+analysis state — in a single portable HDF5 file.
 
-Should an override still be needed, Qt reads `QT_SCALE_FACTOR` from the
-environment, so it can be set for a single launch without editing the source:
+## Install
 
-```powershell
-$env:QT_SCALE_FACTOR = "0.8"; python main.py
+Requires 64-bit CPython 3.14; pip refuses other versions. Python 3.15 is not
+usable yet, because h5py, numexpr and ndindex publish no 3.15 wheels for any
+platform. Free-threaded builds are untested.
+
+```bash
+python -m pip install tracetamer
+tracetamer
 ```
 
-## Installation and launch
+`python -m tracetamer` starts it too, which helps when the environment's
+scripts directory is not on PATH.
 
-Run the following from the folder containing `main.py`. A dedicated Python
-environment is recommended. Use standard 64-bit Python 3.14 on Windows
-(the dependency upgrade targets Python 3.14.8). Other operating systems and
-free-threaded Python builds have not been validated here.
+| Extra | Adds |
+| --- | --- |
+| `tracetamer[phate]` | PHATE as a 2D representation method |
+| `tracetamer[dev]` | pytest, pytest-qt, pytest-timeout |
 
-```powershell
-py -3.14 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python main.py
+## A first analysis
+
+1. **Tab 0** — load recordings, check the sampling interval and units, pick a
+   baseline estimator and threshold, then detect events.
+2. Review events, reject individually or by property filter, and send the
+   accepted ones to Tab 1.
+3. **Tab 1** — confirm the sample rate, open **Refine event limits and create
+   HDF5**, trial a limit-detection algorithm on single events.
+4. Optionally add event timestamps, then **Process events and Create HDF5**.
+   Keep the application open until saving finishes.
+5. **Tabs 2–4** — build representations and assign categories, review
+   categories and peaks, inspect individual events.
+
+**Load HDF** reopens an analysis; **Save HDF** opens a Save As dialog. Metadata
+is also saved when leaving an analysis tab.
+
+## Keyboard shortcuts
+
+In Tab 0, while reviewing events:
+
+| Key | Action |
+| --- | --- |
+| `q` / `e` | Previous / next trace |
+| `←` / `→` | Previous / next event |
+| `a` | Accept event, go to next |
+| `r` | Reject event, go to next |
+| `f` | Reject whole trace, go to next trace |
+
+In Tab 2, `F` cycles the interaction mode — navigation, multi-event
+selection, single-event selection. `T` does the same, kept for compatibility.
+
+## Scripted use
+
+The analysis layer has no dependency on the interface, so detection can be run
+from a script or notebook:
+
+```python
+from tracetamer.extractor_utils.traces import traces_manager_from_filelist
+from tracetamer.extractor_utils.events import EventRules
+from tracetamer.extractor_utils.baseline import RankEstimator
+from tracetamer.extractor_utils.event_detection import EventExtractor
+
+traces = traces_manager_from_filelist(["recording_001.tdms", "recording_002.tdms"])
+for trace in traces:
+    trace.set_time_increment(1e-6)          # seconds per sample
+
+rules = EventRules(
+    ["threshold", "decimate factor", "event padding"],
+    [-0.1, 10, 250],                        # nA, downsampling, raw samples
+)
+extractor = EventExtractor(traces, rules, RankEstimator(kernel_size=1000))
+found = extractor.process_all_traces()
+
+for event in found.events.values():
+    values = event.filter_values()
+    print(event.name, event.file, values["duration"], values["peak_current"])
 ```
 
-The application uses PyQt6 and PyQtGraph. Scientific dependencies include NumPy,
-SciPy, pandas, PyTables and scikit-learn. `requirements.txt` also includes
-PyWavelets, TDMS/ABF readers and the test dependencies. Isomap replaces PHATE in
-the standard installation because the old PHATE dependencies do not support
-this stack. See [DEPENDENCY_UPGRADE.md](DEPENDENCY_UPGRADE.md) for versions and
-compatibility findings. This checkout is launched
-from source; it does not currently provide a packaged installer or a
-`pip install tracetamer` command.
+`traces_manager_from_filelist` accepts `.tdms` and `.abf` paths alike. A
+single-sweep ABF becomes one trace; a multi-sweep ABF becomes one per sweep,
+because its sweeps are not continuous in time.
 
-## First analysis
+## The tabs
 
-1. Open **Event extraction** (Tab 0), select recordings, and check the loaded
-   signal, sampling interval and signal units.
-2. Inspect a recording, choose a baseline estimator and detection parameters,
-   and detect events. Review the results and adjust the settings as needed.
-3. Send the accepted events to Tab 1. Alternatively, load already extracted
-   events directly in Tab 1.
-4. In Tab 1, check the sample rate and open **Refine event limits and create
-   HDF5**. Trial an event-limit detection algorithm on individual events.
-5. Optionally choose **Load/create event timestamps**, then **Process events
-   and Create HDF5**. Keep the application open until saving finishes.
-6. Use Tab 2 for representations and category assignments, Tab 3 for category
-   review and peak analysis, and Tab 4 for individual event inspection.
+### Tab 0 — Event extraction
 
-Use **Load HDF** to reopen an analysis. **Save HDF** opens a Save As dialog;
-metadata is also saved when leaving analysis tabs. Closing an analysis offers
-the choice to save, discard changes or cancel closing.
+Loads full TDMS recordings and ABF sweeps. TDMS loading takes the channel with
+the most samples across all groups; ABF loading takes a channel labelled with
+current units, asking when several qualify.
 
-## The five tabs
+- **Baselines:** percentile/median (default), mean, morphological. The window
+  must exceed the longest event — for the median, by more than twice, or the
+  baseline follows the event down instead of stepping over it. The
+  morphological estimator is under review and may be reworked or removed.
+- **Detection** thresholds the baseline-corrected downsampled signal, then
+  refines each edge against the detection baseline at raw resolution. Padding
+  is in raw samples; the joining window is in downsampled samples.
+- **Joining events between traces** (Input files panel) treats the loaded files
+  as consecutive parts of one recording. Each trace's baseline is then
+  estimated with its neighbours' samples attached, and an event still running
+  at the end of one file is joined to the one that opens the next. Turn it off
+  for a set of unrelated files.
+- **Automatic extraction** runs from the next file, optionally with plotting.
+  Pausing allows detection, baseline and filter settings to be edited; resuming
+  rebuilds the extractor for the remaining files and time allowance. Time spent
+  paused does not count against that allowance.
 
-### Tab 0: Event extraction
+Rejected events stay browsable; only accepted events go to Tab 1.
 
-- Inspect full TDMS recordings or ABF recording sweeps. TDMS loading selects the
-  channel with the most samples across all groups. ABF loading uses a channel
-  labelled with current units and offers a choice when several are available.
-- Estimate the baseline using morphological, percentile/median or mean methods.
-  Morphological is the default. The baseline window must suit the event lengths:
-  a window that is too short can follow a long event and reduce its apparent depth.
-- Detect threshold crossings, refine event edges against the detection baseline,
-  and join neighbouring events according to the joining window.
-- Review events individually, reject events manually, or apply property filters.
-  Rejected events remain browsable; only accepted events are sent to Tab 1.
-- Run automatic extraction from the next file, optionally with plotting.
-  **Show baseline**, **Show events** and **Reset view on change** control the view.
+### Tab 1 — Histograms, HDF5 creation
 
-Pause automatic extraction to edit detection, baseline and filtering settings.
-Resuming rebuilds the extractor for the remaining files and time allowance;
-time spent paused does not consume that allowance. Filters remain available
-after pausing or stopping.
+Accepts events from Tab 0, event TDMS files, compatible HDF input, or NumPy
+collections (`.npy`, `.npz`). Displays all-points and duration histograms.
 
-Threshold detection uses the baseline-corrected, downsampled signal. Edge
-refinement maps back to the original sample coordinates. Padding is measured in
-raw samples; the joining window is expressed in downsampled samples. Read the
-parameter tooltips when changing downsampling.
+The preprocessing dialog navigates events, trials event-limit detection,
+prepares timestamps and processes the collection into HDF5, generating event
+metadata and fixed-length processed arrays.
 
-Each recording is processed independently. Events crossing a file boundary are
-not joined across files. An event reaching the end of a recording may represent
-only part of the physical event and is not automatically labelled incomplete.
+Threshold refinement starts its X₀ search at padding + 10 samples. If a cutoff
+is never reached, or the limits are equal or reversed, it falls back to the
+incoming Tab 0 bounds, otherwise to a dummy width of 10 samples clamped to the
+trace. Preview and batch processing use the same fallback.
 
-### Tab 1: Load and Histogram
+Check the acquisition rate in **kHz**, especially for imported arrays.
+**Rate (kHz)** under Additional Tools changes it for every event; TDMS events
+still linked to an active Tab 0 session update in both tabs. Rate changes
+multiply the whole timeline, including offsets between recordings — 1000 to
+250 kHz multiplies timestamps by four.
 
-Tab 1 accepts events from Tab 0, event TDMS files, compatible HDF input, or
-NumPy collections (`.npy` and `.npz`). The application also displays all-points
-and duration histograms.
+**Event timestamps** are held in memory and written to the `Timestamps`
+metadata column when the analysis is created, in seconds:
 
-The preprocessing dialog lets you navigate events, trial event-limit detection,
-prepare timestamps, and process the collection into HDF5. Processing generates
-event metadata and fixed-length processed arrays. Events excluded by the length
-criterion use category **11: Filtered**; preprocessing problems use category
-**12: Pre-processing problems**.
+| Source | Behaviour |
+| --- | --- |
+| Events from Tab 0 | Timing of the detection channel plus the event's position. Relative to experiment start, not calendar time. |
+| `.dat` statistics file | Tab-separated, with `Time in file/s` and `File number` (starting at 1). Set the recording duration: timestamp is `Time in file/s + duration × (File number − 1)`. |
+| Timestamp file | Tab-separated, with an `Event timestamp (s)` column. |
 
-Threshold refinement starts its X₀ search at padding + 10 samples. If a start
-or stop cutoff is never reached, or the limits are equal or reversed, it uses
-the incoming Tab 0 event bounds when available. Otherwise it uses a dummy
-width of 10 samples, clamped to the trace length. Preview and batch processing
-use the same fallback.
+Statistics rows must match the loaded events in their original order. Loading
+new events clears prepared timestamps.
 
-Check the acquisition rate in **kHz**, especially for imported event arrays.
-Use **Rate (kHz)** under Additional Tools to change the rate for every event.
-For TDMS events still linked to the active Tab 0 session, both tabs update
-together. ABF acquisition rates keep their existing handling for now.
-Event durations are reported in **microseconds**, event currents in **nA**, and
-charge deficits in **fC**. Signal values must be supplied in the expected units
-for those quantities to be meaningful.
+### Tab 2 — 2D Representation
 
-#### Event timestamps
+Plot any two stored variables, or compute a representation with t-SNE, UMAP,
+Isomap or PCA (PHATE appears when installed). Isomap exposes neighbours,
+distance metric and eigen solver, defaulting to 5, `minkowski` and `auto`.
 
-Timestamps are prepared in memory and stored in the existing event metadata
-column `Timestamps` when the analysis is created. They are expressed in seconds.
+**Clustering** offers scikit-learn HDBSCAN, DBSCAN and KMeans on the displayed
+pair of variables. **Normalize axes** scales the input for clustering only.
 
-- **Events extracted in Tab 0:** use the timing associated with the same channel
-  used for detection, plus the event's position in that recording. These times
-  are relative to the experiment start, not calendar timestamps. Meaningful
-  experiment timing requires full recordings with valid timing metadata.
-- **Auto-detect .dat in folder (full trace)** or **Select .dat file (full trace):**
-  load a tab-separated statistics file with `Time in file/s` and `File number`.
-  File numbers start at 1. Set the recording duration correctly: the timestamp
-  is `Time in file/s + recording_duration * (File number - 1)`.
-- **Load timestamps (Jamie):** load a tab-separated file containing
-  `Event timestamp (s)`.
+With **Only selected categories** on, assignments are limited to those events
+and use free slots from 1 to 9; density clustering reserves the last slot for
+noise. With it off, clustering can use 0 to 9 and warns before overwriting.
+Noise is an ordinary numbered category, distinct from **10: Deleted**.
 
-Statistics rows must correspond to the loaded events in their original order.
-The loader validates finite values and event counts. Loading new events clears
-previously prepared timestamps.
+Clustering reflects the chosen representation and parameters — inspect the
+events before reading anything physical into the categories.
 
-Rate changes multiply the complete timeline, including the offsets between
-recordings. Changing 1000 to 250 kHz multiplies timestamps by four. This
-multiplier also applies when exporting downsampled TDMS events. The interval
-histogram opens in a normal Qt dialog attached to the preprocessing dialog.
+### Tab 3 — Class overview & Peak analysis
 
-The existing `detection_parameters` and `threshold_parameters` HDF attributes
-are readable JSON dictionaries. Detection settings contain one global
-snapshot, without a growing dictionary of settings for individual recordings.
-Older pickled dictionaries remain readable. Tab 0 event bounds stay in memory.
+Review events by category, rename categories, delete empty ones (deleting a
+populated category asks where to move its events). Peak tables are stored with
+the analysis.
 
-### Tab 2: 2D Representation
+### Tab 4 — Single event viewer
 
-Choose the displayed X and Y variables, or calculate a representation using
-t-SNE, Isomap or PCA (PHATE remains available in existing environments that
-already provide it). Isomap exposes neighbours, distance metric and eigen
-solver, with defaults of 5, `minkowski` and `auto`. Category checkboxes control the displayed
-categories. The interaction button cycles between navigation, multi-event
-selection and single-event selection; press **F** to change mode.
+Inspect individual events, their metadata and peaks; adjust peak annotations
+and save the updated tables.
 
-The **Controls** tile provides marker size, reset view, key controls and zoom/pan.
-The plot and right panel initially share the available width equally; drag the
-divider to change the split.
+## Data
 
-**Clustering** opens a dialog for scikit-learn HDBSCAN, DBSCAN or KMeans. It uses
-the currently selected pair of displayed variables. **Normalize axes** scales
-the input axes internally for clustering only; it does not change the plot or
-stored representation.
+Units: durations in **microseconds**, currents in **nA**, charge deficits in
+**fC**. Signals must arrive in the expected units for these to mean anything.
 
-With **Only selected categories** enabled, assignments are restricted to those
-events and new categories use available numbered slots from 1 to 9. Density
-clustering reserves the last available slot for noise/trash; clusters exceeding
-the category cap also go there. When selected-only mode is disabled, clustering
-can use categories 0 to 9 and warns before overriding existing numbered
-assignments. Empty categories can be reused/deleted in the dialog. Noise/trash
-is a normal numbered category, separate from **10: Deleted**.
+Reserved categories: **10** Deleted, **11** Filtered (excluded by the length
+criterion), **12** Pre-processing problems.
 
-Clustering reflects the chosen representation and parameters; inspect the events
-before interpreting the categories physically.
-
-### Tab 3: Class overview & Peak analysis
-
-Review events by category, rename categories, and delete empty categories.
-Deleting a populated category asks where to move its events. Peak-analysis
-tools produce peak tables stored with the analysis.
-
-### Tab 4: Single event viewer
-
-Inspect individual events, their metadata and peaks. Review or adjust peak
-annotations and save the updated peak tables and event metadata.
-
-## Saving and compatibility
-
-Analysis files retain the established HDF structure:
+Analysis files keep the established HDF structure:
 
 ```text
 /trace_data/raw_traces
@@ -200,48 +192,84 @@ Analysis files retain the established HDF structure:
 /program_attributes
 ```
 
-Preprocessing saves, normal metadata saves, Save As and peak-table saves are
-written to a temporary file beside the destination. The destination is replaced
-only after all writes in that operation succeed and the file handles close.
-On failure, the operation reports an error and preserves the previous destination.
-Save As changes the active filename only after a successful save. A failed save
-prevents the corresponding tab switch or requested save-and-close action.
+`detection_parameters` and `threshold_parameters` are readable JSON
+attributes; older pickled dictionaries still load. Detection settings hold one
+global snapshot.
 
-This needs temporary disk space for another copy of the analysis file and can
-take longer for large files, particularly on external drives. If the process is
-terminated abruptly, a hidden sibling `.tmp.h5` file may remain; the application
-does not automatically recover or load it.
+**Saves are staged.** Every write goes to a temporary file beside the
+destination, which is replaced only once all writes succeed and the handles
+close. A failed save preserves the previous file and blocks the tab switch or
+save-and-close that requested it. This needs room for a second copy of the
+analysis and is slower on external drives. After an abrupt termination a hidden
+`.tmp.h5` sibling may remain; it is not recovered automatically.
 
-Tab 0 event bounds and detection/review state are session-only. Reopening HDF
-restores the analysis, not the original Tab 0 detection session. Detection and
-Tab 1 preprocessing settings use the existing `detection_parameters` and
-`threshold_parameters` attributes. Legacy HDF compatibility is covered by
-regressions using preserved example files.
+Tab 0 detection and review state is session-only. Reopening an HDF restores the
+analysis, not the extraction session that produced it.
 
-## Tests
+## Development
 
-From the project root:
-
-```powershell
-python -m pytest -q tests
+```bash
+git clone https://github.com/brewburgr/TraceTamer.git
+cd TraceTamer
+python -m pip install -e ".[dev]"
+pytest
 ```
 
-Focused batches are useful when diagnosing native Qt/PyTables failures:
+An editable install points at `src/tracetamer/`, so edits take effect without
+reinstalling. Reinstall only after changing `pyproject.toml`.
 
-```powershell
-python -m pytest -q tests/test_saving_failures.py tests/test_loading.py tests/test_app.py
-python -m pytest -q tests/test_event_boundaries.py tests/test_event_joining.py
-python -m pytest -q tests/test_visualization.py tests/test_clustering.py
+Focused batches help when diagnosing native Qt or PyTables failures:
+
+```bash
+pytest tests/test_saving_failures.py tests/test_loading.py tests/test_app.py
+pytest tests/test_event_boundaries.py tests/test_event_joining.py
+pytest tests/test_visualization.py tests/test_clustering.py
 ```
 
-See [tests/README.md](tests/README.md) for the fixture policy and coverage.
-Checked-in HDF fixtures must remain unchanged; save tests use temporary copies.
+Checked-in HDF fixtures must stay unchanged; a session-wide check fails any
+test that modifies one. See [tests/README.md](tests/README.md).
 
-## Source layout
+### Layout
 
-The maintained application in this checkout is the root `main.py`,
-`tab0_pyqtgraph.py` through `tab4_singletrace.py`, and their supporting modules.
-`extractor_utils/` contains recording, baseline and event-extraction logic;
-`hdf_saving.py` handles staged file replacement. `tests/` contains regressions.
-The other source snapshots and backup folders are not alternative launch targets
-for this version.
+```text
+src/tracetamer/
+    main.py                  application shell and the five tabs
+    tab0_pyqtgraph.py …      one module per tab
+    extractor_utils/         loading, baselines, event detection (no Qt)
+    denoise.py, peaks.py, hdf_saving.py, misc.py, flow_layout.py
+tests/                       regression suite
+```
+
+`requirements.txt` pins the exact development set; `pyproject.toml` carries the
+wider ranges an install resolves against.
+
+### Releases
+
+CI runs the suite on Linux, macOS and Windows and builds the distributions on
+every push and pull request.
+
+To publish: bump `__version__` in `src/tracetamer/__init__.py`, tag the commit
+`vX.Y.Z` and push the tag. The release workflow checks the tag against
+`__version__`, builds, and uploads to PyPI through a trusted publisher once the
+`pypi` environment is approved — no API tokens are stored. Running the workflow
+by hand publishes to TestPyPI instead, for a rehearsal.
+
+## Troubleshooting
+
+**The interface is too large or too small.** It sizes itself from the system
+font and the display scaling the OS reports, and the control panels wrap onto
+further rows as the window narrows. If an override is still needed, Qt reads
+`QT_SCALE_FACTOR` from the environment:
+
+```bash
+QT_SCALE_FACTOR=0.8 tracetamer
+```
+
+## Licence
+
+AGPL-3.0-or-later. TraceTamer ships PyQt6, which is offered under the GPL or a
+commercial licence from Riverbank; GPLv3 section 13 permits combining that code
+with AGPLv3 code, so the application as a whole is AGPL. Section 13 adds one
+obligation beyond the GPL: anyone who lets users interact with a modified
+version over a network must offer those users its source.
+See [LICENSE](LICENSE).

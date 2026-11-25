@@ -3,7 +3,7 @@
 import pytest
 from PyQt6.QtWidgets import QGroupBox, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from flow_layout import FlowLayout
+from tracetamer.flow_layout import FlowLayout
 
 SPACING = 6
 

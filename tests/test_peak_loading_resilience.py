@@ -3,7 +3,7 @@ import pandas as pd
 import tables as tb
 from types import SimpleNamespace
 from PyQt6.QtWidgets import QApplication, QWidget, QPushButton
-import peaks
+from tracetamer import peaks
 
 
 @pytest.mark.parametrize('valid_count', [0, 1, 2])

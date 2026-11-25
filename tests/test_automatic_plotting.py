@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-import tab0_pyqtgraph as tab0
+from tracetamer import tab0_pyqtgraph as tab0
 from PyQt6.QtWidgets import QProgressDialog
 from support import make_event, navigation_setup, mock_detection
-from traces import Trace
+from tracetamer.extractor_utils.traces import Trace
 
 
 @pytest.fixture

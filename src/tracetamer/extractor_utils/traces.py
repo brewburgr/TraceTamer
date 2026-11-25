@@ -1,12 +1,30 @@
-from utils import get_data, decimate_no_transient, get_experiment_time_offset
+# TraceTamer: extract and analyse events from solid-state nanopore current traces.
+# Copyright (C) 2024-2026 Simon Brauburger, Max K. Earle, James Barrett
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option) any
+# later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+# details.
+#
+# You should have received a copy of the GNU Affero General Public License along
+# with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+from .utils import get_data, decimate_no_transient, get_experiment_time_offset
 import numpy as np
 from collections import OrderedDict
 from math import ceil
 from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
-from events import Event
+from .events import Event
 # Import-safe: reading this module never imports the optional pyabf.
-from abf_reader import trace_sources
+from .abf_reader import trace_sources
 
 class TraceIterator:
     def __init__(self, trace: np.ndarray, start_sample: int = 0, end_sample: int | None = None) -> None:

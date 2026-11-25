@@ -10,8 +10,8 @@ import tables as tb
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QMessageBox
 
-import main
-import tab2_pyqtgraph as tab2
+from tracetamer import main
+from tracetamer import tab2_pyqtgraph as tab2
 
 
 @pytest.fixture

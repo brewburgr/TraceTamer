@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-from baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
-from event_detection import EventExtractor
-from events import EventRules
-from traces import Trace, TracesManager
+from tracetamer.extractor_utils.baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.events import EventRules
+from tracetamer.extractor_utils.traces import Trace, TracesManager
 
 KERNEL = 200
 FACTOR = 1
