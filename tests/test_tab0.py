@@ -640,9 +640,18 @@ def test_inputs_and_detection_sit_side_by_side_with_settings_in_dialogs(app, qap
     # event filters window rather than the row along the bottom.
     assert filtering.window() is view.event_filter_group.window()
     assert filtering.parentWidget() is not view.output_controls
-    # The three that remain fit one row at this width, in order, none squeezed
-    # below the width it asked for: the wrapping layout only starts a second
-    # row when a row really is full.
+    # Given the width the row asks for, the three that remain sit in one row in
+    # order, none squeezed below the width it wanted. The width comes from the
+    # layout rather than a number typed here, because the panels are sized in
+    # characters: the same three panels need more pixels under Segoe UI at 13pt
+    # than under the fonts of the other platforms, and a hardcoded window width
+    # only tests wrapping on whichever platform it happened to be measured on.
+    row = view.output_controls
+    shortfall = row.layout().sizeHint().width() - row.width()
+    if shortfall > 0:
+        app.resize(app.width() + shortfall, app.height())
+        qapp.processEvents()
+    assert manual.geometry().top() == automatic.geometry().top() == sending.geometry().top()
     assert manual.geometry().right() < automatic.geometry().left()
     assert automatic.geometry().right() < sending.geometry().left()
     assert sending.width() < manual.width()
