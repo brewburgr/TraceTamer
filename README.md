@@ -8,8 +8,9 @@ analysis state — in a single portable HDF5 file.
 
 ## Install
 
-Requires 64-bit CPython 3.14. Other versions and free-threaded builds are
-untested.
+Requires 64-bit CPython 3.14; pip refuses other versions. Python 3.15 is not
+usable yet, because h5py, numexpr and ndindex publish no 3.15 wheels for any
+platform. Free-threaded builds are untested.
 
 ```bash
 python -m pip install tracetamer
@@ -266,6 +267,9 @@ QT_SCALE_FACTOR=0.8 tracetamer
 
 ## Licence
 
-GPL-3.0-or-later. TraceTamer ships PyQt6, which is offered under the GPL or a
-commercial licence from Riverbank, so the application as a whole is GPL.
+AGPL-3.0-or-later. TraceTamer ships PyQt6, which is offered under the GPL or a
+commercial licence from Riverbank; GPLv3 section 13 permits combining that code
+with AGPLv3 code, so the application as a whole is AGPL. Section 13 adds one
+obligation beyond the GPL: anyone who lets users interact with a modified
+version over a network must offer those users its source.
 See [LICENSE](LICENSE).

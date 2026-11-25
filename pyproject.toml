@@ -8,10 +8,14 @@ dynamic = ["version"]
 description = "Extract and analyse events from solid-state nanopore current traces"
 readme = "README.md"
 # PyQt6 is offered under the GPL or a commercial licence from Riverbank, so an
-# application that ships it has to be GPL-compatible itself.
-license = "GPL-3.0-or-later"
+# application that ships it has to be GPL-compatible itself. GPLv3 section 13
+# allows that code to be combined with AGPLv3 code, so the whole is AGPL.
+license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
-requires-python = ">=3.14"
+# Capped at 3.14: h5py, numexpr and ndindex publish no 3.15 wheels for any
+# platform yet, so installing on 3.15 falls back to source builds and fails.
+# Widen this once those wheels appear.
+requires-python = ">=3.14,<3.15"
 authors = [
     { name = "Simon Brauburger" },
     { name = "Max K. Earle" },
