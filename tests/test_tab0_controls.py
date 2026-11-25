@@ -12,6 +12,19 @@ import pyqtgraph as pg
 from tracetamer.tab1_pyqtgraph import PreprocessingDialog
 
 
+def save_preview(widget, project_root, name):
+    """Write a screenshot for a person to look at after the run.
+
+    QPixmap.save returns False rather than raising when the directory is
+    missing, and .pytest_cache is gitignored, so on a fresh checkout the
+    assertion failed for want of a directory rather than for anything the
+    interface had done.
+    """
+    path = project_root / ".pytest_cache" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert widget.grab().save(str(path)), f"could not write {path}"
+
+
 @pytest.mark.parametrize("point_size", [9, 13, 15])
 def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_size):
     """No row inside a panel may touch the row beneath it, at any font size.
@@ -165,7 +178,7 @@ def test_controls_keep_their_height_and_the_plots_take_the_rest(app, qtbot, proj
     assert view.reset_view_check.isChecked()
     assert view.stop_after_input.text() == ""
     assert view.stop_after_input.placeholderText() == view.stop_after_time_input.placeholderText() == "No limit"
-    assert app.grab().save(str(project_root / ".pytest_cache" / "tab0_controls_preview.png"))
+    save_preview(app, project_root, "tab0_controls_preview.png")
 
 
 @pytest.mark.parametrize("reset", [False, True])
@@ -239,7 +252,7 @@ def test_previous_limit_labels_are_staggered_for_short_events(app, qtbot, projec
     assert len(labels) == 2
     rectangles = [label.mapRectToScene(label.boundingRect()) for label in labels]
     assert not rectangles[0].intersects(rectangles[1])
-    assert dialog.grab().save(str(project_root / ".pytest_cache" / "preprocessing_previous_limits_preview.png"))
+    save_preview(dialog, project_root, "preprocessing_previous_limits_preview.png")
 
 
 def test_show_events_only_controls_trace_overlays_and_counts_move_below(app):
