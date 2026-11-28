@@ -5,10 +5,11 @@ import pytest
 import tables as tb
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
-from events import EventRules, EventManager
-from event_detection import EventExtractor
-from traces import Trace, TracesManager, walk_edge_to_threshold
-from tab1_pyqtgraph import PreprocessingDialog, THRESHOLD_PARAMETER_KEYS
+from tracetamer.extractor_utils.events import EventRules, EventManager
+from tracetamer.extractor_utils.event_detection import EventExtractor
+from tracetamer.extractor_utils.traces import Trace, TracesManager, walk_edge_to_threshold
+from tracetamer.extractor_utils.utils import fix_gaps, get_lims
+from tracetamer.tab1_pyqtgraph import PreprocessingDialog, THRESHOLD_PARAMETER_KEYS
 
 
 def raw_detection(sigma=2.0, factor=10):
@@ -22,6 +23,65 @@ def raw_detection(sigma=2.0, factor=10):
     estimator = SimpleNamespace(estimate_baseline=lambda arr: np.ones_like(arr))
     extractor = EventExtractor(TracesManager(), rules, estimator)
     return trace, list(extractor.process_trace(trace).events.values())[0]
+
+
+@pytest.mark.parametrize("maxgap", [3, 11, 31])
+def test_gap_closing_keeps_runs_that_reach_a_trace_edge(maxgap):
+    """A blockade still under way at a trace edge keeps its full extent.
+
+    Left to itself scipy counts everything beyond the array as not-an-event,
+    so the closing erodes maxgap // 2 samples off any run touching an edge and
+    deletes a shorter one outright -- which is exactly the population that
+    carries on into the neighbouring file.
+    """
+    length = 200
+    for start, stop in ((0, 40), (length - 40, length)):
+        mask = np.zeros(length, bool)
+        mask[start:stop] = True
+        assert get_lims(fix_gaps(mask, maxgap=maxgap)).tolist() == [[start, stop - 1]]
+    for index in (0, length - 1):
+        mask = np.zeros(length, bool)
+        mask[index] = True
+        assert get_lims(fix_gaps(mask, maxgap=maxgap)).tolist() == [[index, index]]
+
+
+@pytest.mark.parametrize("maxgap", [3, 11, 31])
+def test_gap_closing_leaves_an_edge_that_is_clear_clear(maxgap):
+    """Counting the outside as an event instead would be the opposite mistake."""
+    length = 200
+    assert get_lims(fix_gaps(np.zeros(length, bool), maxgap=maxgap)).tolist() == []
+    mask = np.zeros(length, bool)
+    mask[maxgap + 5:maxgap + 15] = True
+    assert get_lims(fix_gaps(mask, maxgap=maxgap)).tolist() == [[maxgap + 5, maxgap + 14]]
+
+
+@pytest.mark.parametrize("gap,joined", [(10, True), (11, False)])
+def test_gap_closing_still_joins_only_gaps_narrower_than_the_window(gap, joined):
+    """A window of N fills gaps of up to N-1 samples, edges notwithstanding."""
+    mask = np.zeros(200, bool)
+    mask[50:60] = True
+    mask[60 + gap:70 + gap] = True
+    expected = [[50, 69 + gap]] if joined else [[50, 59], [60 + gap, 69 + gap]]
+    assert get_lims(fix_gaps(mask, maxgap=11)).tolist() == expected
+
+
+@pytest.mark.parametrize("at_end", [False, True])
+def test_short_blockade_against_a_trace_edge_is_still_detected(at_end):
+    """Too short to survive the edge erosion, so it never reached refinement."""
+    raw = np.ones(4000)
+    if at_end:
+        raw[-30:] = 0.8
+    else:
+        raw[:30] = 0.8
+    trace = Trace(raw, "edge.tdms").set_time_increment(1e-6)
+    rules = EventRules(["decimate factor", "dip tolerance", "event padding", "edge noise sigma"],
+                       [10, 11, 40, 2.0])
+    estimator = SimpleNamespace(estimate_baseline=lambda arr: np.ones_like(arr))
+    extractor = EventExtractor(TracesManager(), rules, estimator)
+    events = list(extractor.process_trace(trace).events.values())
+    assert len(events) == 1
+    start, end = events[0].raw_file_coords()
+    assert (end == len(raw) - 1) if at_end else (start == 0)
 
 
 @pytest.mark.parametrize("factor", [1, 2, 10])
@@ -375,6 +435,6 @@ def test_loading_new_traces_clears_incoming_tab0_limits(preprocessing_view, monk
     view = preprocessing_view
     path = tmp_path / "new.npy"
     np.save(path, np.zeros((2, 100)))
-    monkeypatch.setattr("tab1_pyqtgraph.QFileDialog.getOpenFileName", lambda *args: (str(path), ""))
+    monkeypatch.setattr("tracetamer.tab1_pyqtgraph.QFileDialog.getOpenFileName", lambda *args: (str(path), ""))
     view.on_load_data_numpy_clicked()
     assert view.tab0_event_bounds is None

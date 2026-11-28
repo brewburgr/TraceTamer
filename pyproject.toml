@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tracetamer"
+dynamic = ["version"]
+description = "Extract and analyse events from solid-state nanopore current traces"
+readme = "README.md"
+# PyQt6 is offered under the GPL or a commercial licence from Riverbank, so an
+# application that ships it has to be GPL-compatible itself. GPLv3 section 13
+# allows that code to be combined with AGPLv3 code, so the whole is AGPL.
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+# Capped at 3.14: h5py, numexpr and ndindex publish no 3.15 wheels for any
+# platform yet, so installing on 3.15 falls back to source builds and fails.
+# Widen this once those wheels appear.
+requires-python = ">=3.14,<3.15"
+authors = [
+    { name = "Simon Brauburger" },
+    { name = "Max K. Earle" },
+    { name = "James Barrett" },
+]
+maintainers = [
+    { name = "Simon Brauburger", email = "sb2551@cam.ac.uk" },
+]
+keywords = ["nanopore", "electrophysiology", "event detection", "tdms", "abf"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+# Lower bounds are the versions the software has been exercised against; the
+# upper bounds keep a future major release from breaking an install silently.
+# requirements.txt holds the exact set used for development.
+dependencies = [
+    "numpy>=2.0,<3",
+    "scipy>=1.14,<2",
+    "PyQt6>=6.7,<7",
+    "pyqtgraph>=0.13,<1",
+    "tables>=3.9,<4",
+    "pandas>=2.2,<4",
+    "matplotlib>=3.9,<4",
+    "h5py>=3.11,<4",
+    "shapely>=2.0,<3",
+    "npTDMS>=1.9,<2",
+    "pyabf>=2.3,<3",
+    "PyWavelets>=1.6,<2",
+    "scikit-learn>=1.5,<2",
+    "umap-learn>=0.5,<1",
+]
+
+[project.optional-dependencies]
+# Imported through importlib.util.find_spec, so its absence only removes the
+# PHATE option from the 2D representation tab.
+phate = ["phate>=1.0"]
+dev = ["pytest>=8.0", "pytest-qt>=4.4", "pytest-timeout>=2.3"]
+
+[project.scripts]
+tracetamer = "tracetamer.main:main"
+
+[project.urls]
+Homepage = "https://github.com/brewburgr/TraceTamer"
+Repository = "https://github.com/brewburgr/TraceTamer"
+Issues = "https://github.com/brewburgr/TraceTamer/issues"
+
+[tool.hatch.version]
+path = "src/tracetamer/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tracetamer"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/tracetamer", "tests", "README.md", "LICENSE", "requirements.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+qt_api = "pyqt6"
+addopts = "-ra"

@@ -2,21 +2,21 @@
 
 import numpy as np
 
-import tab0_pyqtgraph as tab0
-from traces import Trace, TracesManager
+from tracetamer import tab0_pyqtgraph as tab0
+from tracetamer.extractor_utils.traces import Trace, TracesManager
 
 
 def test_raw_defaults_preserve_previous_detector_settings(app):
     view = app.plot0
-    assert view.estimator_combo.currentText() == "Morphological"
+    assert view.estimator_combo.currentText() == tab0.RANK
     assert view.rank_kernel_input.text() == view.morph_kernel_input.text() == "10000"
     assert view.dip_tolerance_input.text() == "110"
     assert view.morph_smoothing_input.text() == "50"
     assert view.build_rules()["dip tolerance"] == 11
     assert view.build_rules()["event padding"] == 250
-    assert view.build_baseline_estimator().get_settings() == {"kernel_size": 1000, "smoothing": 5.}
-    view.estimator_combo.setCurrentText(tab0.RANK)
     assert view.build_baseline_estimator().get_settings() == {"kernel_size": 1000, "rank": 50.}
+    view.estimator_combo.setCurrentText(tab0.MORPHOLOGICAL)
+    assert view.build_baseline_estimator().get_settings() == {"kernel_size": 1000, "smoothing": 5.}
 
 
 def test_raw_windows_round_up_and_gaussian_width_remains_fractional(app):

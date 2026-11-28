@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import tab0_pyqtgraph as tab0
+from tracetamer import tab0_pyqtgraph as tab0
 from support import make_event, navigation_setup, mock_detection
 
 

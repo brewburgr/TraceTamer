@@ -1,3 +1,8 @@
+# The exact set used for development, so that a checkout can be reproduced.
+# It is NOT what an install resolves: `pip install tracetamer` reads the
+# version ranges in pyproject.toml instead, which are deliberately wider so
+# the package can sit alongside others.
+#
 # Target: standard 64-bit CPython 3.14.8 (Windows);
 numpy==2.5.4
 scipy==1.18.1

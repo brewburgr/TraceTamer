@@ -1,32 +1,195 @@
 """Resizable controls and consistent view behaviour during manual/automatic use."""
 
+import sys
+
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtWidgets import (QGroupBox, QLineEdit, QSplitter, QVBoxLayout,
+                             QWidget)
 from support import make_event, navigation_setup, mock_detection
-import tab0_pyqtgraph as tab0
+from tracetamer import tab0_pyqtgraph as tab0
 import pyqtgraph as pg
-from tab1_pyqtgraph import PreprocessingDialog
+from tracetamer.tab1_pyqtgraph import PreprocessingDialog
 
 
-def test_controls_splitter_can_enlarge_file_list(app, qtbot, project_root):
+def save_preview(widget, project_root, name):
+    """Write a screenshot for a person to look at after the run.
+
+    QPixmap.save returns False rather than raising when the directory is
+    missing, and .pytest_cache is gitignored, so on a fresh checkout the
+    assertion failed for want of a directory rather than for anything the
+    interface had done.
+    """
+    path = project_root / ".pytest_cache" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert widget.grab().save(str(path)), f"could not write {path}"
+
+
+@pytest.mark.parametrize("point_size", [9, 13, 15])
+def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_size):
+    """No row inside a panel may touch the row beneath it, at any font size.
+
+    The input list has an Ignored vertical policy, so its preferred height is
+    left out of its panel's and the panel sits at exactly its own minimum. The
+    gap between the panel's rows is then the only thing keeping the list off
+    the time increment field below it, and a gap that was fine for one
+    platform's font was not for the other's.
+    """
+    original = QFont(qapp.font())
+    font = QFont(original)
+    font.setPointSize(point_size)
+    qapp.setFont(font)
+    try:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        view = tab0.EventExtractorPyQtGraph()
+        layout.addWidget(view)
+        qtbot.addWidget(host)
+        host.resize(1440, 796)
+        host.show()
+        qtbot.waitUntil(lambda: view.width() > 1400)
+
+        # The gap has to grow with the font, because the rows it separates do.
+        # A gap that left the list clear of the increment field at 9pt did not
+        # at 13pt, where every row around it is taller.
+        clearance = (view.time_increment_input.geometry().top()
+                     - view.file_list.geometry().bottom())
+        assert clearance >= QFontMetrics(font).height() // 3
+        # A panel squeezed below its minimum is what makes its rows overlap.
+        for container in (view.top_controls, view.output_controls):
+            for panel in container.findChildren(QGroupBox):
+                if panel.parentWidget() is container:
+                    assert panel.height() >= panel.minimumSizeHint().height()
+        rows_of_text = (tab0._FILE_LIST_ROWS
+                        * QFontMetrics(view.file_list.font()).height())
+        assert view.file_list.height() >= rows_of_text
+
+        # A field shows its placeholder until it is filled in, so that is what
+        # has to fit. A field sized for digits alone clipped "No limit".
+        probe = view._make_field("")
+        for_digits = probe.width()
+        view._set_placeholder(probe, "No limit at all")
+        assert probe.width() > for_digits
+        assert probe.width() > view._text_width("No limit at all")
+        placeholders = [field for field in view.findChildren(QLineEdit)
+                        if field.placeholderText()]
+        assert len(placeholders) >= 3
+        for field in placeholders:
+            assert field.width() > view._text_width(field.placeholderText())
+    finally:
+        qapp.setFont(original)
+
+
+@pytest.mark.parametrize("point_size", [9, 13])
+def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point_size):
+    """Tab 0 has to fit the smaller of the screens it runs on, at either font.
+
+    Windows lays the GUI out at 9pt and macOS at 13pt, so a row of panels whose
+    minimum width is the sum of its children fits one platform and overflows
+    the other. 1440x796 is the usable area of a 1440x900 laptop screen.
+
+    The width is checked at both sizes, because overflowing it sideways was the
+    original fault and no platform may reintroduce it. The height is checked at
+    the font the running platform actually uses: the Windows style's own
+    metrics make the same panels around 70% taller than elsewhere at a given
+    point size, so Windows at 13pt needs about 994px, which exceeds the budget
+    and has no scroll area to absorb it. That combination is a known
+    limitation, recorded here rather than asserted as a promise.
+    """
+    original = QFont(qapp.font())
+    font = QFont(original)
+    font.setPointSize(point_size)
+    qapp.setFont(font)
+    try:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        view = tab0.EventExtractorPyQtGraph()
+        layout.addWidget(view)
+        qtbot.addWidget(host)
+        host.resize(1440, 796)
+        host.show()
+        qtbot.waitUntil(lambda: view.width() > 1400)
+        minimum = view.minimumSizeHint()
+        assert minimum.width() <= 1440
+        if point_size == (9 if sys.platform == "win32" else 13):
+            assert minimum.height() <= 796
+
+        # Entry fields are sized in digits, so they hold a parameter whatever
+        # the font: a width in pixels would clip at the larger one.
+        assert view.threshold_input.width() > view._text_width("0" * 6)
+        # The increment is shown to three significant figures, so the field has
+        # to hold scientific notation rather than just a few digits.
+        assert view.time_increment_input.width() > view._text_width("-1.234e-06")
+
+        # Each row of panels asks for its widest panel rather than the sum of
+        # them all, which is what let the sum outgrow the screen.
+        rows = [view.top_controls, view.output_controls]
+        for container in rows:
+            panels = [child for child in container.findChildren(QGroupBox)
+                      if child.parentWidget() is container]
+            assert len(panels) > 1
+            wanted = [panel.minimumSizeHint().width() for panel in panels]
+            assert container.minimumSizeHint().width() < sum(wanted)
+            assert container.minimumSizeHint().width() <= max(wanted) + 2 * tab0._LAYOUT_GAP
+
+        # Squeezed to that minimum, the panels wrap onto further rows instead
+        # of running off the edge.
+        host.resize(minimum.width(), 796)
+        qtbot.waitUntil(lambda: view.width() <= minimum.width() + 2)
+        for container in rows:
+            panels = [child for child in container.findChildren(QGroupBox)
+                      if child.parentWidget() is container]
+            assert len({panel.geometry().top() for panel in panels}) > 1
+            for panel in panels:
+                assert panel.geometry().right() <= container.width() + 1
+                # Packing a row by preferred width alone put panels on a row
+                # whose minimums did not fit, and they then overflowed it.
+                assert panel.width() >= panel.minimumSizeHint().width()
+                assert panel.height() >= panel.minimumSizeHint().height()
+    finally:
+        qapp.setFont(original)
+
+
+def test_controls_keep_their_height_and_the_plots_take_the_rest(app, qtbot, project_root):
+    """The controls ask for what they need; everything else goes to the plots.
+
+    A splitter used to divide the two, because the controls did not fit and
+    dragging the handle was how you got the space back. They fit now, so its
+    only remaining use was trading plot height for rows of the file list, and
+    the list scrolls instead.
+    """
     view = app.plot0
     app.resize(1800, 1100)
     app.show()
-    qtbot.waitUntil(lambda: view.vertical_splitter.height() > 400)
+    qtbot.waitUntil(lambda: view.plot_area.height() > 400)
     qtbot.wait(20)
-    before = view.file_list.height()
-    top, bottom = view.vertical_splitter.sizes()
-    view.vertical_splitter.moveSplitter(top + 100, 1)
+    assert not view.findChildren(QSplitter)
+    controls = view.top_controls.height()
+    plots = view.trace_plot.height()
+    assert controls == view.top_controls.sizeHint().height()
+
+    # A taller window is the plots' to take, not the controls'.
+    app.resize(1800, 1300)
+    qtbot.waitUntil(lambda: view.trace_plot.height() > plots)
+    assert view.top_controls.height() == controls
+
+    # More files than fit scroll, rather than the panel growing to hold them.
+    list_height = view.file_list.height()
+    view.file_list.addItems([f"trace_{index}.tdms" for index in range(60)])
     qtbot.wait(20)
-    assert view.file_list.height() > before + 50
-    assert view.vertical_splitter.orientation() == Qt.Orientation.Vertical
-    assert view.estimator_combo.currentText() == tab0.MORPHOLOGICAL
+    assert view.file_list.height() == list_height
+    assert view.file_list.verticalScrollBar().maximum() > 0
+    view.file_list.clear()
+    assert view.estimator_combo.currentText() == tab0.RANK
     assert view.estimator_stack.currentIndex() == view.estimator_combo.currentIndex()
     assert view.reset_view_check.isChecked()
     assert view.stop_after_input.text() == ""
     assert view.stop_after_input.placeholderText() == view.stop_after_time_input.placeholderText() == "No limit"
-    assert app.grab().save(str(project_root / ".pytest_cache" / "tab0_controls_preview.png"))
+    save_preview(app, project_root, "tab0_controls_preview.png")
 
 
 @pytest.mark.parametrize("reset", [False, True])
@@ -100,7 +263,7 @@ def test_previous_limit_labels_are_staggered_for_short_events(app, qtbot, projec
     assert len(labels) == 2
     rectangles = [label.mapRectToScene(label.boundingRect()) for label in labels]
     assert not rectangles[0].intersects(rectangles[1])
-    assert dialog.grab().save(str(project_root / ".pytest_cache" / "preprocessing_previous_limits_preview.png"))
+    save_preview(dialog, project_root, "preprocessing_previous_limits_preview.png")
 
 
 def test_show_events_only_controls_trace_overlays_and_counts_move_below(app):

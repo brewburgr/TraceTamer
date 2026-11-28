@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch makes the previous run's result irrelevant.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # Run every platform even when one fails: a failure on one OS is
+      # usually the thing worth comparing against the others.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # tests/conftest.py selects Qt's offscreen platform plugin, but that
+      # plugin still links against these libraries and the runner image does
+      # not carry all of them.
+      - name: Install Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+
+      - name: Install TraceTamer
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Show the resolved environment
+        run: python -m pip list
+
+      # The suite runs in about a minute locally. The per-test timeout turns a
+      # hung native call into a reported failure with a traceback rather than a
+      # job that burns its full allowance in silence.
+      - name: Run the suite
+        run: pytest --timeout=300
+
+  build:
+    name: Build and check the distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Build the wheel and the sdist
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Check the metadata PyPI will render
+        run: python -m twine check --strict dist/*
+
+      # Installs into an empty environment, so this also exercises whether the
+      # dependency ranges in pyproject.toml actually resolve.
+      - name: Install the wheel into a clean environment
+        run: |
+          python -m venv /tmp/wheelcheck
+          /tmp/wheelcheck/bin/python -m pip install dist/*.whl
+          /tmp/wheelcheck/bin/python -c "import tracetamer; print(tracetamer.__version__)"
+
+      # Checks the console script is wired up without importing Qt or starting
+      # an event loop, which would never return.
+      - name: Check the tracetamer entry point
+        run: |
+          /tmp/wheelcheck/bin/python - <<'PY'
+          from importlib.metadata import entry_points
+          (script,) = entry_points(group="console_scripts", name="tracetamer")
+          assert script.value == "tracetamer.main:main", script.value
+          print("entry point:", script.value)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/

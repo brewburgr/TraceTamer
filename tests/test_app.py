@@ -3,11 +3,11 @@ from datetime import datetime
 import pandas as pd
 import tables as tb
 
-import main
+from tracetamer import main
 
 
 def test_application_starts_with_current_controls(app):
-    assert app.windowTitle() == "Interactive Plot GUI"
+    assert app.windowTitle() == "TraceTamer"
     assert [app.tab_widget.tabText(i) for i in range(5)] == [
         "Tab 0: Event extraction",
         "Tab 1: Histograms, HDF5 creation",

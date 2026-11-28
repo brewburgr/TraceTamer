@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 
-from tab3_pyqtgraph import ClassVisualizer
-from tab4_singletrace import SingleEventViewer
+from tracetamer.tab3_pyqtgraph import ClassVisualizer
+from tracetamer.tab4_singletrace import SingleEventViewer
 
 
 def test_tab3_raw_source_uses_numeric_trace_order(app, legacy_hdf_path):

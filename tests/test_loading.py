@@ -6,7 +6,7 @@ import tables as tb
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication, QDialog, QPushButton
 
-import tab1_pyqtgraph
+from tracetamer import tab1_pyqtgraph
 
 
 EXPECTED_TDMS_LENGTHS = [
