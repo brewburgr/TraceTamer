@@ -1692,6 +1692,7 @@ class EventExtractorPyQtGraph(QWidget):
     def update_trace_event_count(self):
         """Keep the current trace's count beside the detection status."""
         text = ""
+        found = []
         if self.traces_manager is not None and 0 <= self.current_trace_idx < len(
             self.traces_manager.traces
         ):
@@ -1699,6 +1700,25 @@ class EventExtractorPyQtGraph(QWidget):
             found = self.events_in_trace(trace)
             if found or trace.get_name() in self.detected_trace_names:
                 text = f"{len(found)} event(s)"
+        if (
+            self._uses_jb_timestamps()
+            and found
+            and hasattr(self, "current_ticks_index")
+            and hasattr(self, "current_ticks")
+            and hasattr(self, "first_timestamp")
+            and len(self.current_ticks_index)
+            and len(self.current_ticks)
+        ):
+            # Use event start to determine event timestamp
+            for event in found:
+                interpolated_tick_start = np.interp(
+                    event.file_idx_start, self.current_ticks_index, self.current_ticks
+                )
+                interpolated_tick_end = np.interp(
+                    event.file_idx_end, self.current_ticks_index, self.current_ticks
+                )
+                event.timestamp_start = interpolated_tick_start / 1000 - self.first_timestamp
+                event.timestamp_end = interpolated_tick_end / 1000 - self.first_timestamp
         self.trace_event_count_label.setText(text)
 
     def _refresh_file_list(self, folder=None):
@@ -1892,7 +1912,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.current_trace_idx = 0
             self._set_trace_controls_enabled(True)
             # Get the timestamp for the start of the measurement
-            if self.has_tick_files == True:
+            if self._uses_jb_timestamps():
                 try:
                     self.ticks_manager = traces_manager_from_filelist(
                         [name for name in self.tick_files],
@@ -1901,13 +1921,10 @@ class EventExtractorPyQtGraph(QWidget):
                     )
                     self.ticks_manager.traces.sort(key=lambda trace: trace.get_name())
                     first_tick_file = self.ticks_manager[0]
-                    tick_view = self.trace_view_combo.currentText()
-                    tick_samples, tick_timebase = self.trace_view_data(
-                        first_tick_file, tick_view
-                    )
+                    tick_samples = first_tick_file.get_data()
                     self.first_timestamp = tick_samples[0] / 1000
                 except Exception as exc:
-                    self.warning(f"Could not build ticks_manager")
+                    self.warning(f"Could not build ticks manager.")
                     return
         finally:
             progress.close()
@@ -2003,14 +2020,14 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Could not read {os.path.basename(trace.get_name())}: {exc}")
             return
 
-        if self.has_tick_files == True:
+        if self._uses_jb_timestamps():
             try:
                 tick_file = self.ticks_manager[self.current_trace_idx]
-                tick_samples, tick_timebase = self.trace_view_data(tick_file, view)
+                tick_samples = tick_file.get_data()
                 self.current_ticks = tick_samples
                 self.current_ticks_index = [
                     tick_idx * len(samples) / len(tick_samples)
-                    for tick_idx in tick_samples
+                    for tick_idx in range(0,len(tick_samples))
                 ]
             except Exception as exc:
                 self.warning(
@@ -2517,13 +2534,6 @@ class EventExtractorPyQtGraph(QWidget):
             if event.ds is not None
             else (event.file_idx_start, event.file_idx_end)
         )
-        if self.has_tick_files == True:
-            # Use event start to determine event timestamp
-            interpolated_tick = np.interp(
-                start, self.current_ticks_index, self.current_ticks
-            )
-            event.timestamp = interpolated_tick / 1000 - self.first_timestamp
-
         self.event_plot.setTitle(
             f"{caption} - {self.event_position()} - samples {start}-{end}",
             color="#b02020" if event.reject else "#000000",
@@ -2598,6 +2608,12 @@ class EventExtractorPyQtGraph(QWidget):
     # -------------------------------
     # Handlers
     # -------------------------------
+    def _uses_jb_timestamps(self):
+        return (
+            self.has_tick_files
+            and self.input_format_combo.currentText() == TDMS_FOLDER_TS
+        )
+
     def on_select_input_clicked(self):
         if self._plotting_run is not None:
             return
@@ -2628,6 +2644,7 @@ class EventExtractorPyQtGraph(QWidget):
             elif dialog.clickedButton() != continue_button:
                 return
         source = self.input_format_combo.currentText()
+        self.has_tick_files = source == TDMS_FOLDER_TS
         if source == TDMS_FILES:
             self.on_select_files_clicked()
         elif source == TDMS_FOLDER:
@@ -2700,8 +2717,7 @@ class EventExtractorPyQtGraph(QWidget):
 
     def on_select_folder_clicked(self, jbtimestamp=False):
         """Add every TDMS file in a chosen folder to the input list."""
-        if jbtimestamp:
-            self.has_tick_files = True
+        self.has_tick_files = jbtimestamp
         folder = QFileDialog.getExistingDirectory(self, "Select TDMS folder")
         if not folder:
             return
@@ -2714,6 +2730,10 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"No TDMS files found in {folder}")
             return
         self.tdms_files = sorted(set(self.tdms_files) | set(found))
+        if self._uses_jb_timestamps():
+            self.tick_files = self.tdms_files[int(len(self.tdms_files)/2):]
+            self.tdms_files = self.tdms_files[:int(len(self.tdms_files)/2)]
+            print("Created tick files list of length "+str(len(self.tick_files)))
         self._refresh_file_list(folder)
         self.rebuild_traces_manager()
 
@@ -3064,16 +3084,47 @@ class EventExtractorPyQtGraph(QWidget):
                 event_manager.experiment_time_offsets.update(
                     trace_events.experiment_time_offsets
                 )
+                if self._uses_jb_timestamps():
+                    tick_file = None
+                    try:
+                        tick_file = self.ticks_manager[index]
+                        current_ticks = tick_file.get_data()
+                        samples = trace.get_data()
+                        if not len(current_ticks):
+                            raise ValueError("The tick file contains no samples.")
+                        current_ticks_index = [
+                            tick_idx * len(samples) / len(current_ticks)
+                            for tick_idx in range(len(current_ticks))
+                        ]
+                    except Exception as exc:
+                        tick_name = (
+                            tick_file.get_name()
+                            if tick_file is not None
+                            else trace.get_name()
+                        )
+                        raise ValueError(
+                            f"Could not read {os.path.basename(tick_name)}: {exc}"
+                        ) from exc
                 for event in trace_events.events.values():
                     event.name = f"Event {len(event_manager) + 1}"
                     event_manager.add_event(event)
+                    if self._uses_jb_timestamps():
+                        # Use event start to determine event timestamp
+                        event_start_idx,event_end_idx = event.raw_file_coords()
+                        interpolated_tick_start = np.interp(
+                            event_start_idx, current_ticks_index, current_ticks
+                        )
+                        interpolated_tick_end = np.interp(
+                            event_end_idx, current_ticks_index, current_ticks
+                        )
+                        event.timestamp_start = interpolated_tick_start / 1000 - self.first_timestamp
+                        event.timestamp_end = interpolated_tick_end / 1000 - self.first_timestamp
                 completed.append(index)
             except Exception as exc:
                 failures.append(f"{os.path.basename(trace.get_name())}: {exc}")
             finally:
                 # Release each trace as we go; the events keep their own copies.
                 trace.unload()
-
             attempted += 1
             progress.setValue(index - start + 1)
             QApplication.processEvents()  # Keep UI responsive
@@ -3810,13 +3861,13 @@ class EventExtractorPyQtGraph(QWidget):
 
         # Snapshot the exported order: later review in Tab 0 must not realign Tab 1.
         times = [self.event_manager.experiment_time_bounds(event) for event in accepted]
-        if self.has_tick_files:
+        if self._uses_jb_timestamps():
             # JB tick times already describe the event start in seconds.
             # Wrap them so the shared handover can read the first bound.
             times = [
                 (
-                    (event.timestamp,)
-                    if getattr(event, "timestamp", None) is not None
+                    (event.timestamp_start,event.timestamp_end,)
+                    if getattr(event, "timestamp_start", None) is not None
                     else (None,)
                 )
                 for event in accepted

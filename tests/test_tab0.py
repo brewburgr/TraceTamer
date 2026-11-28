@@ -265,8 +265,23 @@ def test_abf_is_hidden_and_every_entry_point_is_guarded_when_missing(app, qtbot,
     assert calls == []
 
 
-@pytest.mark.parametrize("option,handler", [(tab0.TDMS_FILES, "on_select_files_clicked"),
-                                            (tab0.TDMS_FOLDER, "on_select_folder_clicked")])
+def test_jb_timestamps_require_the_tab0_input_format_selection(app):
+    view = app.plot0
+    view.has_tick_files = True
+
+    view.input_format_combo.setCurrentText(tab0.TDMS_FOLDER)
+    assert not view._uses_jb_timestamps()
+    view.update_trace_event_count()
+
+    view.input_format_combo.setCurrentText(tab0.TDMS_FOLDER_TS)
+    assert view._uses_jb_timestamps()
+
+
+@pytest.mark.parametrize("option,handler", [
+    (tab0.TDMS_FILES, "on_select_files_clicked"),
+    (tab0.TDMS_FOLDER, "on_select_folder_clicked"),
+    (tab0.TDMS_FOLDER_TS, "on_select_folder_clicked"),
+])
 @pytest.mark.parametrize("selection", ["empty", "cleared", "Continue", "Clear && continue", "Cancel", "dismiss"])
 def test_loading_dropdown_dispatches_tdms_modes_and_handles_existing_files(app, monkeypatch, option, handler, selection):
     view = app.plot0
@@ -292,7 +307,7 @@ def test_loading_dropdown_dispatches_tdms_modes_and_handles_existing_files(app, 
         navigation_setup(view, [old], count=1)
     if selection == "cleared":
         view.btn_clear_files.click()
-    monkeypatch.setattr(view, handler, lambda: calls.append(option))
+    monkeypatch.setattr(view, handler, lambda **kwargs: calls.append(option))
     view.input_format_combo.setCurrentText(option)
     view.btn_select_input.click()
     if selection in ("empty", "cleared"):
@@ -301,6 +316,9 @@ def test_loading_dropdown_dispatches_tdms_modes_and_handles_existing_files(app, 
         assert calls == ["dialog"]
     else:
         assert calls == ["dialog", option]
+    assert view._uses_jb_timestamps() == (
+        option == tab0.TDMS_FOLDER_TS and selection not in ("Cancel", "dismiss")
+    )
     if selection in ("Continue", "Cancel", "dismiss"):
         assert view.tdms_files == [old.file] and view.events == [old]
     else:
