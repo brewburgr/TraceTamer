@@ -36,7 +36,15 @@ def get_experiment_time_offset(file: str) -> float | None:
     """
     try:
         tdms_file = tdms.TdmsFile.read_metadata(file, raw_timestamps=True)
-        properties = select_tdms_channel(tdms_file).properties
+        return _channel_experiment_time_offset(select_tdms_channel(tdms_file))
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _channel_experiment_time_offset(channel) -> float | None:
+    """Unscaled experiment offset from an already selected TDMS channel."""
+    try:
+        properties = channel.properties
         timestamps = [properties[key] for key in
                       ("NI_ExpTimeStamp", "NI_ExpStartTimeStamp")]
         waveform, experiment = [
@@ -48,6 +56,13 @@ def get_experiment_time_offset(file: str) -> float | None:
         return float((waveform - experiment) / np.timedelta64(1, "s"))
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def get_data_and_timing(file: str) -> tuple[np.ndarray, float | None]:
+    """Read samples and precise timing together, from the same longest channel."""
+    tdms_file = tdms.TdmsFile.read(file, raw_timestamps=True)
+    channel = select_tdms_channel(tdms_file)
+    return channel[:], _channel_experiment_time_offset(channel)
 
 
 def get_data(file: str) -> np.ndarray:

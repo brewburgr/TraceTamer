@@ -616,8 +616,8 @@ class ClassVisualizer(QWidget):
         """
         Key press logic:
         - SHIFT/CTRL toggling
-        - 'p' -> print self.parent.selected
-        - 'l' -> print len(self.parent.selected)
+        - 'i' -> print self.parent.selected
+        - 'n' -> print len(self.parent.selected)
         - 'delete' -> set category=10 for selected (remove them)
         - digits (0..9) -> re-assign selected events to that category
         - 'r' -> clear selection
@@ -654,7 +654,7 @@ class ClassVisualizer(QWidget):
         # Delete -> remove selected => set category=10
         elif key == "delete":
             if len(self.parent.selected) > 0:
-                cat_code = 11
+                cat_code = 10
                 assign = True
                 plot = True
 
@@ -1101,7 +1101,7 @@ class ClassVisualizer(QWidget):
         if self.same_scale_x_checkbox.isChecked():
             self.minx = 0
             lengths_to_display = [len(trace) for trace in self.traces_to_display]
-            self.maxx = np.max(lengths_to_display)
+            self.maxx = max(lengths_to_display, default=1)
             # Or if you prefer, do
             # self.maxx = max(len(trace) for trace in self.traces_to_display)
         else:
@@ -1144,6 +1144,13 @@ class ClassVisualizer(QWidget):
         ]
         cat_indices = cat_indices.to_list()  # convert to a Python list
         self.total_traces = len(cat_indices)
+
+        page_size = self.sqrtnum_traces_to_show ** 2
+        self.traceoffset = min(self.traceoffset, max(0, self.total_traces - 1))
+        self.current_page = min(
+            self.current_page,
+            max(0, (self.total_traces - self.traceoffset - 1) // page_size),
+        )
 
         # 3) page slicing
         ns = self.sqrtnum_traces_to_show
@@ -1189,8 +1196,8 @@ class ClassVisualizer(QWidget):
                 for ax in axarray:
                     if isinstance(ax, plt.Axes):
                         ax.remove()
-        self.axcontainer = np.zeros(
-            (self.sqrtnum_traces_to_show, self.sqrtnum_traces_to_show), dtype=object
+        self.axcontainer = np.full(
+            (self.sqrtnum_traces_to_show, self.sqrtnum_traces_to_show), None, dtype=object
         )
 
     def set_same_scale_y(self):
@@ -1211,6 +1218,9 @@ class ClassVisualizer(QWidget):
         """
         ns = self.sqrtnum_traces_to_show
         counter = 0
+
+        if np.shape(self.axcontainer) != (ns, ns):
+            self.clear_axes()
 
         # check if DNA_level checkbox is active
         if self.dna_level_checkbox.isChecked():
@@ -1236,7 +1246,8 @@ class ClassVisualizer(QWidget):
             for nx in range(ns):
                 ax = self.axcontainer[nx, ny]
                 if counter < self.countcap:
-                    if replot_only:
+                    if (replot_only and isinstance(ax, plt.Axes)
+                            and ax.figure is self.fig and ax in self.fig.axes):
                         ax.clear()
                         ax.set_visible(True)
                         ax.set_xticks([])

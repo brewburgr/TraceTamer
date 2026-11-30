@@ -16,7 +16,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-from .utils import get_data, decimate_no_transient, get_experiment_time_offset
+from .utils import decimate_no_transient, get_data_and_timing
 import numpy as np
 from collections import OrderedDict
 from math import ceil
@@ -24,7 +24,7 @@ from typing import Any, Callable, Iterator
 from scipy.ndimage import gaussian_filter
 from .events import Event
 # Import-safe: reading this module never imports the optional pyabf.
-from .abf_reader import trace_sources
+from .abf_reader import trace_sources, apply_abf_timing
 
 class TraceIterator:
     def __init__(self, trace: np.ndarray, start_sample: int = 0, end_sample: int | None = None) -> None:
@@ -56,6 +56,7 @@ class Trace:
         name: str,
         loader: Callable[[str], np.ndarray] | None = None,
         experiment_time_offset: float | None = None,
+        data_and_timing_loader: Callable[[str], tuple[np.ndarray, float | None]] | None = None,
     ) -> None:
         """A single trace, optionally loaded on demand.
 
@@ -63,9 +64,12 @@ class Trace:
         `loader` that maps `name` to the samples; the trace then reads the file
         the first time its data is touched and can be released again with
         `unload()`.
+        A `data_and_timing_loader` also supplies the unscaled experiment offset
+        in the same read; ordinary array-returning loaders remain supported.
         """
         self._data = data
-        self._loader = loader
+        self._loader = data_and_timing_loader or loader
+        self._loads_timing = data_and_timing_loader is not None
         self.downsampled = None
         self.downsample_factor = None
         self.baseline_removed = None
@@ -88,7 +92,11 @@ class Trace:
         if self._data is None:
             if self._loader is None:
                 raise ValueError(f"Trace {self.name} has no data and no loader.")
-            self._data = self._loader(self.name)
+            loaded = self._loader(self.name)
+            if self._loads_timing:
+                self._data, self.experiment_time_offset = loaded
+            else:
+                self._data = loaded
         return self._data
 
     @data.setter
@@ -458,9 +466,9 @@ def traces_manager_from_filelist(
 ) -> TracesManager:
     """Build a TracesManager over `files`.
 
-    Scan experiment timing metadata without reading sample arrays. With
-    `lazy=True` each trace reads its samples the first time it is used, and can
-    release them again with `Trace.unload()`.
+    With `lazy=True` TDMS files are registered without opening them. Each trace
+    reads its samples and timing together the first time it is used, and can
+    release the samples again with `Trace.unload()`.
 
     An `.abf` path is read through the ABF reader instead of the TDMS one and
     carries its own sample interval, since an ABF records it and a TDMS does
@@ -473,6 +481,7 @@ def traces_manager_from_filelist(
             manager.add_trace(trace)
         if progress_callback is not None:
             progress_callback()
+    apply_abf_timing(manager.traces)
     return manager
 
 
@@ -483,14 +492,14 @@ def _traces_for(file: str, lazy: bool) -> list[Trace]:
         for name, source in trace_sources(file).items():
             data = None if lazy else source.load(name)
             loader = source.load if lazy else None
-            traces.append(Trace(data, name, loader=loader)
-                          .set_time_increment(source.increment))
+            trace = Trace(data, name, loader=loader).set_time_increment(source.increment)
+            trace.abf_source = source
+            traces.append(trace)
         return traces
-    # TDMS timing is read from the metadata alone, without the sample arrays.
-    offset = get_experiment_time_offset(file)
-    data = None if lazy else get_data(file)
-    loader = get_data if lazy else None
-    return [Trace(data, file, loader=loader, experiment_time_offset=offset)]
+    if lazy:
+        return [Trace(None, file, data_and_timing_loader=get_data_and_timing)]
+    data, offset = get_data_and_timing(file)
+    return [Trace(data, file, experiment_time_offset=offset)]
 
 def walk_edge_to_threshold(data: np.ndarray, seed: int, direction: int,
                            threshold: float = -0.005,

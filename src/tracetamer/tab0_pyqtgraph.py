@@ -21,6 +21,7 @@
 import os
 import sys
 import time
+from datetime import datetime
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -63,6 +64,7 @@ from .extractor_utils.abf_reader import (
     abf_current_channels,
     open_abf,
     trace_sources,
+    apply_abf_timing,
 )
 from .denoise import TraceDenoiser, available_filter_methods
 from .extractor_utils.utils import select_tdms_channel
@@ -193,6 +195,7 @@ class EventExtractorPyQtGraph(QWidget):
 
         # Input state
         self.tdms_files = []
+        self._measurement_source = None
         self.input_folder = None
         self.abf_sources = {}
         self.traces_manager = None
@@ -1467,11 +1470,15 @@ class EventExtractorPyQtGraph(QWidget):
     def update_file_inclusion(self, *_):
         """Reflect the selected file's session-only inclusion flag."""
         included = self.included_sources()
+        known_sources = (
+            {trace.get_name() for trace in self.traces_manager}
+            if self.traces_manager is not None else set()
+        )
         for index, source in enumerate(self.tdms_files):
             item = self.file_list.item(index)
             if item is not None:
                 font = item.font()
-                font.setStrikeOut(source not in included)
+                font.setStrikeOut(source in known_sources and source not in included)
                 item.setFont(font)
         row = self.file_list.currentRow()
         selected = self.traces_manager is not None and 0 <= row < len(self.tdms_files)
@@ -1843,7 +1850,7 @@ class EventExtractorPyQtGraph(QWidget):
     def rebuild_traces_manager(self):
         """Rebuild the (lazy) traces manager from the current file selection.
 
-        Only timing metadata is scanned here; samples load when first used.
+        TDMS samples and timing load together when first used.
 
         Adding files re-sorts the list, so the recorded trace positions no longer
         mean what they did and are dropped; the events themselves are keyed by
@@ -1853,6 +1860,13 @@ class EventExtractorPyQtGraph(QWidget):
             {trace.get_name(): trace.include for trace in self.traces_manager}
             if self.traces_manager is not None
             else {}
+        )
+        cached_offsets = (
+            {trace.get_name(): trace.experiment_time_offset
+             for trace in self.traces_manager
+             if trace.get_name() not in self.abf_sources
+             and trace.experiment_time_offset is not None}
+            if self.traces_manager is not None else {}
         )
         self.detected_traces = {
             index
@@ -1887,11 +1901,17 @@ class EventExtractorPyQtGraph(QWidget):
             )
             for name in self.tdms_files:
                 if name in self.abf_sources:
-                    self.traces_manager.add_trace(
-                        Trace(None, name, loader=self.abf_sources[name].load)
-                    )
+                    source = self.abf_sources[name]
+                    trace = Trace(None, name, loader=source.load)
+                    trace.abf_source = source
+                    trace.set_time_increment(source.increment)
+                    self.traces_manager.add_trace(trace)
                     refresh_progress()
             self.traces_manager.traces.sort(key=lambda trace: trace.get_name())
+            apply_abf_timing(self.traces_manager.traces)
+            for trace in self.traces_manager:
+                if trace.get_name() in cached_offsets:
+                    trace.experiment_time_offset = cached_offsets[trace.get_name()]
             if self._timing_reference_increment is None:
                 tdms = next(
                     (name for name in self.tdms_files if name not in self.abf_sources),
@@ -1905,6 +1925,8 @@ class EventExtractorPyQtGraph(QWidget):
                             self._timing_reference_increment = reference
                     except (KeyError, ValueError, OSError):
                         pass
+            if self.event_manager is not None:
+                self._update_event_manager_timing(self.event_manager)
             for trace in self.traces_manager:
                 trace.include = inclusion.get(trace.get_name(), True)
                 if trace.get_name() not in self.abf_sources:
@@ -2164,7 +2186,7 @@ class EventExtractorPyQtGraph(QWidget):
         )
 
     def _update_event_manager_timing(self, manager):
-        """Attach the scanned source offsets to the current session's manager."""
+        """Scale cached source offsets without loading any additional files."""
         if self.traces_manager is not None:
             for trace in self.traces_manager:
                 if trace.experiment_time_offset is not None:
@@ -2321,10 +2343,10 @@ class EventExtractorPyQtGraph(QWidget):
         # angle=-90 points the arrow down, with its body above the tip.
         self.current_event_arrow = pg.ArrowItem(
             angle=-90,
-            headLen=32,
-            headWidth=22,
-            tailLen=16,
-            tailWidth=5,
+            headLen=32 * 0.7,
+            headWidth=22 * 0.7,
+            tailLen=16 * 0.7,
+            tailWidth=5 * 0.7,
             brush=pg.mkBrush(*CURRENT_EVENT_COLOR),
             pen=pg.mkPen(*CURRENT_EVENT_COLOR),
         )
@@ -2697,6 +2719,8 @@ class EventExtractorPyQtGraph(QWidget):
             except Exception as exc:
                 self.warning(f"Could not read {os.path.basename(path)}: {exc}")
         if added:
+            if self._measurement_source is None:
+                self._measurement_source = next(iter(added.values())).path
             self.abf_sources.update(added)
             self.tdms_files = sorted(set(self.tdms_files) | set(added))
             self._refresh_file_list(
@@ -2711,6 +2735,8 @@ class EventExtractorPyQtGraph(QWidget):
         )
         if not filenames:
             return
+        if self._measurement_source is None:
+            self._measurement_source = filenames[0]
         self.tdms_files = sorted(set(self.tdms_files) | set(filenames))
         self._refresh_file_list(os.path.dirname(os.path.abspath(filenames[0])))
         self.rebuild_traces_manager()
@@ -2734,6 +2760,8 @@ class EventExtractorPyQtGraph(QWidget):
             self.tick_files = self.tdms_files[int(len(self.tdms_files)/2):]
             self.tdms_files = self.tdms_files[:int(len(self.tdms_files)/2)]
             print("Created tick files list of length "+str(len(self.tick_files)))
+        if self._measurement_source is None and self.tdms_files:
+            self._measurement_source = self.tdms_files[0]
         self._refresh_file_list(folder)
         self.rebuild_traces_manager()
 
@@ -2742,6 +2770,7 @@ class EventExtractorPyQtGraph(QWidget):
         if self._plotting_run is not None:
             return
         self.tdms_files = []
+        self._measurement_source = None
         self.abf_sources.clear()
         self._timing_reference_increment = None
         if getattr(self.parent, "plot1", None) is not None:
@@ -3749,6 +3778,20 @@ class EventExtractorPyQtGraph(QWidget):
         )
         return reply == QMessageBox.StandardButton.Yes
 
+    def measurement_start_date(self):
+        """One date/time string from the first selected physical source file."""
+        path = self._measurement_source
+        if path is None and self.tdms_files:
+            first = self.tdms_files[0]
+            path = self.abf_sources[first].path if first in self.abf_sources else first
+        try:
+            stat = os.stat(path)
+            times = [stat.st_mtime, getattr(stat, "st_birthtime", stat.st_mtime)]
+            timestamp = min(value for value in times if value is not None and np.isfinite(value))
+            return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
+        except (OSError, TypeError, ValueError, OverflowError):
+            return None
+
     def on_send_to_tab1_clicked(self):
         """Hand the extracted events to Tab 1 as if it had loaded them itself.
 
@@ -3860,6 +3903,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.parent.load_button.setEnabled(True)
 
         # Snapshot the exported order: later review in Tab 0 must not realign Tab 1.
+        self._update_event_manager_timing(self.event_manager)
         times = [self.event_manager.experiment_time_bounds(event) for event in accepted]
         if self._uses_jb_timestamps():
             # JB tick times already describe the event start in seconds.
@@ -3874,6 +3918,7 @@ class EventExtractorPyQtGraph(QWidget):
             ]
 
         plot1.on_traces_loaded(
+            measurement_start_date=self.measurement_start_date(),
             tab0_event_timestamps=[
                 (
                     bounds[0]

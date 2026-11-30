@@ -31,11 +31,13 @@ def test_unreadable_entries_do_not_block_peak_loading(monkeypatch, tmp_path, val
         with tb.open_file(path, 'a'):
             pass
     monkeypatch.setattr(peaks.QMessageBox, 'warning', warn)
-    monkeypatch.setattr(peaks.QMessageBox, 'information', lambda *args: None)
+    messages = []
+    monkeypatch.setattr(peaks.QMessageBox, 'information', lambda *args: messages.append(args[1:3]))
     assert dialog.run(peakbutton=True) == f'Load{valid_count}'
-    assert len(warnings) == 1
-    assert 'broken: AssertionError' in warnings[0]
-    assert 'extra: ValueError' in warnings[0]
+    assert warnings == []
+    unavailable = [message for title, message in messages if title == 'Peak data unavailable']
+    assert unavailable == ([] if valid_count else [
+        'There are entries in peakdata, but they could not be loaded.'])
     if valid_count == 2:
         buttons = dialog.findChildren(QPushButton)
         assert len(buttons) == 2

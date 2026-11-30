@@ -701,9 +701,9 @@ class PreprocessingDialog(QDialog):
 
     def keyPressEvent(self, event):
         """Handle keyboard shortcuts."""
-        if event.key() == Qt.Key.Key_Q:
+        if event.key() in (Qt.Key.Key_Q, Qt.Key.Key_Left):
             self.prev_trace()
-        elif event.key() == Qt.Key.Key_E:
+        elif event.key() in (Qt.Key.Key_E, Qt.Key.Key_Right):
             self.next_trace()
         else:
             super().keyPressEvent(event)
@@ -788,6 +788,7 @@ class LoadAndHistPyQtGraph(QWidget):
         self.tab0_event_bounds = None
         self.tab0_event_timestamps = None
         self.timestamps = None
+        self.Measurement_start_date = None
         self.detection_parameters = None
         self.data_loaded = False
         self.cat12_flag = False
@@ -1010,10 +1011,12 @@ class LoadAndHistPyQtGraph(QWidget):
         """Keep the NumPy and existing loader entry point compatible."""
         self.on_traces_loaded()
 
-    def on_traces_loaded(self, tab0_event_timestamps=None, tab0_sample_factor=None):
+    def on_traces_loaded(self, tab0_event_timestamps=None, tab0_sample_factor=None,
+                         measurement_start_date=None):
         """Validate traces from any loader, including the event extractor."""
 
         self.timestamps = None
+        self.Measurement_start_date = measurement_start_date
         self.tab0_event_timestamps = None
         self._timestamp_rate_scale = 1.0
         self._tab0_export_factor = tab0_sample_factor
@@ -1964,6 +1967,8 @@ class LoadAndHistPyQtGraph(QWidget):
 
     def _write_settings_attributes(self, attrs):
         attrs.sample_rate_khz = self.sample_rate_khz
+        if self.Measurement_start_date:
+            attrs.Measurement_start_date = self.Measurement_start_date
         settings = {
             key: getattr(self, key) for key in THRESHOLD_PARAMETER_KEYS
             if hasattr(self, key)
@@ -2152,6 +2157,7 @@ class LoadAndHistPyQtGraph(QWidget):
         self.tab0_event_bounds = None
         self.tab0_event_timestamps = None
         self.timestamps = None
+        self.Measurement_start_date = None
         self.detection_parameters = None
         self._importing_hdf = True
         self._timestamp_rate_scale = 1.0
@@ -2164,6 +2170,7 @@ class LoadAndHistPyQtGraph(QWidget):
             with tb.open_file(hf_path, mode="r") as f:
                 if hasattr(f.root, "program_attributes"):
                     pa = f.root.program_attributes._v_attrs
+                    self.Measurement_start_date = getattr(pa, "Measurement_start_date", None)
                     settings = decode_settings(getattr(pa, "threshold_parameters", {}))
                     for key in THRESHOLD_PARAMETER_KEYS:
                         if key in settings:

@@ -879,7 +879,7 @@ def test_rejected_overlay_and_gallery_are_red_and_reset_on_restore(app, qtbot):
     selection_color = view.current_event_region.lines[0].pen.color()
     assert selection_color.getRgb() == (224, 27, 36, 255)
     assert view.current_event_arrow.opts["brush"].color().getRgb() == (255, 123, 5, 255)
-    assert view.current_event_arrow.opts["headLen"] == 32
+    assert view.current_event_arrow.opts["headLen"] == pytest.approx(22.4)
     assert view.event_plot.backgroundBrush().color().getRgb()[:3] == (255, 240, 240)
     assert "Rejected event" in view.event_plot.plotItem.titleLabel.text
     assert "#b02020" in view.event_plot.plotItem.titleLabel.item.toHtml()

@@ -70,11 +70,12 @@ class EventExtractor:
         """
         if event_manager is None:
             event_manager = EventManager()
-        if trace.experiment_time_offset is not None:
-            event_manager.experiment_time_offsets[trace.get_name()] = trace.experiment_time_offset
         padding = self.rules['event padding']
         factor = self.rules['decimate factor']
         self.prepare_trace(trace)
+        # Preparation loads lazy samples and their timing in the same read.
+        if trace.experiment_time_offset is not None:
+            event_manager.experiment_time_offsets[trace.get_name()] = trace.experiment_time_offset
 
         noisy = False
         if self.rules['skip noisy traces']:

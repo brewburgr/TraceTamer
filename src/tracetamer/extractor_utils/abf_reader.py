@@ -77,6 +77,45 @@ def abf_increment(abf):
     return increment
 
 
+def recording_start(abf):
+    """Header recording time, used only to retain gaps between ABF files."""
+    value = getattr(abf, "abfDateTime", None)
+    try:
+        return value.timestamp() if value.year > 1900 else None
+    except (AttributeError, OSError, ValueError, OverflowError):
+        return None
+
+
+def sweep_start(abf, sweep):
+    """Seconds from recording start, including gaps between episodic sweeps."""
+    if sweep == 0:
+        return 0.0
+    try:
+        sync = getattr(abf, "_synchArraySection", None)
+        if sync is not None and len(set(sync.lLength)) > 1:
+            offset = float(sync.lStart[sweep]) / abf.dataRate
+        else:
+            offset = sweep * float(abf.sweepIntervalSec)
+        return offset if np.isfinite(offset) and offset >= 0 else None
+    except (AttributeError, IndexError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def apply_abf_timing(traces):
+    """Feed ABF offsets into the same internal timestamp path as TDMS."""
+    abf_traces = [trace for trace in traces if hasattr(trace, "abf_source")]
+    starts = [trace.abf_source.recording_start for trace in abf_traces
+              if trace.abf_source.recording_start is not None]
+    origin = min(starts) if starts else None
+    for trace in abf_traces:
+        source = trace.abf_source
+        trace.experiment_time_offset = (
+            source.recording_start - origin + source.sweep_start
+            if origin is not None and source.recording_start is not None
+            and source.sweep_start is not None else None
+        )
+
+
 def abf_data(path, channel=None):
     """The current trace in nA, with the signature of `utils.get_data`.
 
@@ -105,6 +144,8 @@ class ABFFile:
     channel: int
     increment: float
     scale: float
+    recording_start: float | None = None
+    sweep_start: float | None = 0.0
 
     def load(self, _name):
         return abf_data(self.path, self.channel)
@@ -117,6 +158,8 @@ class ABFSweep:
     sweep: int
     increment: float
     scale: float
+    recording_start: float | None = None
+    sweep_start: float | None = None
 
     def load(self, _name):
         abf = open_abf(self.path)
@@ -139,7 +182,7 @@ def trace_sources(path, abf=None, channel=None):
     if abf.sweepCount != 1:
         return sweep_sources(path, abf, channel)
     return {path: ABFFile(path, channel, abf_increment(abf),
-                          current_scale(abf.adcUnits[channel]))}
+                          current_scale(abf.adcUnits[channel]), recording_start(abf))}
 
 
 def sweep_sources(path, abf, channel):
@@ -148,6 +191,7 @@ def sweep_sources(path, abf, channel):
     width = len(str(abf.sweepCount))
     return {
         f"{path} [channel {channel + 1}, sweep {sweep + 1:0{width}d}]":
-        ABFSweep(path, channel, sweep, increment, scale)
+        ABFSweep(path, channel, sweep, increment, scale,
+                 recording_start(abf), sweep_start(abf, sweep))
         for sweep in abf.sweepList
     }

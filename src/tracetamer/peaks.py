@@ -651,23 +651,17 @@ class PeakAnalysisDialog(QDialog):
         )
         self.traces_dropdown.currentTextChanged.connect(self.update_preview_trace)
         self.refresh_preview_indices()
-        self.installEventFilter(self)
-        for child in self.findChildren(QWidget):
-            child.installEventFilter(self)
 
-    def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.KeyPress:
-            if event.key() == Qt.Key.Key_Q:
-                self.previous_preview_trace()
-                return True
-            if event.key() == Qt.Key.Key_E:
-                self.next_preview_trace()
-                return True
-            # trial peak when pressing spacebar
-            if event.key() == Qt.Key.Key_Space:
-                self.trial_on_current_trace()
-                return True
-        return super().eventFilter(watched, event)
+    def keyPressEvent(self, event):
+        """Use the same dialog-level navigation as the preprocessing preview."""
+        if event.key() in (Qt.Key.Key_Q, Qt.Key.Key_Left):
+            self.previous_preview_trace()
+        elif event.key() in (Qt.Key.Key_E, Qt.Key.Key_Right):
+            self.next_preview_trace()
+        elif event.key() == Qt.Key.Key_Space:
+            self.trial_on_current_trace()
+        else:
+            super().keyPressEvent(event)
 
     def refresh_trace_sources(self):
         """Mirror Tab 3's raw/denoised trace-source choices."""
@@ -1673,12 +1667,12 @@ class LoadPeaksDialog(QDialog):
             except Exception as exc:
                 failures.append(f"{df_name}: {type(exc).__name__}: {exc}")
         if failures:
-            QMessageBox.warning(
-                self, "Skipped Peak Data",
-                "Could not load these entries in /peak_data. "
-                "Other readable peak DataFrames remain available. "
-                "The file has not been changed.\n\n" + "\n".join(failures),
-            )
+            print("Skipped peak data entries:\n" + "\n".join(failures))
+            if not self._loaded_frames:
+                QMessageBox.information(
+                    self, "Peak data unavailable",
+                    "There are entries in peakdata, but they could not be loaded.",
+                )
         if not self._loaded_frames:
             if peakbutton and not failures:
                 QMessageBox.warning(

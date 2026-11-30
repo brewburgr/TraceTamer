@@ -737,6 +737,10 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.btn_run_method = QPushButton("Run t-SNE")
         self.btn_run_method.clicked.connect(self.run_embedding)
         tsne_layout.addWidget(self.btn_run_method)
+        self.btn_save_embedding = QPushButton("Save embedding")
+        self.btn_save_embedding.setEnabled(False)
+        self.btn_save_embedding.clicked.connect(self.save_current_embedding)
+        tsne_layout.addWidget(self.btn_save_embedding)
         self.embedding_method_combo.currentTextChanged.connect(
             self.on_embedding_method_changed
         )
@@ -1928,9 +1932,11 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.pan_down()
 
         # Debugging keys
-        elif key == Qt.Key.Key_P:
+        elif key == Qt.Key.Key_I:
             if hasattr(self.parent, "selected"):
                 print("Selected indices:", self.parent.selected)
+        elif key == Qt.Key.Key_N:
+            print("Number of selected:", len(self.parent.selected))
 
         # Category assignment
         elif key >= Qt.Key.Key_0 and key <= Qt.Key.Key_9:
@@ -2766,7 +2772,8 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.warning("An embedding is already running.")
             return
         if hasattr(self, "embedding_result"):
-            self.prompt_keep_embedding()
+            if self.prompt_keep_embedding() is False:
+                return
 
         method = self.embedding_method_combo.currentText()
         try:
@@ -2865,6 +2872,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         self.embedding_thread.finished.connect(self.embedding_worker.deleteLater)
         self.embedding_thread.finished.connect(self.embedding_thread_stopped)
         self.btn_run_method.setEnabled(False)
+        self.btn_save_embedding.setEnabled(False)
         self.progress_dialog.show()
         self.embedding_thread.start()
         self.update_clustering_capacity()
@@ -2915,6 +2923,7 @@ class TraceVisualizerPyQtGraph(QWidget):
     @pyqtSlot()
     def embedding_thread_stopped(self):
         self.btn_run_method.setEnabled(True)
+        self.btn_save_embedding.setEnabled(hasattr(self, "embedding_result"))
         thread = getattr(self, "embedding_thread", None)
         self.embedding_thread = None
         self.embedding_worker = None
@@ -2961,6 +2970,8 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         self.current_embedding_method = method
         self.embedding_result = full_result
+        if hasattr(self, "btn_save_embedding"):
+            self.btn_save_embedding.setEnabled(not self.embedding_is_running())
         self.dataset_lowdim1 = self.embedding_result[:, 0]
         self.labeldim1 = self.current_embedding_label(1)
         if dimension_count >= 2:
@@ -2991,7 +3002,15 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         if reply == QMessageBox.StandardButton.No:
             self.discard_current_embedding()
-            return
+            return True
+
+        return self.save_current_embedding()
+
+    def save_current_embedding(self):
+        """Name and persist the current result, keeping it available on failure."""
+        if not hasattr(self, "embedding_result") or self.embedding_is_running():
+            return False
+        method = self.current_embedding_method
 
         name, ok = QInputDialog.getText(
             self,
@@ -3000,15 +3019,34 @@ class TraceVisualizerPyQtGraph(QWidget):
             text=f"{method}_1",
         )
         if not ok or not name:
-            if on_exit:
-                self.discard_current_embedding()
-            return
+            return False
+        name = name.strip()
+        if not name:
+            return False
+        if self.embedding_result.shape[0] != len(self.metadata_df):
+            self.warning("The embedding no longer matches the loaded events.")
+            return False
 
-        saved_columns = []
-        for dimension in range(1, self.embedding_result.shape[1] + 1):
-            column = f"{name} dim{dimension}"
-            self.metadata_df[column] = self.embedding_result[:, dimension - 1]
-            saved_columns.append(column)
+        saved_columns = [f"{name} dim{d}" for d in range(1, self.embedding_result.shape[1] + 1)]
+        if any(column in self.metadata_df for column in saved_columns):
+            reply = QMessageBox.question(
+                self, "Replace embedding", f"Replace the saved embedding '{name}'?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+        previous_metadata = self.metadata_df.copy(deep=True)
+        try:
+            for dimension, column in enumerate(saved_columns):
+                self.metadata_df[column] = self.embedding_result[:, dimension]
+            if not self.parent.hdf_filepath or self.parent.save_hdf() is False:
+                self.metadata_df = previous_metadata
+                return False
+        except Exception as exc:
+            self.metadata_df = previous_metadata
+            self.warning(f"Could not save embedding: {exc}")
+            return False
 
         for dimension, column in enumerate(saved_columns, start=1):
             current_label = self.current_embedding_label(dimension)
@@ -3018,13 +3056,17 @@ class TraceVisualizerPyQtGraph(QWidget):
                 self.labeldim2 = column
 
         delattr(self, "embedding_result")
+        self.btn_save_embedding.setEnabled(False)
         self.init_comboboxes()
         self.update_scatterface()
+        return True
 
     def discard_current_embedding(self):
         """Remove an unsaved embedding so future tab changes do not re-prompt."""
         if hasattr(self, "embedding_result"):
             delattr(self, "embedding_result")
+        if hasattr(self, "btn_save_embedding"):
+            self.btn_save_embedding.setEnabled(False)
 
         self.labeldim1 = "Event duration (us)"
         self.labeldim2 = "Mean event current (nA)"
@@ -3050,7 +3092,8 @@ class TraceVisualizerPyQtGraph(QWidget):
         if self.embedding_is_running():
             self.cancel_embedding()
         if hasattr(self, "embedding_result"):
-            self.prompt_keep_embedding(on_exit=True)
+            if self.prompt_keep_embedding(on_exit=True) is False:
+                return False
 
         # Save the metadata DataFrame
         hf_path = self.parent.hdf_filepath
@@ -3059,7 +3102,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         return True
 
     def show_additional_controls(self, event=None):
-        text = "Key controls: \n p: print all selected indices. \n Esc: clear highlighted areas \n w: zoom in y \n s: zoom out y \n d: zoom in x \n a: zoom out x"
+        text = "Key controls: \n i: print selected indices. \n n: print number of selected events. \n Esc: clear highlighted areas \n w: zoom in y \n s: zoom out y \n d: zoom in x \n a: zoom out x"
 
         self.warning(text)
 

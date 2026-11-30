@@ -21,10 +21,9 @@ import os
 from contextlib import nullcontext
 import numpy as np
 
-# Set logging rules before importing PyQt6. Display scaling is deliberately
-# left to Qt and the OS: the layouts size themselves from the font metrics, so
-# overriding QT_SCALE_FACTOR here would only discard the user's own display
-# preference.
+# Set logging rules before importing PyQt6.
+# Optionally, users can set QT_SCALE_FACTOR to adjust the scaling of the GUI for high-DPI displays.
+# os.environ["QT_SCALE_FACTOR"] = "1.0"
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window.*=false"
 from datetime import datetime
 import tables as tb
@@ -548,7 +547,10 @@ class App(QMainWindow):
             )
             with context as working_path, pd.HDFStore(working_path, mode="r+") as store:
                 hdf_peak_df = peaks.prepare_peak_df_for_hdf(df)
-                store.put(table_path, hdf_peak_df, format="table", data_columns=True)
+                if hdf_peak_df.empty:
+                    store.put(table_path, hdf_peak_df, format="fixed")
+                else:
+                    store.put(table_path, hdf_peak_df, format="table", data_columns=True)
                 source = self.plot3 if self.current_tab == 3 else self.plot4
                 table_attrs = store.get_storer(table_path).attrs
                 table_attrs.plot_slope = bool(getattr(source, "peak_plot_slope", False))
@@ -834,7 +836,7 @@ class App(QMainWindow):
     # -------------------------------
     # HDF5 Saving using PyTables
     # -------------------------------
-    def save_hdf(self, saveas=False, include_peaks=False):
+    def save_hdf(self, saveas=False, include_peaks=None):
         """Commit settings and metadata together, preserving the file on failure."""
         original_path = self.hdf_filepath
         filename = original_path
@@ -848,6 +850,10 @@ class App(QMainWindow):
         # Before pre-processing there is no analysis file to update.
         if not filename:
             return True
+        if include_peaks is None:
+            include_peaks = self.current_tab == 4
+            if include_peaks and self.plot4.prepare_save() is False:
+                return False
         peak_names = {
             number: getattr(getattr(self, f"plot{number}", None), "peak_df_name", None)
             for number in (3, 4)
@@ -902,7 +908,7 @@ class App(QMainWindow):
             return
         success = self.save_hdf()
         if success:
-            QtCore.QProcess.startDetached(sys.executable, sys.argv)
+            QtCore.QProcess.startDetached(sys.executable, sys.orig_argv[1:])
             self.close()
         else:
             self.warning("Save failed. Reset cancelled.")
@@ -939,7 +945,10 @@ class App(QMainWindow):
 
             if reply == QMessageBox.StandardButton.Yes:
                 if self.current_tab == 4:
-                    self.plot4.update_df()
+                    prepare = getattr(self.plot4, "prepare_save", self.plot4.update_df)
+                    if prepare() is False:
+                        event.ignore()
+                        return
                     success = self.save_hdf(include_peaks=True)
                 else:
                     success = self.save_hdf()
@@ -992,6 +1001,7 @@ def main(argv=None):
     can also be called from a script or a test without ending the interpreter.
     """
     app = QApplication(argv if argv is not None else sys.argv)
+    app.styleHints().setColorScheme(QtCore.Qt.ColorScheme.Dark)
     window = App()
     window.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
     window.setFocus()
