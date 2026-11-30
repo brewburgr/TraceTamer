@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QGroupBox,
+    QProgressDialog,
     QGridLayout,
 )
 from PyQt6.QtGui import QAction
@@ -313,13 +314,6 @@ class SingleEventViewer(QWidget):
         self.btn_recalc.clicked.connect(self.recalc)
         bottom_row.addWidget(self.btn_recalc)
 
-        # Update all peak positions
-        self.btn_peak_positions = QPushButton(
-            "Update peak minima (argmin) \n and integrals (all traces)"
-        )
-        self.btn_peak_positions.clicked.connect(self.update_all_peak_positions)
-        bottom_row.addWidget(self.btn_peak_positions)
-
         # Reset view button
         self.btn_reset_view = QPushButton("Reset view (V)")
         self.btn_reset_view.clicked.connect(self.do_autorange)
@@ -502,7 +496,6 @@ class SingleEventViewer(QWidget):
             self.refresh_trace_source_combo(default_text=self.trace_source)
             return
         self.trace_source = source
-        self.traces = None
         self.load_data()
         self.plot_trace()
 
@@ -521,24 +514,6 @@ class SingleEventViewer(QWidget):
                 )
             return hdf_file[path][()]
 
-    def load_trace_bundle(self):
-        """Load all traces from the active source for bulk recalculation."""
-        if self.trace_source == "Raw traces":
-            return self.parent.load_raw_traces(mode="all")
-
-        group_path = f"/trace_data/denoised_traces/{self.trace_source}"
-        with h5py.File(self.parent.hdf_filepath, "r") as hdf_file:
-            if group_path not in hdf_file:
-                raise KeyError(f"Trace source no longer exists: {self.trace_source}")
-            source_group = hdf_file[group_path]
-            return {
-                name: source_group[name][()]
-                for name in sorted(
-                    (name for name in source_group if name.startswith("trace_")),
-                    key=lambda name: int(name.rsplit("_", 1)[1]),
-                )
-            }
-
     def load_data(self):
         self.trace = self.load_trace(self.trace_idx)
         self.x = list(range(len(self.trace)))
@@ -549,17 +524,17 @@ class SingleEventViewer(QWidget):
 
         try:
             self.start = int(startval) if pd.notna(startval) else 0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.start = 0
         self.start = min(max(self.start, 0), max(len(self.trace) - 1, 0))
         self.metadata_df.at[self.trace_idx, "start"] = self.start
         stopval = self.metadata_df.at[self.trace_idx, "stop"]
         try:
-            self.event_end = int(stopval) if pd.notna(stopval) else len(self.trace) - 1
+            self.event_end = int(stopval) if pd.notna(stopval) else len(self.trace)
         except (TypeError, ValueError, OverflowError):
-            self.event_end = len(self.trace) - 1
+            self.event_end = len(self.trace)
         self.event_end = min(
-            max(self.event_end, self.start + 1), max(len(self.trace) - 1, 0)
+            max(self.event_end, self.start + 1), len(self.trace)
         )
         self.metadata_df.at[self.trace_idx, "stop"] = self.event_end
         indices = [self.start, self.event_end]
@@ -600,6 +575,9 @@ class SingleEventViewer(QWidget):
 
         self.data_list = []
         for i, idx in enumerate(indices):
+            # The exclusive event stop can sit one sample beyond the trace;
+            # draw it at the final sample's height without shortening the event.
+            position = (idx, self.y[min(idx, len(self.y) - 1)])
             if i < 2:
                 color = self.default_colors[i % 2]
             else:
@@ -609,12 +587,12 @@ class SingleEventViewer(QWidget):
                     "data": {
                         "index": i,
                         "peak_id": marker_peak_ids[i],
-                        "old_location": (self.x[idx], self.y[idx]),
+                        "old_location": position,
                         "label": labels[i],
                         "added": False,
                         "modified": False,
                     },
-                    "pos": (self.x[idx], self.y[idx]),
+                    "pos": position,
                     "pen": pg.mkPen(color),
                     "brush": pg.mkBrush(color),
                 }
@@ -759,9 +737,12 @@ class SingleEventViewer(QWidget):
                 print(self.data_list[n]["data"])
                 print(self.data_list[n + 1]["data"])
 
-            xvals = np.arange(start_idx, end_idx + 1)
+            stop = end_idx if n == 0 else end_idx + 1
+            xvals = np.arange(start_idx, stop)
             # "Bottom" boundary is the trace portion; "Top" boundary is zero.
-            y_bottom = self.y[start_idx : end_idx + 1]
+            y_bottom = self.y[start_idx:stop]
+            if not len(y_bottom):
+                continue
             curve_bottom = pg.PlotDataItem(xvals, y_bottom)
             if n == 0:
                 y_top = np.zeros_like(y_bottom)
@@ -1573,7 +1554,7 @@ class SingleEventViewer(QWidget):
 
     def do_autorange(self):
         # get largest values of plot
-        x_max = max(self.x)
+        x_max = max(max(self.x), self.data_list[1]["pos"][0])
         x_min = min(self.x)
         y_max = max(self.y)
         y_min = min(self.y)
@@ -1604,7 +1585,7 @@ class SingleEventViewer(QWidget):
             self.data_list[marker_idx]["pen"] = pg.mkPen(color)
             self.data_list[marker_idx]["brush"] = pg.mkBrush(color)
             if new_x is not None:
-                self.data_list[marker_idx]["pos"] = (new_x, self.y[new_x])
+                self.data_list[marker_idx]["pos"] = (new_x, self.y[min(new_x, len(self.y) - 1)])
             if modified is not None:
                 self.data_list[marker_idx]["data"]["modified"] = modified
         self.scatter_plot.setData(self.data_list)
@@ -1724,7 +1705,7 @@ class SingleEventViewer(QWidget):
         self.selected_marker_index = marker_idx
 
         # 1) Create a vertical line at the current x-position
-        current_x = self.x[self.data_list[marker_idx]["pos"][0]]
+        current_x = self.data_list[marker_idx]["pos"][0]
         self.drag_line = pg.InfiniteLine(
             pos=current_x, angle=90, pen="g"
         )  # 'g' for green
@@ -1786,91 +1767,6 @@ class SingleEventViewer(QWidget):
             },
         }"""
 
-    def update_all_peak_positions(self):
-        """Recalculate peak positions/heights/integrals for ALL traces robustly."""
-
-        # 1) Work over actual trace_ids that have peaks
-        source_mask = peaks.peak_dataset_mask(self.peak_df, self.trace_source)
-        trace_ids = sorted(self.peak_df.loc[source_mask, "trace_id"].dropna().unique())
-        self.traces = self.load_trace_bundle()
-        for trace_id in trace_ids:
-            # 2) Ensure the raw trace exists
-            key = f"trace_{int(trace_id)}"
-            if key not in self.traces:
-                # No raw signal for this trace_id; skip
-                continue
-            trace = self.traces[key]
-
-            # 3) Skip if missing in metadata or filtered category
-            if trace_id not in self.metadata_df.index:
-                continue
-
-            category = self.metadata_df.at[trace_id, "category"]
-            if category in (11, 12):
-                continue
-
-            # Saved indices are relative to cut_start, even when start moved.
-            offset = peaks.trace_cut_start(self.metadata_df, trace_id)
-
-            # 5) Select peaks for this trace
-            #    Use .loc on index ids (peak rows) to avoid chained assignment traps
-            peak_idx = self.peak_df.index[
-                (self.peak_df["trace_id"] == trace_id)
-                & source_mask
-                & ~peaks.bigaussian_status_mask(self.peak_df)
-            ]
-
-            for pid in peak_idx:
-                left_index = int(self.peak_df.at[pid, "left_index"])
-                right_index = int(self.peak_df.at[pid, "right_index"])
-
-                # Defensive: ensure left <= right
-                if right_index < left_index:
-                    left_index, right_index = right_index, left_index
-
-                # Apply offset to slice the *cut* segment from the raw trace
-                li = left_index + offset
-                ri = right_index + offset
-
-                # Clip to valid bounds to avoid empty slices/out-of-range
-                li = max(0, min(li, len(trace)))
-                ri = max(0, min(ri, len(trace)))
-                if ri <= li:
-                    # Nothing to measure; zero-out safely
-                    self.peak_df.at[pid, "peak_heights"] = np.nan
-                    self.peak_df.at[pid, "peak_position"] = np.nan
-                    self.peak_df.at[pid, "integral (fC)"] = np.nan
-                    continue
-
-                # Extract segment and compute
-                ycut = trace[li:ri]
-                # Your convention: peaks are negative dips
-                # maxheight = -min(ycut), position at argmin
-                local_min_idx = int(np.argmin(ycut))
-                maxheight = -float(np.min(ycut))
-
-                # Integral as provided by your helper
-                integral = misc.calc_integral(
-                    ycut, misc.us_per_sample(self.parent.sample_rate_khz)
-                )
-
-                # Write results:
-                # - peak_position in ORIGINAL frame (your previous behaviour): local_min in cut + li - offset
-                peak_pos_orig = local_min_idx + li - offset
-
-                self.peak_df.at[pid, "peak_heights"] = abs(maxheight)
-                self.peak_df.at[pid, "peak_position"] = peak_pos_orig
-                self.peak_df.at[pid, "integral (fC)"] = abs(integral)
-                self.peak_df.at[pid, "Dataset"] = self.trace_source
-
-                # (Optional but recommended) also store the updated/cut-frame position
-                self.peak_df.at[pid, "peak_position_updated"] = (
-                    local_min_idx + li
-                )  # == original + offset
-
-        self.peak_df = peaks.normalize_peak_df(self.peak_df)
-        print("Updated peak positions/heights/integrals for all traces.")
-
     def on_mouse_moved(self, pos):
         """
         Update the selected marker's x-position to follow the mouse pointer
@@ -1884,7 +1780,8 @@ class SingleEventViewer(QWidget):
         new_x = int(mouse_point.x())
 
         # Keep it in range
-        if 0 <= new_x < len(self.x):
+        last = len(self.x) if self.selected_marker_index == 1 else len(self.x) - 1
+        if 0 <= new_x <= last:
             self.update_marker_positions(self.selected_marker_index, new_x)
             # 2) Move the vertical line to match the new marker x
             if self.drag_line is not None:
@@ -2398,74 +2295,86 @@ class SingleEventViewer(QWidget):
             trace_ids = (
                 self.trace_indices if current_only else range(len(self.metadata_df))
             )
-        for tid in trace_ids:
-            if not hasattr(self, "traces") or self.traces is None:
-                if hasattr(self.parent.plot3, "traces"):
-                    self.traces = self.parent.plot3.traces
+        trace_ids = [int(tid) for tid in trace_ids]
+        metadata_df = self.metadata_df.copy()
+        progress = QProgressDialog("Loading events ...", "Cancel", 0, max(1, len(trace_ids)), self)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        try:
+            traces = self.parent.load_raw_traces(
+                mode="selected", ids=trace_ids, trace_source=self.trace_source,
+            )
+            progress.setLabelText("Recalculating event limits ...")
+            for n, tid in enumerate(trace_ids):
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    return False
+                y = traces.get(f"trace_{tid}")
+                if y is None or not len(y):
+                    continue
+                # START: walk backward from x_start to 0
+                i = x_start
+                while i >= 0 and i < len(y):
+                    if y[i] > y_thresh_start:
+                        if x_min is not None and i < x_min:
+                            i = x_min
+                        break
+                    i -= 1
+                new_start = max(i, 0)
+
+                # STOP: walk backward from len - x_stop - 1
+                i = len(y) - x_stop - 1
+                while i >= 0:
+                    if y[i] < y_thresh_stop:
+                        break
+                    i -= 1
+                new_stop = max(i, new_start + 1)
+                values = misc.event_metadata(y, self.parent.sample_rate_khz, new_start, new_stop)
+                new_start, new_stop = values["start"], values["stop"]
+                if trial_only:
+                    self.data_list[0]["pos"] = (new_start, self.y[new_start])
+                    stop_height = self.y[min(new_stop, len(self.y) - 1)]
+                    self.data_list[1]["pos"] = (new_stop, stop_height)
+                    self.update_marker_positions(0, new_x=new_start)
+                    self.update_marker_positions(1, new_x=new_stop)
+                    if hasattr(self, "trial_lines"):
+                        for line in self.trial_lines:
+                            self.plot_item.removeItem(line)
+                    self.trial_lines = []
+                    # Draw new trial lines for start_Y and stop_Y
+                    length = len(y)
+                    start_line = pg.PlotDataItem(
+                        x=[0, length / 2],
+                        y=[y_thresh_stop, y_thresh_stop],
+                        pen=pg.mkPen("g", width=2),
+                    )
+                    stop_line = pg.PlotDataItem(
+                        x=[length / 2, length],
+                        y=[stop_height, y_thresh_stop],
+                        pen=pg.mkPen("r", width=2),
+                    )
+                    self.plot_item.addItem(start_line)
+                    self.plot_item.addItem(stop_line)
+                    self.trial_lines = [start_line, stop_line]
+
                 else:
-                    self.traces = self.parent.load_raw_traces(mode="all")
-
-            if isinstance(self.traces, dict):
-                trace_key = f"trace_{tid}"
-                if trace_key not in self.traces:
-                    continue
-                y = self.traces[trace_key]
-            else:
-                if tid < 0 or tid >= len(self.traces):
-                    continue
-                y = self.traces[tid]
-
-            # START: walk backward from x_start to 0
-            i = x_start
-            while i >= 0 and i < len(y):
-                if y[i] > y_thresh_start:
-                    if x_min is not None and i < x_min:
-                        i = x_min
-                    break
-                i -= 1
-            new_start = max(i, 0)
-
-            # STOP: walk backward from len - x_stop - 1
-            i = len(y) - x_stop - 1
-            while i >= 0:
-                if y[i] < y_thresh_stop:
-                    break
-                i -= 1
-            new_stop = max(i, new_start + 1)
-            if trial_only:
-                self.data_list[0]["pos"] = (new_start, self.y[new_start])
-                self.data_list[1]["pos"] = (new_stop, self.y[new_stop])
-                self.update_marker_positions(0, new_x=new_start)
-                self.update_marker_positions(1, new_x=new_stop)
-                if hasattr(self, "trial_lines"):
-                    for line in self.trial_lines:
-                        self.plot_item.removeItem(line)
-                self.trial_lines = []
-                # Draw new trial lines for start_Y and stop_Y
-                length = len(y)
-                start_line = pg.PlotDataItem(
-                    x=[0, length / 2],
-                    y=[y_thresh_stop, y_thresh_stop],
-                    pen=pg.mkPen("g", width=2),
-                )
-                stop_line = pg.PlotDataItem(
-                    x=[length / 2, length],
-                    y=[self.y[new_stop], y_thresh_stop],
-                    pen=pg.mkPen("r", width=2),
-                )
-                self.plot_item.addItem(start_line)
-                self.plot_item.addItem(stop_line)
-                self.trial_lines = [start_line, stop_line]
-
-            else:
-                self.metadata_df.at[tid, "start"] = new_start
-                self.metadata_df.at[tid, "stop"] = new_stop
-                self.metadata_df.at[tid, "Event duration (us)"] = misc.samples_to_us(
-                    new_stop - new_start, self.parent.sample_rate_khz
-                )
-
+                    for column, value in values.items():
+                        metadata_df.loc[tid, column] = value
+                progress.setValue(n + 1)
+            if progress.wasCanceled():
+                return False
+            if not trial_only:
+                self.metadata_df = metadata_df
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+            self.warning(f"Could not recalculate event limits: {exc}")
+            return False
+        finally:
+            progress.close()
         if dialog:
             dialog.accept()
+        return True
 
     def _save_peak_df_to_hdf(self, save_to_hdf=True):
         """Helper method to save peak_df to HDF file and update parent references"""

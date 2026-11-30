@@ -208,43 +208,24 @@ def test_previews_show_every_event_including_rejected_and_empty_traces(plotting,
     assert "Detection complete" in view.plotting_progress_label.text()
 
 
-@pytest.mark.parametrize("seconds,files,count", [("0", "2", 0), ("0.5", "2", 1), ("None", "0", 1), ("", "1", 2)])
-def test_plotting_obeys_both_limits(plotting, monkeypatch, qtbot, seconds, files, count):
-    view, old, extractor, calls, _ = plotting
-    clock = [0.]
-    process = extractor.process_trace
-    def detect(trace, manager):
-        process(trace, manager)
-        clock[0] += 1.
-    extractor.process_trace = detect
-    monkeypatch.setattr(tab0.time, "monotonic", lambda: clock[0])
-    view.stop_after_time_input.setText(seconds)
+@pytest.mark.parametrize("files,count", [("0", 1), ("1", 2), ("None", 3), ("", 3)])
+def test_plotting_obeys_file_limit(plotting, qtbot, files, count):
+    view, old, _, calls, _ = plotting
     view.stop_after_input.setText(files)
     view.btn_detect_all_traces.click()
     qtbot.waitUntil(lambda: view._plotting_run is None)
     assert calls == [f"trace_{i}.tdms" for i in range(1, 1 + count)]
     assert old[0] in view.events
-    if count == 0:
-        assert view.events == old and view.analysis_mode == "manual"
 
 
-def test_paused_time_does_not_consume_processing_budget(plotting, monkeypatch, qtbot):
+def test_pause_resume_processes_all_remaining_files(plotting, qtbot):
     view, _, extractor, calls, _ = plotting
-    clock = [0.]
-    process = extractor.process_trace
-    def detect(trace, manager):
-        process(trace, manager)
-        clock[0] += 1.
-    extractor.process_trace = detect
-    monkeypatch.setattr(tab0.time, "monotonic", lambda: clock[0])
-    view.stop_after_time_input.setText("1.5")
     pause_after_first_file(view, extractor, qtbot)
-    clock[0] += 1000.
     view.automatic_resume_combo.setCurrentIndex(0)
     view.btn_resume_automatic.click()
     qtbot.waitUntil(lambda: view._plotting_run is None)
-    assert calls == ["trace_1.tdms", "trace_2.tdms"]
-    assert "Stopped at time limit" in view.plotting_progress_label.text()
+    assert calls == ["trace_1.tdms", "trace_2.tdms", "trace_3.tdms"]
+    assert "Detection complete" in view.plotting_progress_label.text()
 
 
 def test_resume_rebuilds_extractor_and_filters_with_remaining_file_budget(plotting, monkeypatch, qtbot):
@@ -305,7 +286,7 @@ def test_invalid_resume_parameters_leave_run_and_reviews_paused(plotting, monkey
     view, _, extractor, calls, _ = plotting
     pause_after_first_file(view, extractor, qtbot)
     run = view._plotting_run
-    previous = (run.extractor, run.settings, run.limits, run.next_index, run.elapsed)
+    previous = (run.extractor, run.settings, run.limits, run.next_index)
     events = list(view.events)
     warnings = []
     monkeypatch.setattr(view, "warning", warnings.append)
@@ -318,7 +299,7 @@ def test_invalid_resume_parameters_leave_run_and_reviews_paused(plotting, monkey
         lower.setText("invalid")
     view.btn_resume_automatic.click()
     assert warnings and run.state == "paused" and not view._plotting_timer.isActive()
-    assert (run.extractor, run.settings, run.limits, run.next_index, run.elapsed) == previous
+    assert (run.extractor, run.settings, run.limits, run.next_index) == previous
     assert view.events == events and calls == ["trace_1.tdms"]
     assert view.btn_resume_automatic.isEnabled() and view.event_filter_group.isEnabled()
     view.btn_stop_automatic.click()

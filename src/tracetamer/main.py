@@ -55,6 +55,7 @@ from . import tab3_pyqtgraph
 # import tab3_classvisualizer
 from . import tab4_singletrace
 from . import peaks
+from . import misc
 from .hdf_saving import staged_hdf_save
 
 
@@ -396,15 +397,11 @@ class App(QMainWindow):
         with tb.open_file(hdf_filepath, mode="r") as f:
             return [x[0] for x in self._iter_available_processed_trace_nodes(f)]
 
-    def load_raw_traces(self, mode="all", ids=None):
-        """
-        Loads the raw_traces dataset from HDF5 and returns it as a NumPy array.
-        Returns:
-            np.ndarray: The raw_traces array of shape (num_traces, threshold).
+    def load_raw_traces(self, mode="all", ids=None, trace_source="Raw traces"):
+        """Read all or selected event IDs from a raw or named denoised source.
 
-        Raises:
-            FileNotFoundError: If hdf_filepath is not valid.
-            ValueError: If raw_traces does not exist in the file structure.
+        Returns a dictionary keyed by trace name, or one array in single mode.
+        Missing IDs are omitted in selected mode, as with sparse denoised data.
         """
         hdf_filepath = self.hdf_filepath
         if not hdf_filepath or not os.path.exists(hdf_filepath):
@@ -429,10 +426,15 @@ class App(QMainWindow):
         traces = {}
         with tb.open_file(hdf_filepath, mode="r") as f:
             # Navigate to the raw_traces group
-            raw_traces = f.root.trace_data.raw_traces
+            raw_traces = (
+                f.root.trace_data.raw_traces
+                if trace_source == "Raw traces"
+                else f.root.trace_data.denoised_traces._f_get_child(trace_source)
+            )
             # List all traces
             if mode == "all":
-                trace_names = [node._v_name for node in raw_traces._f_list_nodes()]
+                trace_names = [node._v_name for node in raw_traces._f_list_nodes()
+                               if node._v_name.startswith("trace_")]
                 # PyTables lists children by node name, which puts trace_10
                 # before trace_2.  Keep the dictionary in numeric trace order
                 # because callers such as the denoiser convert its values to a
@@ -449,6 +451,8 @@ class App(QMainWindow):
                 )
             # Load each trace as a numpy array
             for name in trace_names:
+                if mode == "selected" and name not in raw_traces:
+                    continue
                 trace = raw_traces._f_get_child(name)
                 traces[name] = trace.read()  # Load data as a numpy array
         if mode == "single" and traces:
@@ -605,6 +609,32 @@ class App(QMainWindow):
             if "cut_start" not in df_.columns:
                 # copy values from "start" to "initialstart"
                 df_["cut_start"] = df_["start"]
+            metrics = ["Event duration (us)", "Mean event current (nA)",
+                       "Peak current value (nA)", "Event charge deficit (fC)"]
+            # Repair legacy missing metrics without rebuilding processed arrays
+            # or writing to the user's file during a read.
+            if all(column in df_ for column in metrics):
+                fields = metrics + ["start", "stop", "fulllength"]
+                missing = ~np.isfinite(df_.reindex(columns=fields).to_numpy(dtype=float)).all(axis=1)
+                missing |= (df_["start"] < 0) | (df_["stop"] <= df_["start"])
+                if "fulllength" in df_:
+                    missing |= df_["stop"] > df_["fulllength"]
+                if missing.any():
+                    with tb.open_file(hf_path, mode="r") as hdf:
+                        raw = hdf.root.trace_data.raw_traces
+                        rate = getattr(hdf.root.program_attributes._v_attrs,
+                                       "sample_rate_khz", self.sample_rate_khz)
+                        for index in df_.index[missing]:
+                            name = f"trace_{index}"
+                            if name not in raw:
+                                continue
+                            trace = raw._f_get_child(name).read()
+                            values = misc.event_metadata(trace, rate,
+                                                         df_.at[index, "start"], df_.at[index, "stop"])
+                            for column, value in values.items():
+                                df_.loc[index, column] = value
+                            if pd.isna(df_.at[index, "cut_start"]):
+                                df_.at[index, "cut_start"] = values["start"]
             return df_
 
         except Exception as e:
@@ -851,8 +881,8 @@ class App(QMainWindow):
         if not filename:
             return True
         if include_peaks is None:
-            include_peaks = self.current_tab == 4
-            if include_peaks and self.plot4.prepare_save() is False:
+            include_peaks = self.current_tab in (3, 4)
+            if self.current_tab == 4 and self.plot4.prepare_save() is False:
                 return False
         peak_names = {
             number: getattr(getattr(self, f"plot{number}", None), "peak_df_name", None)
@@ -869,7 +899,8 @@ class App(QMainWindow):
                     if include_peaks:
                         source = getattr(self, f"plot{self.current_tab}")
                         peak_name = (
-                            getattr(source, "peak_df_name", None) or "peak_df_tab4"
+                            getattr(source, "peak_df_name", None)
+                            or ("peak_df_tab4" if self.current_tab == 4 else "peak_df_1")
                         )
                         if self.save_peak_df(name=peak_name, _staged=True) is False:
                             raise OSError("Peak data could not be saved.")
@@ -902,16 +933,24 @@ class App(QMainWindow):
         return True
 
     def reset_program(self):
-        """Prompts to save, then resets the application if the user confirms."""
+        """Save the analysis, or confirm discarding extraction progress, then restart."""
         if not self.hdf_filepath:
-            self.warning("No HDF5 file loaded. Please load or create a file first.")
-            return
-        success = self.save_hdf()
-        if success:
-            QtCore.QProcess.startDetached(sys.executable, sys.orig_argv[1:])
-            self.close()
-        else:
+            reply = QMessageBox.question(
+                self,
+                "Restart without an HDF5 file?",
+                "An HDF5 file has not been created yet. Until you create one in Tab 1, "
+                "all progress from event extraction may be discarded when restarting."
+                "\n\nDo you want to continue and restart the program?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        elif not self.save_hdf():
             self.warning("Save failed. Reset cancelled.")
+            return
+        QtCore.QProcess.startDetached(sys.executable, sys.orig_argv[1:])
+        self.close()
 
     def closeEvent(self, event):
         """

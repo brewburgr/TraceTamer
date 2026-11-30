@@ -85,7 +85,6 @@ class ClassVisualizer(QWidget):
         self.current_page = 0
         self.total_traces = 0
         self.traceoffset = 0
-        self.traces = None
 
         # We'll store the numeric code of the currently displayed category
         self.current_category = 0
@@ -305,45 +304,10 @@ class ClassVisualizer(QWidget):
         self.catbuttons = []
         self.setup_category_buttons()
         # Re-display
-        self.traces = self.load_trace_source(self.trace_source)
         self.display_traces()
         # Ensure keyboard focus on the canvas
         self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.canvas.setFocus()
-
-    def load_trace_source(self, loadname):
-        """Load the currently selected trace source for tab3."""
-        if loadname == "Raw traces" or not loadname:
-            return self.parent.load_raw_traces()
-
-        hf_path = self.parent.hdf_filepath
-        if not hf_path or not os.path.exists(hf_path):
-            return self.parent.load_raw_traces()
-
-        with tb.open_file(hf_path, mode="r") as f:
-            if not hasattr(f.root, "trace_data") or not hasattr(
-                f.root.trace_data, "denoised_traces"
-            ):
-                return self.parent.load_raw_traces()
-
-            denoised_supergrp = f.root.trace_data.denoised_traces
-            if not hasattr(denoised_supergrp, loadname):
-                return self.parent.load_raw_traces()
-
-            denoised_subgrp = getattr(denoised_supergrp, loadname)
-            trace_nodes = [
-                node
-                for node in denoised_subgrp._f_list_nodes()
-                if node._v_name.startswith("trace_")
-            ]
-            trace_nodes = sorted(
-                trace_nodes, key=lambda node: int(node._v_name.split("_")[1])
-            )
-            return {
-                node._v_name: node.read()
-                for node in trace_nodes
-                if node._v_name.startswith("trace_")
-            }
 
     def is_data_denoised(self):
         """
@@ -450,8 +414,8 @@ class ClassVisualizer(QWidget):
         self.refresh_trace_source_combo(default_text="Raw traces")
 
         # Recalculate metadata button
-        self.recalc_button = QPushButton("Recalculate\nmetadata")
-        self.recalc_button.clicked.connect(self.recalculate_metadata)
+        self.recalc_button = QPushButton("Recalculate\npeaks/metadata")
+        self.recalc_button.clicked.connect(self.show_recalculation_dialog)
         self.qt_buttons.append(self.recalc_button)
         self.bottom_controls_layout.addWidget(self.recalc_button)
 
@@ -1165,24 +1129,14 @@ class ClassVisualizer(QWidget):
         # get the indices of the traces to display
         indices_to_display = indices[lowind:highind]
         self.countcap = highind - lowind
-        # Load the currently selected trace bundle.
-        if self.traces is None:
-            self.traces = self.load_trace_source(
-                getattr(self, "trace_source", "Raw traces")
-            )
-
-        if isinstance(self.traces, dict):
-            display_pairs = [
-                (int(i), self.traces[f"trace_{i}"])
-                for i in indices_to_display
-                if f"trace_{i}" in self.traces
-            ]
-        else:
-            display_pairs = [
-                (int(i), self.traces[i])
-                for i in indices_to_display
-                if 0 <= int(i) < len(self.traces)
-            ]
+        traces = self.parent.load_raw_traces(
+            mode="selected", ids=[int(i) for i in indices_to_display],
+            trace_source=self.trace_source,
+        )
+        display_pairs = [
+            (int(i), traces[f"trace_{i}"])
+            for i in indices_to_display if f"trace_{i}" in traces
+        ]
         self.indices_to_display = [trace_id for trace_id, _ in display_pairs]
         self.traces_to_display = [trace for _, trace in display_pairs]
         self.countcap = len(display_pairs)
@@ -1610,49 +1564,118 @@ class ClassVisualizer(QWidget):
             if x == "Load2":
                 dialog.exec()
 
-    def recalculate_metadata(self, event=None):
-        # create progress bar:
-        progress = QProgressDialog(
-            "Loading all events ...",
-            "Cancel",
-            0,
-            2,
-            self,
+    def show_recalculation_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Recalculate peaks/metadata")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"Event source: {self.trace_source}"))
+        metadata_check = QCheckBox("Metadata: mean/peak current and ECD")
+        metadata_check.setChecked(True)
+        layout.addWidget(metadata_check)
+        peak_check = QCheckBox("Peaks: minimum positions, heights and integrals")
+        has_peaks = getattr(self, "peak_df", None) is not None and not self.peak_df.empty
+        peak_check.setEnabled(has_peaks)
+        peak_check.setChecked(has_peaks)
+        layout.addWidget(peak_check)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        if self.traces is None:
-            self.traces = self.parent.load_raw_traces()
+        run_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        run_button.setText("Recalculate")
+        for check in (metadata_check, peak_check):
+            check.toggled.connect(lambda: run_button.setEnabled(
+                metadata_check.isChecked() or peak_check.isChecked()
+            ))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.recalculate(metadata_check.isChecked(), peak_check.isChecked())
 
-        # update the progress bar
-        progress.setValue(1)
-        progress.setLabelText("Calculating mean/peak/ECD ...")
-        for i in self.metadata_df.index:
-            # check for category
-            cat = self.metadata_df.at[i, "category"]
-            if cat == 11 or cat == 12:
-                continue
-            # get current start and end
-
-            start = self.metadata_df.at[i, "start"]
-            end = self.metadata_df.at[i, "stop"]
-            if not np.isnan(start) and not np.isnan(end):
-                start = int(start)
-                end = int(end)
-                trace = self.traces[f"trace_{i}"]
-                cut_trace = trace[start:end]
-                mean_ = cut_trace.mean()
-                peak_ = cut_trace.min()
-                ECD = misc.charge_deficit_fC(
-                    mean_, end - start, self.parent.sample_rate_khz
-                )
-                self.metadata_df.at[i, "Mean event current (nA)"] = mean_
-                self.metadata_df.at[i, "Peak current value (nA)"] = peak_
-                self.metadata_df.at[i, "Event charge deficit (fC)"] = ECD
-        # close progress bar
-        progress.setValue(2)
-        progress.close()
-        print(
-            "Successfully recalculated metadata (Mean/peak event current (nA), Event charge deficit (ECD))"
-        )
+    def recalculate(self, metadata=True, peak_values=True):
+        """Recalculate the selected values with one temporary event load."""
+        if not metadata and not peak_values:
+            return False
+        if peak_values and (getattr(self, "peak_df", None) is None or self.peak_df.empty):
+            self.warning("Load a peak analysis before recalculating peaks.")
+            return False
+        metadata_df = self.metadata_df.copy()
+        peak_df = self.peak_df.copy() if peak_values else None
+        indices = metadata_df.index[~metadata_df["category"].isin([11, 12])].tolist()
+        if peak_values:
+            source_mask = (peaks.peak_dataset_mask(peak_df, self.trace_source)
+                           & ~peaks.bigaussian_status_mask(peak_df))
+            if not metadata:
+                peak_ids = set(peak_df.loc[source_mask, "trace_id"])
+                indices = [i for i in indices if i in peak_ids]
+        progress = QProgressDialog("Loading all events ...", "Cancel", 0, max(1, len(indices)), self)
+        progress.setWindowTitle("Recalculating")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        try:
+            traces = self.parent.load_raw_traces(
+                mode="selected", ids=[int(i) for i in indices], trace_source=self.trace_source,
+            )
+            values = "metadata and peaks" if metadata and peak_values else (
+                "metadata" if metadata else "peak positions and integrals"
+            )
+            progress.setLabelText(f"Recalculating {values} ...")
+            for n, i in enumerate(indices):
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    return False
+                trace = traces.get(f"trace_{i}")
+                if trace is None:
+                    continue
+                if metadata:
+                    start, end = metadata_df.at[i, "start"], metadata_df.at[i, "stop"]
+                    if pd.notna(start) and pd.notna(end):
+                        start, end = int(start), int(end)
+                        cut_trace = trace[start:end]
+                        mean_ = cut_trace.mean()
+                        metadata_df.at[i, "Mean event current (nA)"] = mean_
+                        metadata_df.at[i, "Peak current value (nA)"] = cut_trace.min()
+                        metadata_df.at[i, "Event charge deficit (fC)"] = misc.charge_deficit_fC(
+                            mean_, end - start, self.parent.sample_rate_khz
+                        )
+                if peak_values:
+                    offset = peaks.trace_cut_start(metadata_df, i)
+                    peak_idx = peak_df.index[(peak_df["trace_id"] == i) & source_mask]
+                    for pid in peak_idx:
+                        left = int(peak_df.at[pid, "left_index"])
+                        right = int(peak_df.at[pid, "right_index"])
+                        if right < left:
+                            left, right = right, left
+                        li = max(0, min(left + offset, len(trace)))
+                        ri = max(0, min(right + offset, len(trace)))
+                        if ri <= li:
+                            peak_df.loc[pid, ["peak_heights", "peak_position", "integral (fC)"]] = np.nan
+                            continue
+                        ycut = trace[li:ri]
+                        local_min_idx = int(np.argmin(ycut))
+                        peak_df.at[pid, "peak_heights"] = abs(-float(np.min(ycut)))
+                        peak_df.at[pid, "peak_position"] = local_min_idx + li - offset
+                        peak_df.loc[pid, "peak_position_updated"] = local_min_idx + li
+                        peak_df.at[pid, "integral (fC)"] = abs(misc.calc_integral(
+                            ycut, misc.us_per_sample(self.parent.sample_rate_khz)
+                        ))
+                        peak_df.at[pid, "Dataset"] = self.trace_source
+                progress.setValue(n + 1)
+            if progress.wasCanceled():
+                return False
+            if peak_values:
+                self.peak_df = peaks.normalize_peak_df(peak_df)
+            if metadata:
+                self.metadata_df = metadata_df
+        except (OSError, ValueError, TypeError, KeyError, tb.NoSuchNodeError, tb.HDF5ExtError) as exc:
+            self.warning(f"Could not recalculate events: {exc}")
+            return False
+        finally:
+            progress.close()
+        self.display_traces()
+        return True
 
     def save_traces_to_file(
         self,
@@ -1667,22 +1690,22 @@ class ClassVisualizer(QWidget):
         textsizefactor=1.25,
     ):
         """
-        Exports a grid of subplots, each containing one trace from 'indices',
-        to a PNG/SVG/PDF file (depending on extension).
-        We do not reference shared_dict; we rely on:
-        - self.traces[trace_index] for the waveform
-        - self.metadata_df['start_idx'][trace_index], self.metadata_df['stop_idx'][trace_index] if needed
-        - self.plot_trace(...) to do the actual plotting logic
+        Export the requested event IDs from the active source to a figure.
         """
         progress = QProgressDialog(
-            "Loading all events ...",
+            "Loading selected events ...",
             "Cancel",
             0,
             2,
             self,
         )
-        if self.traces is None:
-            self.traces = self.parent.load_raw_traces()
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        traces = self.parent.load_raw_traces(
+            mode="selected", ids=[int(i) for i in indices],
+            trace_source=self.trace_source,
+        )
         progress.setValue(1)
         progress.setLabelText("Preparing figure ...")
         num_plots = len(indices)
@@ -1697,18 +1720,11 @@ class ClassVisualizer(QWidget):
         for idx, trace_index in enumerate(indices):
             ax = axes[idx]
 
-            # 1) Load the waveform from self.traces
-            if isinstance(self.traces, dict):
-                trace_key = f"trace_{trace_index}"
-                if trace_key not in self.traces:
-                    print(f"Skipping missing trace index {trace_index}")
-                    continue
-                rawtrace = self.traces[trace_key]
-            else:
-                if trace_index < 0 or trace_index >= len(self.traces):
-                    print(f"Skipping invalid trace index {trace_index}")
-                    continue
-                rawtrace = self.traces[trace_index]
+            trace_key = f"trace_{trace_index}"
+            if trace_key not in traces:
+                print(f"Skipping missing trace index {trace_index}")
+                continue
+            rawtrace = traces[trace_key]
 
             # 3) Decide if we show scalebar
             # if same_scale_x and same_scale_y and idx != 0, we skip scalebar, else we keep scalebar0

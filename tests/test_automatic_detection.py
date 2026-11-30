@@ -102,29 +102,14 @@ def test_events_outside_limited_target_do_not_prompt(automatic_run, monkeypatch)
     assert old[0] in view.events and old[3] in view.events
 
 
-@pytest.mark.parametrize("seconds,file_limit,count", [
-    ("", "2", 3), ("None", "2", 3), ("0", "2", 0), ("0.5", "2", 1),
-    ("1.5", "2", 2), ("10", "0", 1), ("10", "1", 2),
-])
-def test_time_and_file_limits_work_together(automatic_run, monkeypatch, seconds, file_limit, count):
-    view, old, calls, _, extractor = automatic_run
-    clock = [0.]
-    process = extractor.process_trace
-    def detect(trace, manager):
-        process(trace, manager)
-        clock[0] += 1.
-    extractor.process_trace = detect
-    monkeypatch.setattr(tab0.time, "monotonic", lambda: clock[0])
-    view.stop_after_time_input.setText(seconds)
+@pytest.mark.parametrize("file_limit,count", [("", 3), ("None", 3), ("0", 1), ("1", 2), ("2", 3)])
+def test_file_limit_preserves_events_outside_target(automatic_run, file_limit, count):
+    view, old, calls, _, _ = automatic_run
     view.stop_after_input.setText(file_limit)
     view.on_detect_all_traces_clicked()
     assert calls == [event.file for event in old[1:1 + count]]
     assert all(event in view.events for event in old[1 + count:])
     assert old[0] in view.events
-    if seconds in ("0", "0.5", "1.5"):
-        assert "time limit" in view.detection_status_label.text()
-    if count == 0:
-        assert view.events == old and view.analysis_mode == "manual"
 
 
 @pytest.mark.parametrize("after", [0, 1])
@@ -182,8 +167,6 @@ def test_failed_append_keeps_old_events_and_discards_partial_detection(automatic
 
 @pytest.mark.parametrize("field,value", [
     ("stop_after_input", "-1"), ("stop_after_input", "1.5"), ("stop_after_input", "abc"),
-    ("stop_after_time_input", "-1"), ("stop_after_time_input", "nan"),
-    ("stop_after_time_input", "inf"), ("stop_after_time_input", "abc"),
 ])
 def test_invalid_limits_leave_analysis_unchanged(automatic_run, monkeypatch, field, value):
     view, old, calls, dialogs, _ = automatic_run

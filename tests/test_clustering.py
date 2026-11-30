@@ -108,6 +108,10 @@ def test_capacity_tracks_assignments_and_all_mode(clustered_view):
 @pytest.mark.parametrize("confirm", [False, True])
 def test_all_categories_warn_before_overriding_and_keep_nonfinite_events(clustered_view, qtbot, monkeypatch, confirm):
     view = clustered_view
+    # Fallback metrics make the excluded event plottable, but its waveform row
+    # remains unavailable to automatic clustering.
+    assert np.isfinite(view.metadata_df.loc[9, [view.labeldim1, view.labeldim2]].to_numpy(dtype=float)).all()
+    assert not np.isfinite(view.traces[9]).all()
     before = view.metadata_df.copy(deep=True)
     questions = []
     def answer(*args):

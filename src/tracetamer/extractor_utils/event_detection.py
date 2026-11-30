@@ -32,12 +32,15 @@ from typing import Any
 class EventExtractor:
     def __init__(self, traces_manager: TracesManager,
                   rules: EventRules, 
-                  baseline_method: BaselineEstimator, denoiser=None) -> None:
+                  baseline_method: BaselineEstimator, denoiser=None, *,
+                  filter_after_downsampling=False, slice_points=False) -> None:
         
         self.traces_manager = traces_manager
         self.baseline_estimator = baseline_method
         self.rules = rules
         self.denoiser = denoiser
+        self.filter_after_downsampling = filter_after_downsampling
+        self.slice_points = slice_points
         self.reset_report()
 
     def reset_report(self) -> None:
@@ -53,7 +56,7 @@ class EventExtractor:
 
     def downsample_traces(self, factor: int) -> None:
         for trace in self.traces_manager:
-            trace.downsample(factor)
+            trace.downsample(factor, slice_points=self.slice_points)
 
     def threshold_points(self) -> np.ndarray:
         for trace in self.traces_manager:
@@ -105,7 +108,7 @@ class EventExtractor:
         return event_manager
 
     def prepare_trace(self, trace: Trace) -> None:
-        """Apply full-trace denoising, downsample, then estimate/remove the baseline.
+        """Apply the selected preprocessing order, then estimate/remove the baseline.
 
         The baseline is estimated with the neighbouring files' samples attached
         either side, so that where a recording was split across files the
@@ -114,8 +117,10 @@ class EventExtractor:
         trace back on itself, which counts a blockade still under way at the
         cut twice over and drags the baseline down into it.
         """
-        trace.denoise(self.denoiser)
-        trace.downsample(self.rules['decimate factor'])
+        trace.denoise(self.denoiser,
+                      filter_after_downsampling=self.filter_after_downsampling,
+                      slice_points=self.slice_points)
+        trace.downsample(self.rules['decimate factor'], slice_points=self.slice_points)
         data = trace.get_detection_data(downsampled=True)
         before, after = self._context_detection_data(trace)
         if before.size or after.size:
@@ -148,11 +153,8 @@ class EventExtractor:
         # This trace is loaded already, so hold its own edges for its neighbours.
         self.traces_manager.cache_edges(index, samples * factor)
         raw_before, raw_after = self.traces_manager.context_for(index, samples * factor)
-        # A causal denoiser starts up over the first samples it is handed, so
-        # the trailing context is filtered behind the trace's own tail and that
-        # part dropped again. The leading context needs no such care: its join
-        # with the trace is at its far end, by which point the filter has
-        # settled.
+        # Filter trailing context behind the trace's own tail and drop that
+        # tail afterwards, reducing filter edge effects at the join.
         warmup = empty
         if raw_after.size and self.denoiser is not None:
             take = (min(len(trace.get_data()), raw_after.size) // factor) * factor
@@ -174,13 +176,20 @@ class EventExtractor:
         """
         if not raw.size:
             return np.empty(0)
-        if self.denoiser is not None:
+        if self.denoiser is not None and not self.filter_after_downsampling:
             raw = self.denoiser(raw, trace.get_time_increment())
-        if drop_raw:
+        if not self.filter_after_downsampling or self.denoiser is None:
             raw = raw[drop_raw:]
-        if not len(raw):
+            drop_raw = 0
+        if not raw.size:
             return np.empty(0)
-        return decimate_no_transient(raw, factor) if factor > 1 else np.asarray(raw, float)
+        # Keep the warm-up samples through filtering, including when it follows
+        # downsampling. Both paths retain sample k at raw index k * factor.
+        samples = (raw[::factor] if self.slice_points else
+                   decimate_no_transient(raw, factor) if factor > 1 else np.asarray(raw, float))
+        if self.denoiser is not None and self.filter_after_downsampling:
+            samples = self.denoiser(samples, trace.get_time_increment() * factor)
+        return samples[drop_raw // factor:]
 
     def is_kickout(self, event: Event) -> bool:
         """Whether the event's raw peak-to-peak range marks it as a kickout.

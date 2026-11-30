@@ -105,7 +105,7 @@ class TraceDenoiser:
         sample_rate = 1.0 / time_increment
         cutoff = self.cutoff_khz * 1000
         if not np.isfinite(cutoff) or not 0 < cutoff < sample_rate / 2:
-            raise ValueError("Denoising cutoff must be positive and below half the raw sample rate.")
+            raise ValueError("Denoising cutoff must be positive and below half the sample rate of the signal being filtered.")
         if not 1 <= self.order <= 40:
             raise ValueError("Denoising order must be between 1 and 40.")
         designer = {"Bessel": bessel, "Butterworth": butter}[self.method]

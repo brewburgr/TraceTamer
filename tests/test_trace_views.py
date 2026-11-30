@@ -9,9 +9,7 @@ from tracetamer.tab4_singletrace import SingleEventViewer
 
 def test_tab3_raw_source_uses_numeric_trace_order(app, legacy_hdf_path):
     app.hdf_filepath = str(legacy_hdf_path)
-    view = SimpleNamespace(parent=app)
-
-    traces = ClassVisualizer.load_trace_source(view, "Raw traces")
+    traces = app.load_raw_traces()
 
     assert list(traces) == [f"trace_{index}" for index in range(10)]
     assert len(traces["trace_9"]) == 12646

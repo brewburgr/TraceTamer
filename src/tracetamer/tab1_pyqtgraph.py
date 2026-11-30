@@ -1631,17 +1631,20 @@ class LoadAndHistPyQtGraph(QWidget):
             progress_dialog.show()
 
         for i, arr in enumerate(self.raw_traces_mem):
+            previous = self.tab0_event_bounds[i] if self.tab0_event_bounds is not None else None
             if len(arr) < th:
                 self.filtered_mem[i, : len(arr)] = arr
                 self.filtered_mem[i, len(arr) :] = np.zeros(th - len(arr))
-                previous = self.tab0_event_bounds[i] if self.tab0_event_bounds is not None else None
                 start_idx, stop_idx = self.calculate_event_bounds(arr, eventlength, previous_bounds=previous)
                 if self._is_valid_event_bounds(start_idx, stop_idx, len(arr)):
                     self._store_processed_event(i, arr, start_idx, stop_idx)
                 else:
+                    self._store_event_metadata(i, arr, previous_bounds=previous)
                     self.metadata_df.loc[i, "category"] = 12
                     self._mark_processing_problem(i)
             else:
+                start_idx, stop_idx = self.calculate_event_bounds(arr, eventlength, previous_bounds=previous)
+                self._store_event_metadata(i, arr, start_idx, stop_idx, previous)
                 self.metadata_df.loc[i, "category"] = 11
                 self._mark_filtered_event(i)
 
@@ -1759,14 +1762,9 @@ class LoadAndHistPyQtGraph(QWidget):
         return points, len(trace) - points
 
     def _is_valid_event_bounds(self, start_idx, stop_idx, trace_len):
-        return (
-            start_idx is not None
-            and stop_idx is not None
-            and 0 <= start_idx < stop_idx <= trace_len
-        )
+        return misc.valid_event_bounds(start_idx, stop_idx, trace_len)
 
     def _store_processed_event(self, row_idx, trace, start_idx, stop_idx):
-        event_trace = trace[start_idx:stop_idx]
         stretched = np.interp(
             np.linspace(0, 1, self.threshold),
             np.linspace(0, 1, len(trace)),
@@ -1776,23 +1774,13 @@ class LoadAndHistPyQtGraph(QWidget):
         # ensure t-SNE works
         self.stretch_mem[row_idx] = stretched
         self.metadata_df.loc[row_idx, "category"] = 0
-        self.metadata_df.loc[row_idx, "start"] = start_idx
-        self.metadata_df.loc[row_idx, "cut_start"] = start_idx
-        self.metadata_df.loc[row_idx, "stop"] = stop_idx
-        self.metadata_df.loc[row_idx, "fulllength"] = len(trace)
-        n_samples = stop_idx - start_idx
-        self.metadata_df.loc[row_idx, "Event duration (us)"] = misc.samples_to_us(
-            n_samples, self.sample_rate_khz
-        )
-        self.metadata_df.loc[row_idx, "Mean event current (nA)"] = float(
-            event_trace.mean()
-        )
-        self.metadata_df.loc[row_idx, "Peak current value (nA)"] = float(
-            event_trace.min()
-        )
-        self.metadata_df.loc[row_idx, "Event charge deficit (fC)"] = float(
-            misc.charge_deficit_fC(event_trace.mean(), n_samples, self.sample_rate_khz)
-        )
+        self._store_event_metadata(row_idx, trace, start_idx, stop_idx)
+
+    def _store_event_metadata(self, row_idx, trace, start=None, stop=None, previous_bounds=None):
+        values = misc.event_metadata(trace, self.sample_rate_khz, start, stop, previous_bounds)
+        for column, value in values.items():
+            self.metadata_df.loc[row_idx, column] = value
+        self.metadata_df.loc[row_idx, "cut_start"] = values["start"]
 
     def _mark_filtered_event(self, row_idx):
         self.filtered_mem[row_idx] = np.nan
@@ -2196,12 +2184,11 @@ class LoadAndHistPyQtGraph(QWidget):
                         self.parent.datapath = pa.file_location
 
             # Read metadata
-            store = pd.HDFStore(hf_path, mode="r")
-            if "/trace_metadata/trace_metadata_table" in store:
-                self.metadata_df = store["/trace_metadata/trace_metadata_table"]
+            metadata = self.parent.load_metadata_df()
+            if metadata is not None:
+                self.metadata_df = metadata
                 if "Timestamps" in self.metadata_df:
                     self.timestamps = self.metadata_df["Timestamps"].to_numpy(copy=True)
-            store.close()
 
             # Update UI
             self.btn_threshold.setText(

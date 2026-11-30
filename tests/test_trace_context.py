@@ -214,10 +214,10 @@ def test_joining_is_repeatable_and_does_not_join_twice():
 
 # --- the control in Tab 0 --------------------------------------------------
 
-def test_join_control_sits_with_the_input_files_and_drives_both_halves(app):
+def test_join_control_sits_in_other_settings_and_drives_both_halves(app):
     """One switch for the one assumption: adjacent files, adjacent samples."""
     view = app.plot0
-    assert view.join_traces_check.parentWidget() is view.file_list.parentWidget()
+    assert view.join_traces_check.parentWidget() is view.other_settings_group
     assert view.join_traces_check.isChecked(), "the default is one recording"
     assert view.join_traces_check.text() == "Join events between traces"
     assert view.join_traces_check.toolTip()

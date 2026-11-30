@@ -415,8 +415,8 @@ class TraceVisualizerPyQtGraph(QWidget):
             "cyan",
             "#bcbd22",
             "black",
-            "white",
-            "white",
+            "#808080",
+            "#d81b60",
         ]
         self.symbols = ["o", "^", "s", "o", "v", "D", "*", "^", "p", "o", "h", "o", "o"]
         self.symbol_map = {
@@ -1462,12 +1462,19 @@ class TraceVisualizerPyQtGraph(QWidget):
                 self.trace_view_item.setTitle("Selected events (n=0)")
                 return
 
-            # Display all traces
-            display_indices = valid_indices
-            if len(display_indices) == 1:
-                trace_title = f"Selected event (n={len(valid_indices)}), index={display_indices[0]}"
+            # Availability follows the selected representation, not category:
+            # reassigning an event does not rebuild its processed row.
+            available = np.isfinite(self.traces[valid_indices]).all(axis=1)
+            display_indices = valid_indices[available]
+            if len(valid_indices) == 1:
+                trace_title = f"Selected event (n={len(valid_indices)}), index={valid_indices[0]}"
             else:
                 trace_title = f"Selected events (n={len(valid_indices)})"
+            if not available.all():
+                trace_title += (
+                    '<br><span style="color: red;">one or more of the selected events are not in'
+                    '<br>the 2D array used here for plotting</span>'
+                )
 
             # Calculate line width once
             line_width = 1
@@ -1512,6 +1519,10 @@ class TraceVisualizerPyQtGraph(QWidget):
 
             # Update title
             self.trace_view_item.setTitle(trace_title)
+            # PlotItem reserves 30 px even for multi-line titles by default.
+            title_height = max(30, self.trace_view_item.titleLabel.itemRect().height())
+            self.trace_view_item.titleLabel.setMaximumHeight(title_height)
+            self.trace_view_item.layout.setRowFixedHeight(0, title_height)
 
         except Exception as e:
             import traceback
@@ -2283,9 +2294,12 @@ class TraceVisualizerPyQtGraph(QWidget):
             selected_categories = [number for number, box in self.checkboxes if box.isChecked()]
             scope = (self.metadata_df["category"].isin(selected_categories).to_numpy()
                      if selected_only else np.ones(len(coordinates), dtype=bool))
-            included = scope & np.isfinite(coordinates).all(axis=1)
+            traces = np.asarray(self.traces)
+            if traces.ndim != 2 or len(traces) != len(coordinates):
+                raise ValueError("The selected 2D trace array and event metadata must have matching rows.")
+            included = scope & np.isfinite(coordinates).all(axis=1) & np.isfinite(traces).all(axis=1)
             if not included.any():
-                raise ValueError("No included events have finite coordinates on both current axes.")
+                raise ValueError("No included events have finite coordinates and usable processed traces.")
             slots = self.clustering_slots()
             count = self.clustering_count_box.value()
             if not 1 <= count <= len(slots):
@@ -2310,7 +2324,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         excluded = int((scope & ~included).sum())
         message = f"Running {method} on the current 2D representation..."
         if excluded:
-            message += f"\nKeeping assignments for {excluded} event(s) without finite coordinates."
+            message += f"\nKeeping assignments for {excluded} event(s) without finite coordinates or usable processed traces."
         self.clustering_progress = QProgressDialog(message, "Cancel", 0, 0, self)
         self.clustering_progress.setWindowTitle(f"Running {method}...")
         self.clustering_progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -2836,6 +2850,13 @@ class TraceVisualizerPyQtGraph(QWidget):
         except (ImportError, TypeError, ValueError) as exc:
             self.warning(f"Invalid {method} parameters: {exc}")
             return
+
+        if excluded_nonfinite:
+            self.warning(
+                f"{excluded_nonfinite} selected event(s) contain NaN or infinite values "
+                "in the selected 2D trace array and will be ignored. "
+                f"{method} will continue with the remaining {sample_count} events."
+            )
 
         exclusion_message = (
             f"\nExcluded {excluded_nonfinite} event(s) containing NaN/inf."

@@ -1,9 +1,59 @@
 from datetime import datetime
 
 import pandas as pd
+import pytest
 import tables as tb
 
 from tracetamer import main
+
+
+@pytest.mark.parametrize("tab", [0, 1])
+@pytest.mark.parametrize("continue_restart", [False, True])
+def test_restart_without_hdf_confirms_before_discarding_progress(app, monkeypatch, tab, continue_restart):
+    app.tab_widget.setCurrentIndex(tab)
+    files = ["recording.tdms"]
+    app.plot0.tdms_files = files
+    dialogs, launches, closes = [], [], []
+    buttons = main.QMessageBox.StandardButton
+
+    def confirm(*args):
+        dialogs.append(args)
+        return buttons.Yes if continue_restart else buttons.No
+
+    monkeypatch.setattr(main.QMessageBox, "question", confirm)
+    monkeypatch.setattr(main.QtCore.QProcess, "startDetached", lambda *args: launches.append(args))
+    monkeypatch.setattr(app, "close", lambda: closes.append(True))
+    monkeypatch.setattr(app, "save_hdf", lambda: pytest.fail("No HDF5 file to save"))
+    monkeypatch.setattr(app, "warning", lambda msg: pytest.fail(msg))
+
+    app.reset_button.click()
+
+    assert len(dialogs) == 1
+    _, _, text, choices, default = dialogs[0]
+    assert "HDF5 file has not been created yet" in text
+    assert "Tab 1" in text and "event extraction" in text
+    assert choices == buttons.Yes | buttons.No
+    assert default == buttons.No
+    assert launches == ([(main.sys.executable, main.sys.orig_argv[1:])] if continue_restart else [])
+    assert closes == ([True] if continue_restart else [])
+    assert app.plot0.tdms_files is files
+    assert app.hdf_filepath is None
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_restart_with_hdf_requires_successful_save(app, monkeypatch, saved):
+    app.hdf_filepath = "analysis.h5"
+    calls, warnings = [], []
+    monkeypatch.setattr(app, "save_hdf", lambda: calls.append("save") or saved)
+    monkeypatch.setattr(main.QtCore.QProcess, "startDetached", lambda *args: calls.append("restart"))
+    monkeypatch.setattr(app, "close", lambda: calls.append("close"))
+    monkeypatch.setattr(app, "warning", warnings.append)
+    monkeypatch.setattr(main.QMessageBox, "question", lambda *args: pytest.fail("HDF5 already exists"))
+
+    app.reset_program()
+
+    assert calls == (["save", "restart", "close"] if saved else ["save"])
+    assert warnings == ([] if saved else ["Save failed. Reset cancelled."])
 
 
 def test_application_starts_with_current_controls(app):

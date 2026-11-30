@@ -227,7 +227,7 @@ def test_umap_worker_preserves_excluded_rows_and_metadata(app, legacy_hdf_path, 
     panel.run_embedding()
     qtbot.waitUntil(lambda: not panel.embedding_is_running(), timeout=180000)
 
-    assert warnings == []
+    assert len(warnings) == 1 and "1 selected event(s)" in warnings[0]
     assert panel.current_embedding_method == "UMAP"
     assert panel.embedding_result.shape == (len(original_metadata), 2)
     assert np.isfinite(panel.embedding_result[:-1]).all()
@@ -309,7 +309,7 @@ def test_isomap_worker_preserves_excluded_rows_and_metadata(
     panel.run_embedding()
     qtbot.waitUntil(lambda: panel.embedding_thread is None, timeout=10000)
 
-    assert warnings == []
+    assert len(warnings) == 1 and "1 selected event(s)" in warnings[0]
     assert panel.current_embedding_method == "Isomap"
     assert panel.embedding_result.shape == (len(metadata_before), 2)
     assert np.isfinite(panel.embedding_result[:-1]).all()

@@ -585,45 +585,38 @@ def test_filter_quantities_use_raw_core_and_correct_physical_units(factor):
                                    "peak_current": 5., "mean_current": -3.5})
 
 
-def test_inputs_and_detection_sit_side_by_side_with_settings_in_dialogs(app, qapp):
-    """The row kept on screen, and the panels moved out of it into windows.
-
-    Trace pre-processing, baseline estimation and the event filters are set
-    once and then watched rather than used, so they live in their own windows
-    and leave the width to the input list and the plots.
-    """
+def test_compact_detection_controls_with_one_extended_settings_dialog(app, qapp):
     view = app.plot0
     titles = [view.controls_layout.itemAt(i).widget().title() for i in range(3)]
-    assert titles == ["Input files", "Detection parameters", "Settings"]
+    assert titles == ["Input files", "Detection parameters", "Filter events"]
     assert [view.controls_layout.itemAt(i).widget().parentWidget() is view.top_controls
             for i in range(3)] == [True, True, True]
     # The settings panels are in windows of their own, not in the row.
-    assert view.manual_filter_group.window().windowTitle() == "Filter events"
+    assert view.manual_filter_group.window() is view.window()
+    assert view.event_filter_group.parentWidget() is view.top_controls
     dialog_titles = {dialog.windowTitle() for dialog in view._settings_dialogs}
-    assert dialog_titles == {"Trace pre-processing", "Baseline estimation",
-                             "Filter events"}
-    for group, dialog in [(view.preprocessing_group, "Trace pre-processing"),
-                          (view.baseline_group, "Baseline estimation"),
-                          (view.event_filter_group, "Filter events")]:
-        assert group.window().windowTitle() == dialog
+    assert dialog_titles == {"Extended settings"}
+    for group in (view.preprocessing_group, view.baseline_group,
+                  view.extended_detection_group, view.other_settings_group):
+        assert group.window().windowTitle() == "Extended settings"
         assert group.window() is not view.window()
         assert not group.window().isVisible()
-    assert view.downsample_input.window().windowTitle() == "Trace pre-processing"
+    assert view.downsample_input.window() is view.extended_settings_dialog
 
-    # Each button opens its own window and leaves it open, so a panel left up
-    # keeps tracking the event on display.
     buttons = {button.text(): button for button in view.findChildren(QPushButton)}
-    buttons["Event filters\u2026"].click()
-    assert view.event_filter_group.window().isVisible()
+    buttons["Extended settings\u2026"].click()
+    assert view.preprocessing_group.window().isVisible()
+    assert "Event filters\u2026" not in buttons
 
     app.showNormal()
     app.resize(1800, 1000)
     qapp.processEvents()
     assert abs(view.time_increment_input.geometry().center().y()
                - view.input_file_count_label.geometry().center().y()) <= 1
-    assert abs(view.time_increment_input.geometry().center().y()
+    assert abs(view.input_file_count_label.geometry().center().y()
                - view.btn_toggle_file_inclusion.geometry().center().y()) <= 1
     assert view.detection_parameters_group.geometry().left() > view.file_list.geometry().left()
+    assert view.detection_parameters_group.layout().rowCount() == 5
     assert len(view.filter_fields) == 5
     assert "current_range" not in view.filter_fields
     grid = view.event_filter_group.layout()
@@ -654,14 +647,12 @@ def test_inputs_and_detection_sit_side_by_side_with_settings_in_dialogs(app, qap
     filtering = groups["Filtering - manual analysis"]
     automatic = groups["Detection - automatic"]
     sending = groups["Sending"]
-    # Applying the filters belongs with defining them, so that panel is in the
-    # event filters window rather than the row along the bottom.
     assert filtering.window() is view.event_filter_group.window()
-    assert filtering.parentWidget() is not view.output_controls
-    # Given the width the row asks for, the three that remain sit in one row in
+    assert filtering.parentWidget() is view.manual_controls
+    # Given the width the row asks for, the four panels sit in one row in
     # order, none squeezed below the width it wanted. The width comes from the
     # layout rather than a number typed here, because the panels are sized in
-    # characters: the same three panels need more pixels under Segoe UI at 13pt
+    # characters: the same panels need more pixels under Segoe UI at 13pt
     # than under the fonts of the other platforms, and a hardcoded window width
     # only tests wrapping on whichever platform it happened to be measured on.
     row = view.output_controls
@@ -670,20 +661,26 @@ def test_inputs_and_detection_sit_side_by_side_with_settings_in_dialogs(app, qap
         app.resize(app.width() + shortfall, app.height())
         qapp.processEvents()
     assert manual.geometry().top() == automatic.geometry().top() == sending.geometry().top()
-    assert manual.geometry().right() < automatic.geometry().left()
+    assert manual.geometry().right() < filtering.geometry().left()
+    assert view.manual_controls.geometry().right() < view.automatic_controls.geometry().left()
     assert automatic.geometry().right() < sending.geometry().left()
     assert sending.width() < manual.width()
     for group in (manual, filtering, automatic, sending):
         assert group.layout().count() == 2
-    for group in (manual, automatic, sending):
+    for group in (manual, filtering, automatic, sending):
         assert group.width() >= group.minimumSizeHint().width()
         assert group.geometry().top() == manual.geometry().top()
     trace = groups["Trace"]
     exploration = groups["Event exploration"]
     assert trace.geometry().right() < exploration.geometry().left()
-    # Reference, not a control: it opens a window, so it sits with the other
-    # buttons that do, not in the row beside the plots.
-    assert view.btn_key_controls.parentWidget() is groups["Settings"]
+    assert view.btn_key_controls.parentWidget() is view.trace_tools_group
+    assert view.flip_traces_check.parentWidget() is view.preprocessing_group
+    assert trace.geometry().right() < view.trace_tools_group.geometry().left()
+    assert view.trace_tools_group.geometry().right() < exploration.geometry().left()
+    assert exploration.geometry().left() == view.event_plot.geometry().left()
+    assert exploration.geometry().right() == view.event_plot.geometry().right()
+    assert abs(view.automatic_append_check.geometry().center().y()
+               - view.stop_after_input.geometry().center().y()) <= 1
     assert not view.skip_rejected_events_check.isChecked()
     top_height = groups["Input files"].height()
     app.resize(app.width(), 1300)

@@ -78,7 +78,7 @@ def test_both_tabs_use_saved_cut_origin_without_changing_it(qapp, cut_start):
     assert view.data_list[2]["pos"][0] == 89 + offset
 
 
-def test_bulk_update_uses_cut_start_and_leaves_other_sources_untouched():
+def test_bulk_update_uses_cut_start_and_leaves_other_sources_untouched(qtbot):
     trace = -np.ones(100)
     trace[42] = -5
     frame = peaks.normalize_peak_df(pd.DataFrame({
@@ -86,15 +86,18 @@ def test_bulk_update_uses_cut_start_and_leaves_other_sources_untouched():
         "left_index": [10, 75], "right_index": [20, 90],
         "Dataset": ["cut+filtered", "filter_a"], "modified_tab4": ["Original", "Original"],
     }))
-    view = SimpleNamespace(
-        peak_df=frame, trace_source="Raw traces",
-        load_trace_bundle=lambda: {"trace_3": trace},
-        metadata_df=pd.DataFrame({"category": [0], "cut_start": [30], "start": [25]}, index=[3]),
-        parent=SimpleNamespace(sample_rate_khz=1000),
-    )
+    view = QWidget()
+    qtbot.addWidget(view)
+    view.peak_df = frame
+    view.trace_source = "Raw traces"
+    view.metadata_df = pd.DataFrame({"category": [0], "cut_start": [30], "start": [25]}, index=[3])
+    view.parent = SimpleNamespace(sample_rate_khz=1000,
+                                  load_raw_traces=lambda **kw: {"trace_3": trace})
+    view.warning = lambda message: pytest.fail(message)
+    view.display_traces = lambda: None
     other = frame.loc[1].copy()
     for _ in range(2):
-        SingleEventViewer.update_all_peak_positions(view)
+        assert ClassVisualizer.recalculate(view, metadata=False, peak_values=True)
         assert view.peak_df.at[0, "peak_position"] == 12
         assert view.peak_df.at[0, "peak_position_updated"] == 42
         assert view.peak_df.at[0, "peak_heights"] == 5

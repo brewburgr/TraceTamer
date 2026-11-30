@@ -22,6 +22,94 @@ def recording():
     return raw
 
 
+@pytest.mark.parametrize("method", [None, *denoise.available_filter_methods()])
+@pytest.mark.parametrize("filter_after", [False, True])
+@pytest.mark.parametrize("slice_points", [False, True])
+def test_preprocessing_order_sampling_and_event_grids(method, filter_after, slice_points):
+    raw = recording()
+    factor = 4
+    reduce = lambda samples: samples[::factor] if slice_points else decimate_no_transient(samples, factor)
+    filter_ = denoise.TraceDenoiser(method) if method else None
+    expected_raw = filter_(raw, 1e-6) if filter_ else raw
+    expected = (filter_(reduce(raw), factor * 1e-6) if filter_after and filter_
+                else reduce(expected_raw))
+    seen = []
+    estimator = SimpleNamespace(estimate_baseline=lambda data: seen.append(data.copy()) or np.ones_like(data))
+    trace = Trace(raw.copy(), "source.tdms").set_time_increment(1e-6)
+    extractor = EventExtractor(TracesManager(), EventRules(
+        ["decimate factor", "dip tolerance", "event padding"], [factor, 3, 80],
+    ), estimator, denoiser=filter_, filter_after_downsampling=filter_after, slice_points=slice_points)
+    events = list(extractor.process_trace(trace).events.values())
+    np.testing.assert_allclose(seen[0], expected)
+    np.testing.assert_allclose(trace.downsampled, reduce(raw))
+    np.testing.assert_array_equal(trace.data, raw)
+    assert events
+    for event in events:
+        start = event.file_idx_start - event.lead_padding_ds
+        np.testing.assert_array_equal(event.raw, raw[start * factor:start * factor + len(event.raw)])
+        np.testing.assert_allclose(event.ds, reduce(raw)[start:start + len(event.ds)])
+        assert event.time_increment_ds == factor * event.time_increment_raw
+        if filter_:
+            np.testing.assert_allclose(event.denoised_ds, expected[start:start + len(event.ds)])
+            np.testing.assert_allclose(event.denoised, expected_raw[start * factor:start * factor + len(event.raw)])
+
+
+def test_after_downsampling_filters_at_reduced_rate_and_checks_its_nyquist():
+    calls = []
+    def filter_(samples, increment):
+        calls.append((len(samples), increment))
+        return np.asarray(samples).copy()
+    trace = Trace(recording(), "source").set_time_increment(1e-6)
+    estimator = SimpleNamespace(estimate_baseline=lambda data: np.ones_like(data))
+    extractor = EventExtractor(TracesManager(), EventRules(["decimate factor"], [10]),
+                               estimator, denoiser=filter_, filter_after_downsampling=True)
+    extractor.prepare_trace(trace)
+    extractor.prepare_trace(trace)
+    assert len(calls) == 1 and calls[0] == pytest.approx((400, 10e-6))
+    extractor.denoiser = denoise.TraceDenoiser("Butterworth", cutoff_khz=60)
+    with pytest.raises(ValueError, match="half the sample rate"):
+        extractor.prepare_trace(trace)
+
+
+@pytest.mark.parametrize("filter_after,slice_points", [(True, False), (False, True), (True, True)])
+def test_sampling_options_reach_previews_and_exports(app, monkeypatch, filter_after, slice_points):
+    view = app.plot0
+    assert not view.slice_points_check.isChecked()
+    assert not view.filter_after_downsampling_check.isChecked()
+    view.continuous_detection_check.setChecked(False)
+    view.filter_new_events_check.setChecked(False)
+    view.downsample_input.setText("4")
+    view.denoising_cutoff_input.setText("20")
+    view.denoising_combo.setCurrentText("Butterworth")
+    view.filter_after_downsampling_check.setChecked(filter_after)
+    view.slice_points_check.setChecked(slice_points)
+    view.tdms_files = ["source.tdms"]
+    view.traces_manager = TracesManager()
+    trace = Trace(recording(), view.tdms_files[0])
+    view.traces_manager.add_trace(trace)
+    monkeypatch.setattr(view, "warning", lambda msg: pytest.fail(msg))
+    assert view.detect_trace(0)
+    assert view.trace_detection_settings[trace.name]["filter after downsampling"] == filter_after
+    assert view.trace_detection_settings[trace.name]["slice points"] == slice_points
+    samples, timebase = view.trace_view_data(trace, tab0.DENOISED_DOWNSAMPLED)
+    assert len(samples) == len(timebase)
+    event = view.events[0]
+    bounds = event.raw_file_coords()
+    # Re-render an old event on its own grid after changing the trace factor.
+    view.downsample_input.setText("2")
+    view.downsample_input.editingFinished.emit()
+    view.event_view_combo.setCurrentText(tab0.DENOISED_DOWNSAMPLED)
+    view.event_corrected_check.setChecked(True)
+    preview, increment = view.event_view_data(event)
+    assert increment == event.time_increment_ds == 4e-6
+    assert event.raw_file_coords() == bounds
+    view.send_format_combo.setCurrentText(tab0.DENOISED_DOWNSAMPLED)
+    monkeypatch.setattr(view, "_confirm_replace_tab1_data", lambda _: True)
+    view.on_send_to_tab1_clicked()
+    np.testing.assert_allclose(app.plot1.raw_traces_mem[0], preview)
+    assert app.plot1.sample_rate_khz == 250.
+
+
 def test_filters_apply_to_the_full_trace_before_baseline_and_preserve_raw(monkeypatch):
     raw = recording()
     calls = []
@@ -168,7 +256,7 @@ def test_controls_denoised_previews_and_exports_keep_event_coordinates(app, monk
     view.denoising_cutoff_input.setText("600")
     assert not view.detect_trace(0, replace_existing=True)
     assert view.events == original_events
-    assert len(warnings) == 1 and "half the raw sample rate" in warnings[0]
+    assert len(warnings) == 1 and "half the sample rate" in warnings[0]
     view.denoising_cutoff_input.setText("50")
     view.denoising_combo.setCurrentText("None")
     for combo, expected_mode in ((view.trace_view_combo, tab0.DOWNSAMPLED),

@@ -70,6 +70,7 @@ class Trace:
         self._data = data
         self._loader = data_and_timing_loader or loader
         self._loads_timing = data_and_timing_loader is not None
+        self.prefactor = 1
         self.downsampled = None
         self.downsample_factor = None
         self.baseline_removed = None
@@ -97,6 +98,8 @@ class Trace:
                 self._data, self.experiment_time_offset = loaded
             else:
                 self._data = loaded
+            if self.prefactor != 1:
+                self._data = self._data * float(self.prefactor)
         return self._data
 
     @data.setter
@@ -112,6 +115,19 @@ class Trace:
     def is_reloadable(self) -> bool:
         """Whether released samples can be read back from file."""
         return self._loader is not None
+
+    def set_prefactor(self, prefactor: int) -> None:
+        """Change recording polarity, invalidating every derived signal."""
+        if prefactor == self.prefactor:
+            return
+        if self._data is not None:
+            self._data = self._data * (prefactor / self.prefactor)
+        self.prefactor = prefactor
+        self._smoothed_cache.clear()
+        self.downsampled = None
+        self.downsample_factor = None
+        self._denoising_key = None
+        self.denoise(None)
 
     def unload(self) -> None:
         """Release the samples and everything derived from them.
@@ -134,12 +150,13 @@ class Trace:
         self._denoising_key = None
         self._denoised_factor = None
 
-    def denoise(self, denoiser) -> None:
-        """Cache full-trace denoising without modifying the original samples."""
-        key = (denoiser, self.time_increment)
+    def denoise(self, denoiser, *, filter_after_downsampling=False, slice_points=False) -> None:
+        """Cache the chosen denoising path without modifying the original samples."""
+        key = (denoiser, self.time_increment, filter_after_downsampling, slice_points)
         if key == self._denoising_key:
             return
-        samples = denoiser(self.data, self.time_increment) if denoiser is not None else None
+        samples = (denoiser(self.data, self.time_increment)
+                   if denoiser is not None and not filter_after_downsampling else None)
         self.denoised = samples
         self.denoised_ds = None
         self._denoised_factor = None
@@ -147,19 +164,31 @@ class Trace:
         self.baseline = None
         self.baseline_removed = None
 
-    def get_denoised_downsampled(self, factor: int) -> np.ndarray:
+    def get_denoised_raw(self) -> np.ndarray:
+        """Full-resolution previews and edge refinement use the raw sample rate."""
+        if self._denoising_key is None or self._denoising_key[0] is None:
+            raise ValueError("Trace has not been denoised.")
         if self.denoised is None:
+            self.denoised = self._denoising_key[0](self.data, self.time_increment)
+        return self.denoised
+
+    def get_denoised_downsampled(self, factor: int) -> np.ndarray:
+        if self._denoising_key is None or self._denoising_key[0] is None:
             raise ValueError("Trace has not been denoised.")
         if self._denoised_factor != factor:
-            self.denoised_ds = decimate_no_transient(self.denoised, factor)
+            denoiser, increment, filter_after, slice_points = self._denoising_key
+            samples = self.data if filter_after else self.denoised
+            samples = (self.downsampled if filter_after and factor == self.downsample_factor
+                       else samples[::factor] if slice_points else decimate_no_transient(samples, factor))
+            self.denoised_ds = denoiser(samples, increment * factor) if filter_after else samples
             self._denoised_factor = factor
         return self.denoised_ds
 
     def get_detection_data(self, downsampled: bool = False) -> np.ndarray:
         """Denoised samples when enabled, otherwise the original representation."""
-        if self.denoised is not None:
+        if self._denoising_key is not None and self._denoising_key[0] is not None:
             return (self.get_denoised_downsampled(self.downsample_factor)
-                    if downsampled else self.denoised)
+                    if downsampled else self.get_denoised_raw())
         return self.downsampled if downsampled else self.data
 
     def denoise_event(self, event: Event) -> None:
@@ -170,7 +199,7 @@ class Trace:
             return
         ds_start = event.file_idx_start - event.lead_padding_ds
         raw_start = ds_start * factor
-        event.denoised = self.denoised[raw_start:raw_start + len(event.raw)].copy()
+        event.denoised = self.get_denoised_raw()[raw_start:raw_start + len(event.raw)].copy()
         ds = self.get_denoised_downsampled(factor)
         event.denoised_ds = ds[ds_start:ds_start + len(event.ds)].copy()
         event.denoising_key = key
@@ -238,10 +267,11 @@ class Trace:
     def get_downsampled(self) -> np.ndarray:
         return self.downsampled
     
-    def downsample(self, factor: int, **kwargs) -> np.ndarray:
+    def downsample(self, factor: int, *, slice_points=False, **kwargs) -> np.ndarray:
         if self.time_increment is None:
             raise ValueError("Time increment has not been set.")
-        self.downsampled = decimate_no_transient(self.data, factor, **kwargs)
+        self.downsampled = (self.data[::factor] if slice_points
+                            else decimate_no_transient(self.data, factor, **kwargs))
         self.downsample_factor = factor
         return self.downsampled
 
@@ -311,7 +341,7 @@ class Trace:
                      lead_padding_raw,
                      lead_padding_ds,
                      raw_coords=raw_bounds)
-        if self.denoised is not None:
+        if self._denoising_key is not None and self._denoising_key[0] is not None:
             self.denoise_event(event)
         return event
 

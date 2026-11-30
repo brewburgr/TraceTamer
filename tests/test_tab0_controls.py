@@ -5,13 +5,27 @@ import sys
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtGui import QFont, QFontDatabase, QFontMetrics
 from PyQt6.QtWidgets import (QGroupBox, QLineEdit, QSplitter, QVBoxLayout,
                              QWidget)
 from support import make_event, navigation_setup, mock_detection
 from tracetamer import tab0_pyqtgraph as tab0
 import pyqtgraph as pg
 from tracetamer.tab1_pyqtgraph import PreprocessingDialog
+
+
+@pytest.fixture(autouse=True)
+def readable_windows_font(qapp):
+    original = QFont(qapp.font())
+    if sys.platform == "win32":
+        # Offscreen Qt may not find Windows fonts and measures missing-glyph
+        # squares instead. Measure the same font as the desktop application.
+        QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
+        font = QFont(original)
+        font.setFamily("Segoe UI")
+        qapp.setFont(font)
+    yield
+    qapp.setFont(original)
 
 
 def save_preview(widget, project_root, name):
@@ -59,7 +73,7 @@ def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_siz
                      - view.file_list.geometry().bottom())
         assert clearance >= QFontMetrics(font).height() // 3
         # A panel squeezed below its minimum is what makes its rows overlap.
-        for container in (view.top_controls, view.output_controls):
+        for container in (view.top_controls, view.manual_controls, view.automatic_controls):
             for panel in container.findChildren(QGroupBox):
                 if panel.parentWidget() is container:
                     assert panel.height() >= panel.minimumSizeHint().height()
@@ -127,7 +141,7 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
 
         # Each row of panels asks for its widest panel rather than the sum of
         # them all, which is what let the sum outgrow the screen.
-        rows = [view.top_controls, view.output_controls]
+        rows = [view.top_controls, view.manual_controls, view.automatic_controls]
         for container in rows:
             panels = [child for child in container.findChildren(QGroupBox)
                       if child.parentWidget() is container]
@@ -136,13 +150,13 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
             assert container.minimumSizeHint().width() < sum(wanted)
             assert container.minimumSizeHint().width() <= max(wanted) + 2 * tab0._LAYOUT_GAP
 
-        # Squeezed to that minimum, the panels wrap onto further rows instead
-        # of running off the edge.
+        # Squeezed to that minimum, the top panels and the two bottom pairs
+        # wrap onto further rows instead of running off the edge.
         host.resize(minimum.width(), 796)
         qtbot.waitUntil(lambda: view.width() <= minimum.width() + 2)
-        for container in rows:
-            panels = [child for child in container.findChildren(QGroupBox)
-                      if child.parentWidget() is container]
+        for container in (view.top_controls, view.output_controls):
+            panels = [container.layout().itemAt(index).widget()
+                      for index in range(container.layout().count())]
             assert len({panel.geometry().top() for panel in panels}) > 1
             for panel in panels:
                 assert panel.geometry().right() <= container.width() + 1
@@ -150,27 +164,40 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
                 # whose minimums did not fit, and they then overflowed it.
                 assert panel.width() >= panel.minimumSizeHint().width()
                 assert panel.height() >= panel.minimumSizeHint().height()
+        assert view.manual_controls.geometry().bottom() < view.automatic_controls.geometry().top()
+        for container in (view.manual_controls, view.automatic_controls):
+            panels = container.findChildren(QGroupBox)
+            assert len({panel.geometry().top() for panel in panels}) == 1
+        exploration = view.event_view_combo.parentWidget()
+        assert exploration.geometry().left() == view.event_plot.geometry().left()
+        assert exploration.geometry().right() == view.event_plot.geometry().right()
     finally:
         qapp.setFont(original)
 
 
-def test_controls_keep_their_height_and_the_plots_take_the_rest(app, qtbot, project_root):
-    """The controls ask for what they need; everything else goes to the plots.
-
-    A splitter used to divide the two, because the controls did not fit and
-    dragging the handle was how you got the space back. They fit now, so its
-    only remaining use was trading plot height for rows of the file list, and
-    the list scrolls instead.
-    """
+def test_divider_trades_file_list_space_with_plots(app, qtbot, project_root):
+    """The native vertical splitter gives height to either controls or plots."""
     view = app.plot0
     app.resize(1800, 1100)
     app.show()
     qtbot.waitUntil(lambda: view.plot_area.height() > 400)
     qtbot.wait(20)
-    assert not view.findChildren(QSplitter)
+    splitter = view.vertical_splitter
+    assert view.findChildren(QSplitter) == [splitter]
+    assert splitter.orientation() == Qt.Orientation.Vertical
+    assert not splitter.styleSheet()
     controls = view.top_controls.height()
     plots = view.trace_plot.height()
-    assert controls == view.top_controls.sizeHint().height()
+    minimum = view.top_controls.heightForWidth(view.top_controls.width())
+    assert controls >= minimum
+    splitter.moveSplitter(controls + 100, 1)
+    qtbot.waitUntil(lambda: view.top_controls.height() > controls)
+    assert view.trace_plot.height() < plots
+    splitter.moveSplitter(minimum, 1)
+    qtbot.waitUntil(lambda: view.top_controls.height() == minimum)
+    assert view.trace_plot.height() >= plots
+    controls = view.top_controls.height()
+    plots = view.trace_plot.height()
 
     # A taller window is the plots' to take, not the controls'.
     app.resize(1800, 1300)
@@ -188,7 +215,8 @@ def test_controls_keep_their_height_and_the_plots_take_the_rest(app, qtbot, proj
     assert view.estimator_stack.currentIndex() == view.estimator_combo.currentIndex()
     assert view.reset_view_check.isChecked()
     assert view.stop_after_input.text() == ""
-    assert view.stop_after_input.placeholderText() == view.stop_after_time_input.placeholderText() == "No limit"
+    assert view.stop_after_input.placeholderText() == "No limit"
+    assert not hasattr(view, "stop_after_time_input")
     save_preview(app, project_root, "tab0_controls_preview.png")
 
 

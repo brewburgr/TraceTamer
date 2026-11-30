@@ -29,7 +29,6 @@ def navigation_setup(view, events, count=3, detected=(0,)):
     view.filter_new_events_check.setChecked(False)
     view.automatic_append_check.setChecked(False)
     view.stop_after_input.clear()
-    view.stop_after_time_input.clear()
     for check, lower, upper in view.filter_fields.values():
         check.setChecked(False)
         lower.clear()

@@ -680,6 +680,33 @@ def charge_deficit_fC(mean_current_nA, n_samples, sample_rate_khz):
     return -mean_current_nA * samples_to_us(n_samples, sample_rate_khz)
 
 
+def valid_event_bounds(start, stop, length):
+    """Whether half-open event limits identify a nonempty slice."""
+    try:
+        return bool(0 <= start < stop <= length and int(start) == start and int(stop) == stop)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def event_metadata(trace, sample_rate_khz, start=None, stop=None, previous_bounds=None):
+    """Metrics from valid limits, incoming Tab 0 limits, or the full event."""
+    if not valid_event_bounds(start, stop, len(trace)):
+        if previous_bounds is not None and valid_event_bounds(*previous_bounds, len(trace)):
+            start, stop = previous_bounds
+        else:
+            start, stop = 0, len(trace)
+    start, stop = int(start), int(stop)
+    event = np.asarray(trace)[start:stop]
+    mean = float(event.mean()) if len(event) else np.nan
+    return {
+        "start": start, "stop": stop, "fulllength": len(trace),
+        "Event duration (us)": samples_to_us(stop - start, sample_rate_khz),
+        "Mean event current (nA)": mean,
+        "Peak current value (nA)": float(event.min()) if len(event) else np.nan,
+        "Event charge deficit (fC)": charge_deficit_fC(mean, stop - start, sample_rate_khz),
+    }
+
+
 def calc_integral(trace_fraction, us_per_sample=1.0):
     # Calculate the integral of the trace fraction between the two peaks
     # calculate area of trapezoid between first and last position, linear interpolation

@@ -20,7 +20,6 @@
 
 import os
 import sys
-import time
 from datetime import datetime
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -48,6 +47,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QStyle,
     QVBoxLayout,
@@ -166,9 +166,6 @@ class PlottingRun:
     next_index: int
     end: int
     replace_all: bool
-    time_limit: float | None
-    segment_started: float
-    elapsed: float = 0.0
     state: str = "running"
     pause_requested: bool = False
     stop_requested: bool = False
@@ -199,6 +196,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.input_folder = None
         self.abf_sources = {}
         self.traces_manager = None
+        self.prefactor = 1
         self.current_trace_idx = 0
         self._tdms_increment = 1e-6
         self._timing_reference_increment = None
@@ -247,37 +245,41 @@ class EventExtractorPyQtGraph(QWidget):
         )
         main_layout.setSpacing(_LAYOUT_GAP)
 
-        # Only the panels used while working stay on screen; the three that are
-        # configured and then left alone live in their own windows, reached from
-        # the settings panel. Between that and the wrapping row, the controls
-        # fit a laptop screen without anything tuned per platform.
+        # Event filters stay beside the input and detection controls for review.
+        # Keep parameter panels compact; give spare width to the recording list.
         self.top_controls = self._flow_row(
-            (self._build_input_group(), 4),
-            (self._build_detection_group(), 2),
-            (self._build_settings_group(), 0),
+            (self._build_input_group(), 1),
+            (self._build_detection_group(), 0),
+            (self._build_filter_group(), 0),
         )
         self.controls_layout = self.top_controls.layout()
         self.plot_area = QWidget()
-        plot_area_layout = QVBoxLayout(self.plot_area)
+        plot_area_layout = QGridLayout(self.plot_area)
         plot_area_layout.setContentsMargins(0, 0, 0, 0)
         plot_area_layout.setSpacing(_LAYOUT_GAP)
-        # The controls take the height they need and the plots take the rest.
-        # They used to be separated by a splitter, because the controls did not
-        # fit and the handle was the way to claw the space back; now that they
-        # do fit, its only remaining use was to trade plot height for rows of
-        # the file list, which scrolls instead.
-        main_layout.addWidget(self.top_controls)
-        main_layout.addWidget(self.plot_area, stretch=1)
+        # Share column boundaries so each control panel aligns with its plot.
+        plot_area_layout.setColumnStretch(0, 2)
+        plot_area_layout.setColumnStretch(1, 1)
+        plot_area_layout.setRowStretch(2, 1)
+        # Use the same native divider as Tab 2, following the current Qt theme.
+        self.vertical_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.vertical_splitter.setChildrenCollapsible(False)
+        self.vertical_splitter.addWidget(self.top_controls)
+        self.vertical_splitter.addWidget(self.plot_area)
+        self.vertical_splitter.setStretchFactor(0, 0)
+        self.vertical_splitter.setStretchFactor(1, 1)
+        main_layout.addWidget(self.vertical_splitter, stretch=1)
 
         plot_area_layout.addWidget(
             self._flow_row(
                 (self._build_run_group(), 2),
-                (self._build_exploration_panel(), 1),
-            )
+                (self._build_trace_tools(), 0),
+            ),
+            0, 0,
         )
-        plot_area_layout.addWidget(self._build_plotting_progress_panel())
+        plot_area_layout.addWidget(self._build_exploration_panel(), 0, 1)
+        plot_area_layout.addWidget(self._build_plotting_progress_panel(), 1, 0, 1, 2)
 
-        plots_layout = QHBoxLayout()
         self.trace_plot = pg.PlotWidget(title="Trace and estimated baseline")
         self._style_plot(self.trace_plot, left="Current (nA)", bottom="Time (s)")
         # Full traces run to millions of samples; draw only what is on screen.
@@ -289,13 +291,13 @@ class EventExtractorPyQtGraph(QWidget):
         self.trace_plot.getViewBox().sigRangeChanged.connect(
             self.on_trace_range_changed
         )
+        self.trace_plot.getViewBox().sigResized.connect(self.on_trace_range_changed)
         self.trace_plot.scene().sigMouseClicked.connect(self.on_trace_plot_clicked)
-        plots_layout.addWidget(self.trace_plot, stretch=2)
+        plot_area_layout.addWidget(self.trace_plot, 2, 0)
 
         self.event_plot = pg.PlotWidget(title="Extracted event")
         self._style_plot(self.event_plot, left="Current (nA)", bottom="Time (s)")
-        plots_layout.addWidget(self.event_plot, stretch=1)
-        plot_area_layout.addLayout(plots_layout, stretch=1)
+        plot_area_layout.addWidget(self.event_plot, 2, 1)
         self._plots_with_data = set()
 
         self.output_controls = self._build_output_group()
@@ -328,12 +330,6 @@ class EventExtractorPyQtGraph(QWidget):
         button_row.addWidget(self.btn_clear_files)
         layout.addLayout(button_row)
 
-        # A property of the file set rather than of detection, so it sits with
-        # the choice of how those files were gathered.
-        self.join_traces_check = QCheckBox("Join events between traces")
-        self.join_traces_check.setChecked(_DEFAULT_RULES["join traces"])
-        self.join_traces_check.setToolTip(_DEFAULT_RULES.descriptions["join traces"])
-        layout.addWidget(self.join_traces_check)
         self.current_folder_label = self._make_status_label("No folder selected.")
         self.current_folder_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -363,9 +359,9 @@ class EventExtractorPyQtGraph(QWidget):
             self._help_icon("Time increment", _TIME_INCREMENT_HELP)
         )
         self.input_file_count_label = QLabel("0 files in folder")
-        # Takes the row's slack without ever demanding width of its own.
+        # Take the row's slack while keeping the file count readable.
         self.input_file_count_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
         )
         self.input_file_count_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -384,6 +380,12 @@ class EventExtractorPyQtGraph(QWidget):
         layout = QFormLayout(group)
         self._tighten(layout)
 
+        self.flip_traces_check = QCheckBox("Flip all traces")
+        self.flip_traces_check.setToolTip(
+            "Multiply recording samples by -1 before processing. "
+            "Re-detect existing events to apply the new polarity."
+        )
+        layout.addRow(self.flip_traces_check)
         self.downsample_input = self._make_field(_DEFAULT_RULES["decimate factor"])
         self.decimate_input = self.downsample_input
         layout.addRow(
@@ -393,11 +395,22 @@ class EventExtractorPyQtGraph(QWidget):
                 self._rule_help("decimate factor", "Downsample factor"),
             ),
         )
+        self.slice_points_check = QCheckBox("Take every nth point (no anti-alias filter)")
+        self.slice_points_check.setToolTip(
+            "Use trace[::factor] instead of anti-aliased downsampling."
+        )
+        layout.addRow(self.slice_points_check)
+        self.filter_after_downsampling_check = QCheckBox("Apply denoising after downsampling")
+        self.filter_after_downsampling_check.setToolTip(
+            "Filter the downsampled signal at its reduced sample rate. "
+            "Full-resolution denoised views use the raw sample rate."
+        )
+        layout.addRow(self.filter_after_downsampling_check)
 
         self.denoising_combo = self._compact_combo(QComboBox())
         self.denoising_combo.addItems(["None", *available_filter_methods()])
         self.denoising_combo.setToolTip(
-            "Denoise the entire raw trace before downsampling and detection. "
+            "Denoise the trace before detection, in the selected preprocessing order. "
             "Uses the same filters as the denoising module."
         )
         layout.addRow("Denoising:", self.denoising_combo)
@@ -441,9 +454,49 @@ class EventExtractorPyQtGraph(QWidget):
         return group
 
     def _build_detection_group(self):
-        """Detection fields; trace preprocessing and baseline are separate panels."""
+        """Frequently used parameters, linked to the complete settings dialog."""
+        self.extended_settings_dialog = QDialog(self)
+        self.extended_settings_dialog.setWindowTitle("Extended settings")
+        grid = QGridLayout(self.extended_settings_dialog)
+        grid.addWidget(self._build_preprocessing_group(), 0, 0)
+        grid.addWidget(self._build_baseline_group(), 0, 1)
+        grid.addWidget(self._build_detection_settings_group(), 1, 0)
+        grid.addWidget(self._build_other_group(), 1, 1)
+        self._settings_dialogs.append(self.extended_settings_dialog)
+
         group = QGroupBox("Detection parameters")
         self.detection_parameters_group = group
+        layout = QFormLayout(group)
+        self._tighten(layout)
+        self.quick_downsample_input = self._linked_field(self.downsample_input)
+        layout.addRow("Downsample factor:", self.quick_downsample_input)
+        self.rolling_window_input = self._make_field(self.rank_kernel_input.text())
+        self.rolling_window_input.setToolTip(
+            "Rolling baseline window in raw samples, for the selected estimator."
+        )
+        layout.addRow("Rolling window [raw samples]:", self.rolling_window_input)
+        self.quick_threshold_input = self._linked_field(self.threshold_input)
+        layout.addRow("Threshold (nA):", self.quick_threshold_input)
+        self.quick_padding_input = self._linked_field(self.event_padding_input)
+        layout.addRow("Event padding [raw samples]:", self.quick_padding_input)
+        self.btn_extended_settings = QPushButton("Extended settings…")
+        self.btn_extended_settings.clicked.connect(
+            lambda: self._show_settings_dialog(self.extended_settings_dialog)
+        )
+        layout.addRow(self.btn_extended_settings)
+        return group
+
+    def _linked_field(self, source):
+        """A compact entry edits the same value as its settings-dialog entry."""
+        field = self._make_field(source.text())
+        field.textChanged.connect(source.setText)
+        source.textChanged.connect(field.setText)
+        field.editingFinished.connect(source.editingFinished.emit)
+        return field
+
+    def _build_detection_settings_group(self):
+        group = QGroupBox("Detection")
+        self.extended_detection_group = group
         layout = QFormLayout(group)
         self._tighten(layout)
 
@@ -478,15 +531,6 @@ class EventExtractorPyQtGraph(QWidget):
             "odd window",
         )
 
-        self.event_padding_input = self._make_field(_DEFAULT_RULES["event padding"])
-        self._add_raw_sample_row(
-            layout,
-            "Padding [raw samples]:",
-            self.event_padding_input,
-            _DEFAULT_RULES.descriptions["event padding"],
-            "raw",
-        )
-
         self.edge_sigma_input = self._make_field(_DEFAULT_RULES["edge noise sigma"])
         layout.addRow(
             "Edge sensitivity:",
@@ -496,6 +540,22 @@ class EventExtractorPyQtGraph(QWidget):
             ),
         )
 
+        return group
+
+    def _build_other_group(self):
+        group = QGroupBox("Other")
+        self.other_settings_group = group
+        layout = QFormLayout(group)
+        self._tighten(layout)
+        self.event_padding_input = self._make_field(_DEFAULT_RULES["event padding"])
+        self._add_raw_sample_row(
+            layout, "Event padding [raw samples]:", self.event_padding_input,
+            _DEFAULT_RULES.descriptions["event padding"], "raw",
+        )
+        self.join_traces_check = QCheckBox("Join events between traces")
+        self.join_traces_check.setChecked(_DEFAULT_RULES["join traces"])
+        self.join_traces_check.setToolTip(_DEFAULT_RULES.descriptions["join traces"])
+        layout.addRow(self.join_traces_check)
         return group
 
     def _build_filter_group(self):
@@ -697,29 +757,14 @@ class EventExtractorPyQtGraph(QWidget):
         layout.addWidget(self.sample_time_label)
         return group
 
-    def _build_settings_group(self):
-        """Buttons opening the panels that are configured rather than used."""
-        group = QGroupBox("Settings")
+    def _build_trace_tools(self):
+        """Shared trace controls between navigation and event exploration."""
+        group = QGroupBox("Controls")
+        self.trace_tools_group = group
         layout = QVBoxLayout(group)
         self._tighten(layout)
-        layout.addWidget(
-            self._settings_button(self._build_preprocessing_group(), "Pre-processing…")
-        )
-        layout.addWidget(
-            self._settings_button(self._build_baseline_group(), "Baseline…")
-        )
-        layout.addWidget(
-            self._settings_button(
-                self._build_filter_group(),
-                "Event filters…",
-                self._build_manual_filtering_panel(),
-            )
-        )
-        # Reference rather than a control, and it opens a window like the rest
-        # of this panel, so it costs the navigation row beside the plots nothing.
         self.btn_key_controls = QPushButton("Key controls…")
         layout.addWidget(self.btn_key_controls)
-        layout.addStretch(1)
         return group
 
     def _build_run_group(self):
@@ -767,11 +812,18 @@ class EventExtractorPyQtGraph(QWidget):
         return group
 
     def _build_output_group(self):
-        """Manual review, automatic detection, and sending in separate panels."""
-        container = self._flow_row(
+        """Detection, manual filtering, and sending in separate panels."""
+        self.manual_controls = self._flow_row(
             (self._build_detection_panel(), 2),
+            (self._build_manual_filtering_panel(), 1),
+        )
+        self.automatic_controls = self._flow_row(
             (self._build_automatic_panel(), 2),
             (self._build_sending_panel(), 1),
+        )
+        container = self._flow_row(
+            (self.manual_controls, 1),
+            (self.automatic_controls, 1),
         )
         self._set_event_controls_enabled(False)
         return container
@@ -883,28 +935,19 @@ class EventExtractorPyQtGraph(QWidget):
             "in files successfully processed by this run."
         )
         option_row.addWidget(self.automatic_append_check)
-        action_row = QHBoxLayout()
         stop_after_text = QLabel("Files:")
         stop_after_text.setToolTip("How many further files the run stops after.")
-        action_row.addWidget(stop_after_text)
+        option_row.addWidget(stop_after_text)
         self.stop_after_input = self._make_field("")
         self._set_placeholder(self.stop_after_input, "No limit")
         self.stop_after_input.setToolTip(
             "Starting file counts as 0: 2 processes the starting file and the next two. "
             "Leave blank or enter None to process all remaining files."
         )
-        action_row.addWidget(self.stop_after_input)
-        time_limit_text = QLabel("Time (s):")
-        time_limit_text.setToolTip("Elapsed processing time the run stops after.")
-        option_row.addWidget(time_limit_text)
-        self.stop_after_time_input = self._make_field("")
-        self._set_placeholder(self.stop_after_time_input, "No limit")
-        self.stop_after_time_input.setToolTip(
-            "Elapsed processing time in seconds. Stop between files when the limit is reached. "
-            "Paused time does not count. Leave blank or enter None for no time limit."
-        )
-        option_row.addWidget(self.stop_after_time_input)
+        option_row.addWidget(self.stop_after_input)
+        option_row.addStretch(1)
         rows.addLayout(option_row)
+        action_row = QHBoxLayout()
         self.apply_filtering_check = QCheckBox("Apply filtering")
         self.apply_filtering_check.setChecked(True)
         self.apply_filtering_check.setToolTip(
@@ -946,7 +989,7 @@ class EventExtractorPyQtGraph(QWidget):
             "already assigned to the files after it, or from the next file this run "
             "has not processed. Either way it resumes after the file where detection "
             "paused -- browsing does not change that position -- using the current "
-            "detection settings and the run's remaining file and time limits."
+            "detection settings and the run's remaining file limit."
         )
         controls.addWidget(self.automatic_resume_combo)
         self.btn_resume_automatic = QPushButton("Resume")
@@ -1110,36 +1153,6 @@ class EventExtractorPyQtGraph(QWidget):
             flow.add(panel, stretch)
         return container
 
-    def _settings_button(self, group, label, *also):
-        """Move a configuration panel into its own window, behind a button.
-
-        These panels are set once and then watched rather than used, so the
-        width they would take in the main row is better spent on the plots.
-        The dialog is deliberately not modal: left open it keeps updating, so
-        the event filter readouts still track the event on display.
-
-        Panels in `also` go into the same window below the first, for controls
-        that belong with it -- applying the filters belongs with defining them.
-        """
-        dialog = QDialog(self)
-        dialog.setWindowTitle(group.title())
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(
-            _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP, _LAYOUT_GAP
-        )
-        # The window title already names the panel, so the box keeps only its
-        # grouping, not a second copy of the heading.
-        group.setTitle("")
-        group.setFlat(True)
-        layout.addWidget(group)
-        for panel in also:
-            layout.addWidget(panel)
-        button = QPushButton(label)
-        button.setToolTip(f"Open the {dialog.windowTitle().lower()} settings")
-        button.clicked.connect(lambda: self._show_settings_dialog(dialog))
-        self._settings_dialogs.append(dialog)
-        return button
-
     def _show_settings_dialog(self, dialog):
         """Show a settings window, raising it if it is already open."""
         dialog.show()
@@ -1292,6 +1305,7 @@ class EventExtractorPyQtGraph(QWidget):
         # Borrowing a neighbour's samples changes every baseline, so anything
         # already prepared has to be estimated again.
         self.join_traces_check.toggled.connect(self.on_baseline_changed)
+        self.flip_traces_check.toggled.connect(self.on_flip_traces_changed)
         self.btn_get_increment.clicked.connect(self.on_get_increment_clicked)
         self.threshold_input.textChanged.connect(self.on_threshold_changed)
         self.time_increment_input.textChanged.connect(self.update_sample_readouts)
@@ -1304,6 +1318,13 @@ class EventExtractorPyQtGraph(QWidget):
             self.estimator_stack.setCurrentIndex
         )
         self.estimator_combo.currentIndexChanged.connect(self.on_baseline_changed)
+        self.estimator_combo.currentIndexChanged.connect(self.sync_rolling_window)
+        self.rolling_window_input.textChanged.connect(
+            lambda text: self.baseline_window_input().setText(text)
+        )
+        self.rolling_window_input.editingFinished.connect(self.on_baseline_changed)
+        for field in (self.rank_kernel_input, self.mean_kernel_input, self.morph_kernel_input):
+            field.textChanged.connect(self.sync_rolling_window)
         for field in (
             self.downsample_input,
             self.time_increment_input,
@@ -1326,6 +1347,7 @@ class EventExtractorPyQtGraph(QWidget):
         ):
             check.toggled.connect(field.setDisabled)
             check.toggled.connect(self.on_baseline_changed)
+            check.toggled.connect(self.sync_rolling_window)
         self.denoising_combo.currentIndexChanged.connect(
             lambda _: self.on_denoising_changed(reset_views=True)
         )
@@ -1341,6 +1363,8 @@ class EventExtractorPyQtGraph(QWidget):
         self.denoising_threshold_combo.currentIndexChanged.connect(
             self.on_denoising_changed
         )
+        self.filter_after_downsampling_check.toggled.connect(self.on_denoising_changed)
+        self.slice_points_check.toggled.connect(self.on_denoising_changed)
         self.btn_prev_trace.clicked.connect(self.on_prev_trace_clicked)
         self.btn_next_trace.clicked.connect(self.on_next_trace_clicked)
         self.trace_view_combo.currentIndexChanged.connect(self.on_trace_view_changed)
@@ -1571,6 +1595,26 @@ class EventExtractorPyQtGraph(QWidget):
             percentile=float(self.rank_percentile_input.text()),
         )
 
+    def baseline_window_input(self):
+        return {
+            RANK: self.rank_kernel_input,
+            MEAN: self.mean_kernel_input,
+            MORPHOLOGICAL: self.morph_kernel_input,
+        }[self.estimator_combo.currentText()]
+
+    def sync_rolling_window(self, *_):
+        """The compact window follows the active estimator, including full-trace mode."""
+        field = self.baseline_window_input()
+        blocked = self.rolling_window_input.blockSignals(True)
+        self.rolling_window_input.setText(field.text())
+        self.rolling_window_input.blockSignals(blocked)
+        full_trace = (
+            self.rank_full_trace_check.isChecked() if self.estimator_combo.currentText() == RANK
+            else self.mean_full_trace_check.isChecked() if self.estimator_combo.currentText() == MEAN
+            else False
+        )
+        self.rolling_window_input.setEnabled(not full_trace)
+
     def build_denoiser(self):
         method = self.denoising_combo.currentText()
         if method == "None":
@@ -1779,6 +1823,14 @@ class EventExtractorPyQtGraph(QWidget):
     # -------------------------------
     # Trace access and navigation
     # -------------------------------
+    def on_flip_traces_changed(self, checked):
+        self.prefactor = -1 if checked else 1
+        if self.traces_manager is not None:
+            for trace in self.traces_manager:
+                trace.set_prefactor(self.prefactor)
+            self.traces_manager.clear_context_cache()
+            self.refresh_trace_plot()
+
     def _show_time_increment(self, increment):
         blocked = self.time_increment_input.blockSignals(True)
         self.time_increment_input.setText(f"{increment:.3g}")
@@ -1910,6 +1962,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.traces_manager.traces.sort(key=lambda trace: trace.get_name())
             apply_abf_timing(self.traces_manager.traces)
             for trace in self.traces_manager:
+                trace.set_prefactor(self.prefactor)
                 if trace.get_name() in cached_offsets:
                     trace.experiment_time_offset = cached_offsets[trace.get_name()]
             if self._timing_reference_increment is None:
@@ -2007,6 +2060,9 @@ class EventExtractorPyQtGraph(QWidget):
         if previous is None:
             plot.enableAutoRange()
             plot.autoRange()
+            if plot is self.trace_plot:
+                bottom, top = plot.getViewBox().viewRange()[1]
+                plot.setYRange(bottom, top + 0.05 * (top - bottom), padding=0)
         else:
             plot.setRange(
                 xRange=previous[0], yRange=previous[1], padding=0, disableAutoRange=True
@@ -2065,7 +2121,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.trace_plot.plot(
                 trace.get_timebase(downsampled=True),
                 trace.baseline,
-                pen="r",
+                pen=pg.mkPen("#0080ff", width=2.5),
                 name="Baseline",
             )
 
@@ -2117,6 +2173,8 @@ class EventExtractorPyQtGraph(QWidget):
                 self.build_rules(),
                 self.build_baseline_estimator(),
                 denoiser=self.build_denoiser(),
+                filter_after_downsampling=self.filter_after_downsampling_check.isChecked(),
+                slice_points=self.slice_points_check.isChecked(),
             )
         except ValueError as exc:
             self.warning(f"Invalid parameter: {exc}")
@@ -2143,6 +2201,8 @@ class EventExtractorPyQtGraph(QWidget):
                 self.build_rules(),
                 self.build_baseline_estimator(),
                 denoiser=self.build_denoiser(),
+                filter_after_downsampling=self.filter_after_downsampling_check.isChecked(),
+                slice_points=self.slice_points_check.isChecked(),
             )
         except ValueError as exc:
             self.warning(f"Invalid parameter: {exc}")
@@ -2153,6 +2213,9 @@ class EventExtractorPyQtGraph(QWidget):
         estimator = extractor.baseline_estimator
         return {
             **dict(extractor.rules),
+            "filter after downsampling": extractor.filter_after_downsampling,
+            "slice points": extractor.slice_points,
+            "trace prefactor": self.prefactor,
             "estimator": estimator.name,
             **{f"estimator {k}": v for k, v in estimator.get_settings().items()},
         }
@@ -2307,7 +2370,7 @@ class EventExtractorPyQtGraph(QWidget):
         if view == RAW:
             return trace.get_data(), trace.get_timebase()
         if view == DENOISED:
-            return trace.denoised, trace.get_timebase()
+            return trace.get_denoised_raw(), trace.get_timebase()
         timebase = trace.get_timebase(downsampled=True)
         if view == DOWNSAMPLED:
             return trace.get_downsampled(), timebase
@@ -2436,8 +2499,8 @@ class EventExtractorPyQtGraph(QWidget):
         view_box = self.trace_plot.getViewBox()
         top = view_box.viewRange()[1][1]
         pixel_height = view_box.viewPixelSize()[1]
-        # Drop the tip clear of the top edge so the arrow body stays on screen.
-        marker_height = arrow.opts["headLen"] + arrow.opts["tailLen"] + 10
+        # Align the top of the arrow's tail with the top edge of the plot.
+        marker_height = arrow.opts["headLen"] + arrow.opts["tailLen"]
         arrow.setPos((span[0] + span[1]) / 2, top - marker_height * pixel_height)
 
     def on_trace_range_changed(self, *args):
@@ -2512,12 +2575,16 @@ class EventExtractorPyQtGraph(QWidget):
             raise ValueError(
                 "Select a denoising method and an available source trace first."
             )
-        key = ((denoiser, event.time_increment_raw), event.downsample_factor)
+        options = dict(
+            filter_after_downsampling=self.filter_after_downsampling_check.isChecked(),
+            slice_points=self.slice_points_check.isChecked(),
+        )
+        key = ((denoiser, event.time_increment_raw, *options.values()), event.downsample_factor)
         if event.denoising_key == key:
             return
         trace = self.traces_manager[index]
         trace.set_time_increment(event.time_increment_raw)
-        trace.denoise(denoiser)
+        trace.denoise(denoiser, **options)
         trace.denoise_event(event)
 
     def event_position(self):
@@ -3012,14 +3079,8 @@ class EventExtractorPyQtGraph(QWidget):
         try:
             file_text = self.stop_after_input.text().strip()
             file_limit = None if file_text.lower() in ("", "none") else int(file_text)
-            time_text = self.stop_after_time_input.text().strip()
-            time_limit = None if time_text.lower() in ("", "none") else float(time_text)
             if file_limit is not None and file_limit < 0:
                 raise ValueError("File limit must be a non-negative integer.")
-            if time_limit is not None and (
-                not np.isfinite(time_limit) or time_limit < 0
-            ):
-                raise ValueError("Time limit must be finite and non-negative.")
         except ValueError as exc:
             self.warning(f"Invalid automatic detection limit: {exc}")
             return
@@ -3068,7 +3129,7 @@ class EventExtractorPyQtGraph(QWidget):
 
         if self.automatic_plotting_check.isChecked():
             self._start_plotting_run(
-                extractor, increment, limits, start, end, not append, time_limit
+                extractor, increment, limits, start, end, not append
             )
             return
 
@@ -3081,18 +3142,13 @@ class EventExtractorPyQtGraph(QWidget):
         extractor.reset_report()
         event_manager = EventManager()
         cancelled = False
-        timed_out = False
         failures = []
         completed = []
         attempted = 0
-        started = time.monotonic()
         for index in range(start, end):
             QApplication.processEvents()
             if progress.wasCanceled():
                 cancelled = True
-                break
-            if time_limit is not None and time.monotonic() - started >= time_limit:
-                timed_out = True
                 break
             trace = self.traces_manager[index]
             if not trace.include:
@@ -3203,8 +3259,6 @@ class EventExtractorPyQtGraph(QWidget):
         summary = f"{len(added)} event(s) detected across {len(completed)} trace(s)"
         if cancelled:
             summary = "Cancelled: " + summary
-        elif timed_out:
-            summary = "Stopped at time limit: " + summary
         if failures:
             summary += f"; {len(failures)} trace(s) failed"
             self.warning("Some traces could not be processed:\n" + "\n".join(failures))
@@ -3223,7 +3277,7 @@ class EventExtractorPyQtGraph(QWidget):
                 widget.setEnabled(False)
 
     def _start_plotting_run(
-        self, extractor, increment, limits, start, end, replace_all, time_limit
+        self, extractor, increment, limits, start, end, replace_all
     ):
         extractor.reset_report()
         self._plotting_run = PlottingRun(
@@ -3235,8 +3289,6 @@ class EventExtractorPyQtGraph(QWidget):
             start,
             end,
             replace_all,
-            time_limit,
-            time.monotonic(),
         )
         session_widgets = [
             self.input_format_combo,
@@ -3246,7 +3298,6 @@ class EventExtractorPyQtGraph(QWidget):
             self.btn_get_increment,
             self.automatic_append_check,
             self.stop_after_input,
-            self.stop_after_time_input,
             self.automatic_plotting_check,
             self.btn_detect_all_traces,
             self.btn_clear_events,
@@ -3255,6 +3306,8 @@ class EventExtractorPyQtGraph(QWidget):
         ]
         running_widgets = [
             self.detection_parameters_group,
+            self.extended_settings_dialog,
+            self.flip_traces_check,
             self.preprocessing_group,
             self.baseline_group,
             self.event_filter_group,
@@ -3315,10 +3368,6 @@ class EventExtractorPyQtGraph(QWidget):
             return
         if run.next_index >= run.end:
             self._finish_plotting_run("Detection complete")
-            return
-        elapsed = run.elapsed + time.monotonic() - run.segment_started
-        if run.time_limit is not None and elapsed >= run.time_limit:
-            self._finish_plotting_run("Stopped at time limit")
             return
         index = run.next_index
         trace = self.traces_manager[index]
@@ -3387,7 +3436,6 @@ class EventExtractorPyQtGraph(QWidget):
 
     def _pause_plotting_run(self):
         run = self._plotting_run
-        run.elapsed += time.monotonic() - run.segment_started
         run.state = "paused"
         run.pause_requested = False
         run.previews.clear()
@@ -3457,7 +3505,6 @@ class EventExtractorPyQtGraph(QWidget):
         # A resume choice preserves reviewed/skipped files even if paused before
         # the first file of an initially fresh run was committed.
         run.replace_all = False
-        run.segment_started = time.monotonic()
         run.state = "running"
         self._update_plotting_control_locks()
         self.btn_pause_automatic.setEnabled(True)
