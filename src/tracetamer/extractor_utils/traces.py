@@ -81,7 +81,8 @@ class Trace:
         self._denoised_factor = None
         self.current_sample_idx: int | None = None
         self.name = name
-        self.include = True
+        self.manual_include = True
+        self.read_block_reason: str | None = None
         self._smoothed_cache: dict[float, np.ndarray] = {}
         self.time_increment = None
         # Session metadata survives unloading the full recording.
@@ -90,6 +91,7 @@ class Trace:
     @property
     def data(self) -> np.ndarray:
         """The trace samples, read through the loader on first access."""
+        self.ensure_readable()
         if self._data is None:
             if self._loader is None:
                 raise ValueError(f"Trace {self.name} has no data and no loader.")
@@ -101,6 +103,19 @@ class Trace:
             if self.prefactor != 1:
                 self._data = self._data * float(self.prefactor)
         return self._data
+
+    def ensure_readable(self) -> None:
+        """Enforce the live-folder safety gate even for indirect/cached reads."""
+        if self.read_block_reason is not None:
+            raise PermissionError(f"{self.name}: {self.read_block_reason}")
+
+    @property
+    def include(self) -> bool:
+        return self.manual_include and self.read_block_reason is None
+
+    @include.setter
+    def include(self, value: bool) -> None:
+        self.manual_include = bool(value)
 
     @data.setter
     def data(self, value: np.ndarray | None) -> None:
@@ -429,6 +444,7 @@ class TracesManager:
         leave the whole file set resident.
         """
         trace = self.traces[index]
+        trace.ensure_readable()
         key = (trace.get_name(), side, samples)
         cached = self._context_cache.get(key)
         if cached is not None:

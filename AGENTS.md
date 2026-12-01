@@ -129,6 +129,16 @@ downsampled signal at its reduced sample rate, or replace downsampling with
 every-nth-point slicing. Full-resolution denoised views and edge refinement
 still use the raw sample rate. Automatic detection has a file limit, with
 pause/stop controls for plotting runs; there is no elapsed-time limit.
+Experimental live monitoring is available for an explicitly selected ordinary
+TDMS folder on Windows. Discovery uses stat plus a brief deny-write probe, never
+TDMS sample/metadata reads. Pending files have a Trace-level read gate and remain
+blocked even after monitoring is disabled. Manual inclusion is independent.
+Refresh incrementally at safe boundaries, preserving existing objects and state;
+defer during file operations and paused runs. Unlimited plotting runs wait for
+new ready files and resume by source path until stopped. Finite/nonplotting runs
+are not extended. Changed recordings invalidate caches and flag retained events
+as stale; these must not be sent or joined with current events. Do not silently
+reprocess completed boundary traces when a new neighbour arrives.
 
 Tab 1's **Load events** dialog offers selected TDMS event files, a TDMS folder,
 NumPy (`.npy`/`.npz`) collections and compatible custom HDF5 event input. Existing

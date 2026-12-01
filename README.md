@@ -109,8 +109,28 @@ current units, asking when several qualify.
   for a set of unrelated files.
 - **Automatic extraction** runs from the next file, optionally with plotting.
   Pausing allows detection, baseline and filter settings to be edited; resuming
-  rebuilds the extractor for the remaining files and time allowance. Time spent
-  paused does not count against that allowance.
+  rebuilds the extractor for the remaining files. A file limit is optional.
+- **Live TDMS folder updates** (experimental, Windows): select **TDMS (folder)**,
+  then enable **Update selected folder** in **Extended settings**. The refresh
+  interval and minimum modification age both default to 10 seconds. **Update
+  now** performs the same scan as the timer. New files are registered lazily;
+  orange strikethrough means the file is recent, still open for writing, missing,
+  or could not be verified. Pending files cannot be previewed or processed.
+  Manual exclusions remain separate and survive readiness changes. Disabling
+  monitoring stops polling but keeps pending files blocked.
+  With plotting enabled and no file limit, automatic extraction waits at the end
+  and continues as new files become ready, until **Stop** is pressed. **Pause**
+  also defers folder updates. Limited runs and runs without plotting finish
+  normally. Refreshes preserve existing reviews, selection and zoom.
+
+Live monitoring assumes the acquisition closes completed files permanently.
+The brief Windows deny-write probe checks access only at that instant; validate
+it with the actual LabVIEW acquisition before relying on it. A producer completion
+signal is needed for stronger guarantees. Changed recordings invalidate cached
+data and mark existing events stale; re-detect them before sending. If joining
+is enabled, a boundary trace may also need re-detection when its next file becomes
+ready; monitoring does not automatically reprocess completed files. Individual
+file selection, ABF and JB timestamp folders are not monitored.
 
 Rejected events stay browsable; only accepted events go to Tab 1.
 

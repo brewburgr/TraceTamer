@@ -21,6 +21,8 @@ The suite is split by subsystem:
 - `test_visualization.py` — Tab 2 initialization, embedding threads, result
   alignment, and weighting.
 - `test_trace_views.py` — Tab 3/4 trace-source and on-demand loading behavior.
+- `test_live_folder.py` — TDMS readiness, Windows writer handles, lazy registration,
+  pending-file read gates, stale events and unlimited plotting wait/resume.
 - `test_denoise.py` — filter availability, wavelet behavior, and persisted 2-D
   denoised arrays.
 - `test_peaks.py` — peak schemas, persistence, and bi-Gaussian fitting.

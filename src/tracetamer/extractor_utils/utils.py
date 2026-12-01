@@ -21,6 +21,38 @@ from scipy.ndimage import binary_closing
 import nptdms as tdms
 import numpy as np
 
+
+def tdms_writer_closed(path: str) -> bool:
+    """Briefly deny write sharing; False means an incompatible writer is open.
+
+    This is an instantaneous Windows access check, not a completion guarantee.
+    The acquisition must close completed files permanently.
+    """
+    import ctypes
+    import sys
+    from ctypes import wintypes
+
+    if sys.platform != "win32":
+        raise NotImplementedError("Live TDMS readiness checks require Windows.")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING: no writes and no creation.
+    handle = create(str(path), 0x80000000, 0x1, None, 3, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if error == 32:  # ERROR_SHARING_VIOLATION
+            return False
+        raise ctypes.WinError(error)
+    if not close(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return True
+
 def select_tdms_channel(tdms_file):
     """Use the same longest-channel selection for samples and timing metadata."""
     channels = [channel for group in tdms_file.groups() for channel in group.channels()]

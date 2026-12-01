@@ -23,11 +23,12 @@ import sys
 from datetime import datetime
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import wraps
 
 import numpy as np
 from nptdms import TdmsFile
-from PyQt6.QtCore import Qt, QTimer, QEventLoop
-from PyQt6.QtGui import QFontMetrics
+from PyQt6.QtCore import Qt, QTimer, QEventLoop, pyqtSlot
+from PyQt6.QtGui import QColor, QBrush, QFontMetrics
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -58,7 +59,8 @@ import pyqtgraph as pg
 from .extractor_utils.baseline import MeanEstimator, MorphologicalEstimator, RankEstimator
 from .extractor_utils.event_detection import EventExtractor, join_open_events
 from .extractor_utils.events import EventManager, EventRules
-from .extractor_utils.traces import Trace, traces_manager_from_filelist
+from .extractor_utils.traces import Trace, TracesManager, traces_manager_from_filelist
+from .extractor_utils.live_folder import FolderFile, scan_tdms_folder
 from .extractor_utils.abf_reader import (
     abf_available,
     abf_current_channels,
@@ -174,8 +176,27 @@ class PlottingRun:
     completed: int = 0
     event_count: int = 0
     last_index: int | None = None
+    last_source: str | None = None
     failures: list = field(default_factory=list)
     previews: list = field(default_factory=list)
+    live: bool = False
+    live_sources: set = field(default_factory=set)
+    attempted_sources: set = field(default_factory=set)
+
+
+def _file_list_operation(method):
+    """Defer polling while an operation can pump Qt events over the file list."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        self._file_operations += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._file_operations -= 1
+            if self._folder_refresh_deferred and self._folder_update_safe():
+                self._folder_refresh_deferred = False
+                QTimer.singleShot(0, self.refresh_selected_folder)
+    return guarded
 
 
 class EventExtractorPyQtGraph(QWidget):
@@ -227,9 +248,18 @@ class EventExtractorPyQtGraph(QWidget):
         self._raw_sample_fields = []
         self._settings_dialogs = []
         self.has_tick_files = False
+        self._selected_tdms_folder = None
+        self._folder_files = {}
+        self._folder_warnings = set()
+        self._file_operations = 0
+        self._folder_scanning = False
+        self._folder_refresh_deferred = False
+        self._folder_timer = QTimer(self)
+        self._folder_timer.timeout.connect(self.refresh_selected_folder)
 
         self.setup_ui()
         self.connect_events()
+        self._update_folder_monitor_availability()
         self.update_sample_readouts()
 
     # -------------------------------
@@ -462,6 +492,7 @@ class EventExtractorPyQtGraph(QWidget):
         grid.addWidget(self._build_baseline_group(), 0, 1)
         grid.addWidget(self._build_detection_settings_group(), 1, 0)
         grid.addWidget(self._build_other_group(), 1, 1)
+        grid.addWidget(self._build_folder_monitor_group(), 2, 0, 1, 2)
         self._settings_dialogs.append(self.extended_settings_dialog)
 
         group = QGroupBox("Detection parameters")
@@ -484,6 +515,33 @@ class EventExtractorPyQtGraph(QWidget):
             lambda: self._show_settings_dialog(self.extended_settings_dialog)
         )
         layout.addRow(self.btn_extended_settings)
+        return group
+
+    def _build_folder_monitor_group(self):
+        group = QGroupBox("Live folder")
+        layout = QVBoxLayout(group)
+        self._tighten(layout)
+        self.update_folder_check = QCheckBox("Update selected folder (experimental, TDMS)")
+        self.update_folder_check.setToolTip(
+            "Windows TDMS folder mode only. Waits for modification age and a closed writer. "
+            "Unlimited automatic runs with plotting wait for new files until stopped. "
+            "Boundary traces may need re-detection when a following file becomes ready."
+        )
+        layout.addWidget(self.update_folder_check)
+        self.folder_monitor_controls = QWidget()
+        form = QFormLayout(self.folder_monitor_controls)
+        self._tighten(form)
+        self.folder_refresh_input = self._make_field(10)
+        self.folder_min_age_input = self._make_field(10)
+        form.addRow("Refresh interval (s):", self.folder_refresh_input)
+        form.addRow("Minimum time since modification (s):", self.folder_min_age_input)
+        self.btn_update_folder = QPushButton("Update now")
+        form.addRow(self.btn_update_folder)
+        layout.addWidget(self.folder_monitor_controls)
+        self.folder_monitor_controls.hide()
+        self.update_folder_check.setEnabled(sys.platform == "win32")
+        if sys.platform != "win32":
+            self.update_folder_check.setToolTip("Live TDMS readiness checks require Windows.")
         return group
 
     def _linked_field(self, source):
@@ -1300,6 +1358,11 @@ class EventExtractorPyQtGraph(QWidget):
 
     def connect_events(self):
         """Wire the controls to their handlers."""
+        self.update_folder_check.toggled.connect(self.on_folder_monitor_changed)
+        self.folder_refresh_input.editingFinished.connect(self.on_folder_monitor_changed)
+        self.folder_min_age_input.editingFinished.connect(self.on_folder_monitor_changed)
+        self.btn_update_folder.clicked.connect(self.refresh_selected_folder)
+        self.input_format_combo.currentIndexChanged.connect(self._update_folder_monitor_availability)
         self.btn_select_input.clicked.connect(self.on_select_input_clicked)
         self.btn_clear_files.clicked.connect(self.on_clear_files_clicked)
         # Borrowing a neighbour's samples changes every baseline, so anything
@@ -1478,10 +1541,15 @@ class EventExtractorPyQtGraph(QWidget):
 
     def accepted_events(self):
         included = self.included_sources()
+        pending = [trace.get_name() for trace in self.traces_manager
+                   if trace.read_block_reason is not None] if self.traces_manager else []
+        order = self._file_order() if pending else {}
         return [
             event
             for event in self.events
             if not event.reject and event.file in included
+            and not getattr(event, "source_stale", False)
+            and not any(self._event_uses_source(event, source, order) for source in pending)
         ]
 
     def included_sources(self):
@@ -1504,6 +1572,10 @@ class EventExtractorPyQtGraph(QWidget):
                 font = item.font()
                 font.setStrikeOut(source in known_sources and source not in included)
                 item.setFont(font)
+                state = self._folder_files.get(source)
+                pending = state is not None and not state.ready
+                item.setForeground(QBrush(QColor("#db7900")) if pending else QBrush())
+                item.setToolTip(source + ("\n" + state.reason if state else ""))
         row = self.file_list.currentRow()
         selected = self.traces_manager is not None and 0 <= row < len(self.tdms_files)
         self.btn_toggle_file_inclusion.setEnabled(
@@ -1511,15 +1583,16 @@ class EventExtractorPyQtGraph(QWidget):
         )
         self.btn_toggle_file_inclusion.setText(
             "Include file"
-            if selected and self.tdms_files[row] not in included
+            if selected and not self.traces_manager[row].manual_include
             else "Exclude file"
         )
         current_included = (
             self.traces_manager is not None
+            and bool(self.tdms_files)
             and self.traces_manager[self.current_trace_idx].include
         )
         self.btn_detect_this_trace.setEnabled(current_included)
-        self.btn_detect_all_traces.setEnabled(bool(included))
+        self.btn_detect_all_traces.setEnabled(bool(included) or self._folder_monitor_active())
         self._update_plotting_control_locks()
 
     def on_toggle_file_inclusion_clicked(self):
@@ -1529,7 +1602,7 @@ class EventExtractorPyQtGraph(QWidget):
         if not 0 <= row < len(self.tdms_files):
             return
         trace = self.traces_manager[row]
-        trace.include = not trace.include
+        trace.include = not trace.manual_include
         self.update_file_inclusion()
         self._set_event_controls_enabled(bool(self.events))
         self.set_status(
@@ -1705,7 +1778,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.btn_clear_events.setEnabled(bool(self.events or self.detected_trace_names))
         self.manual_filter_group.setEnabled(not self._plotting_is_running())
         self.btn_filter_all_events.setEnabled(bool(self.events))
-        trace_has_events = self.traces_manager is not None and bool(
+        trace_has_events = self.traces_manager is not None and bool(self.tdms_files) and bool(
             self.events_in_trace(self.traces_manager[self.current_trace_idx])
         )
         self.btn_filter_current_trace.setEnabled(trace_has_events)
@@ -1772,6 +1845,163 @@ class EventExtractorPyQtGraph(QWidget):
                 event.timestamp_end = interpolated_tick_end / 1000 - self.first_timestamp
         self.trace_event_count_label.setText(text)
 
+    def _folder_monitor_active(self):
+        return (self.update_folder_check.isChecked()
+                and self.input_format_combo.currentText() == TDMS_FOLDER
+                and self._selected_tdms_folder is not None
+                and sys.platform == "win32")
+
+    def _folder_update_safe(self):
+        run = self._plotting_run
+        return (not self._file_operations and not self._folder_scanning
+                and (run is None or (run.live and run.state == "waiting")))
+
+    def _update_folder_monitor_availability(self, *_):
+        available = sys.platform == "win32" and self.input_format_combo.currentText() == TDMS_FOLDER
+        self.update_folder_check.setEnabled(available)
+        if not available:
+            self.update_folder_check.setChecked(False)
+
+    def _read_folder_intervals(self):
+        interval = float(self.folder_refresh_input.text())
+        age = float(self.folder_min_age_input.text())
+        if not all(np.isfinite(value) and value > 0 for value in (interval, age)):
+            raise ValueError("Folder intervals must be finite and positive.")
+        if interval * 1000 > 2_147_483_647:
+            raise ValueError("Folder refresh interval is too large.")
+        return max(1, round(interval * 1000)), age
+
+    def on_folder_monitor_changed(self, *_):
+        self.folder_monitor_controls.setVisible(self.update_folder_check.isChecked())
+        self._folder_timer.stop()
+        if not self._folder_monitor_active():
+            return
+        try:
+            interval, _ = self._read_folder_intervals()
+        except ValueError as exc:
+            self._warn_folder_once(str(exc))
+            return
+        self._folder_timer.start(interval)
+        self.refresh_selected_folder()
+
+    def _warn_folder_once(self, message):
+        if message not in self._folder_warnings:
+            self._folder_warnings.add(message)
+            self.warning(message)
+
+    def _event_uses_source(self, event, source, order=None):
+        order = self._file_order() if order is None else order
+        first = order.get(event.file)
+        last = order.get(event.continues_into or event.file)
+        position = order.get(source)
+        return (event.file == source or (None not in (first, last, position)
+                and first <= position <= last))
+
+    def refresh_selected_folder(self, *_):
+        """Poll only the explicitly selected folder, at a safe file boundary."""
+        if not self._folder_monitor_active():
+            return
+        if not self._folder_update_safe():
+            self._folder_refresh_deferred = True
+            return
+        self._folder_scanning = True
+        try:
+            _, age = self._read_folder_intervals()
+            # Reuse the exact registered name even if Windows reports different
+            # casing during discovery, so a physical file is never added twice.
+            folder_key = os.path.normcase(self._selected_tdms_folder)
+            for path in self.tdms_files:
+                if os.path.normcase(os.path.dirname(os.path.abspath(path))) == folder_key:
+                    self._folder_files.setdefault(path, FolderFile())
+            changed, errors = scan_tdms_folder(
+                self._selected_tdms_folder, self._folder_files, age
+            )
+            previous = set(self.tdms_files)
+            selected = (self.tdms_files[self.current_trace_idx] if self.tdms_files else None)
+            row = self.file_list.currentRow()
+            list_selected = self.tdms_files[row] if 0 <= row < len(self.tdms_files) else None
+            scroll = self.file_list.verticalScrollBar().value()
+            if self.traces_manager is None:
+                self.traces_manager = TracesManager()
+            new = sorted(set(self._folder_files) - previous)
+            for trace in traces_manager_from_filelist(new, lazy=True):
+                trace.set_prefactor(self.prefactor)
+                trace.set_time_increment(self._tdms_increment)
+                self.traces_manager.add_trace(trace)
+            self.traces_manager.traces.sort(key=lambda trace: trace.get_name())
+            self.tdms_files = [trace.get_name() for trace in self.traces_manager]
+            self.current_trace_idx = self.tdms_files.index(selected) if selected in self.tdms_files else 0
+            self.traces_manager.current_file_idx = self.current_trace_idx if self.tdms_files else None
+            if self._measurement_source is None and self.tdms_files:
+                self._measurement_source = self.tdms_files[0]
+            gates_changed = False
+            order = self._file_order()
+            for trace in self.traces_manager:
+                path = trace.get_name()
+                state = self._folder_files.get(path)
+                if state is None:
+                    continue
+                reason = None if state.ready else state.reason
+                if trace.read_block_reason != reason:
+                    gates_changed = True
+                if path in changed or reason is not None:
+                    trace.unload()
+                if path in changed:
+                    trace.experiment_time_offset = None
+                    if self.event_manager is not None:
+                        self.event_manager.experiment_time_offsets.pop(path, None)
+                    for event in self.events:
+                        if self._event_uses_source(event, path, order):
+                            event.source_stale = True
+                    self.trace_detection_settings.pop(path, None)
+                trace.read_block_reason = reason
+            if new or gates_changed or changed:
+                self.traces_manager.clear_context_cache()
+                for trace in self.traces_manager:
+                    trace.baseline = trace.baseline_removed = None
+            self.detected_traces = {i for i, path in enumerate(self.tdms_files)
+                                    if path in self.detected_trace_names}
+            # Rebuild list entries without navigation or changing the plot ranges.
+            self.file_list.blockSignals(True)
+            try:
+                self.file_list.clear()
+                self.file_list.addItems([os.path.basename(path) for path in self.tdms_files])
+                self.file_list.setCurrentRow(
+                    self.tdms_files.index(list_selected) if list_selected in self.tdms_files else -1
+                )
+            finally:
+                self.file_list.blockSignals(False)
+            self.file_list.verticalScrollBar().setValue(scroll)
+            self.update_input_file_details(self._selected_tdms_folder)
+            self._set_trace_controls_enabled(bool(self.tdms_files))
+            self._set_event_controls_enabled(bool(self.events))
+            if selected in self._folder_files and (selected in changed or not self._folder_files[selected].ready):
+                self._reset_trace_plot()
+                self.set_status(self._folder_files[selected].reason if selected not in changed
+                                else "Recording changed; cached preview cleared.")
+            if changed:
+                self.set_detection_status(
+                    "Recording changed: affected events are stale and cannot be sent. Re-detect them."
+                )
+                self.plot_current_event()
+            run = self._plotting_run
+            if run is not None and run.live:
+                run.live_sources.update(new)
+                run.end = len(self.tdms_files)
+                if run.last_source is not None:
+                    run.last_index = self.tdms_files.index(run.last_source)
+                if any(trace.include and trace.get_name() in run.live_sources
+                       and trace.get_name() not in run.attempted_sources
+                       for trace in self.traces_manager):
+                    run.state = "running"
+                    self._plotting_timer.start(0)
+            for error in errors:
+                self._warn_folder_once(error)
+        except (OSError, ValueError) as exc:
+            self._warn_folder_once(f"Could not update selected TDMS folder: {exc}")
+        finally:
+            self._folder_scanning = False
+
     def _refresh_file_list(self, folder=None):
         self.file_list.clear()
         self.file_list.addItems([os.path.basename(f) for f in self.tdms_files])
@@ -1783,7 +2013,7 @@ class EventExtractorPyQtGraph(QWidget):
 
     def update_input_file_details(self, folder=None):
         self.input_file_count_label.setText(f"{self.file_list.count()} files in folder")
-        if not self.tdms_files:
+        if not self.tdms_files and folder is None:
             text = "No folder selected."
         else:
             if folder is None:
@@ -1793,7 +2023,7 @@ class EventExtractorPyQtGraph(QWidget):
             text = f"Current folder: {folder}"
         self.current_folder_label.setText(text)
         self.current_folder_label.setToolTip(text)
-        self.input_folder = os.fspath(folder) if self.tdms_files else None
+        self.input_folder = os.fspath(folder) if folder is not None else None
         if self.parent is not None:
             self.parent.update_window_title()
 
@@ -1899,6 +2129,7 @@ class EventExtractorPyQtGraph(QWidget):
             return None
         return increment
 
+    @_file_list_operation
     def rebuild_traces_manager(self):
         """Rebuild the (lazy) traces manager from the current file selection.
 
@@ -1909,7 +2140,7 @@ class EventExtractorPyQtGraph(QWidget):
         file name and stay valid.
         """
         inclusion = (
-            {trace.get_name(): trace.include for trace in self.traces_manager}
+            {trace.get_name(): trace.manual_include for trace in self.traces_manager}
             if self.traces_manager is not None
             else {}
         )
@@ -1963,11 +2194,16 @@ class EventExtractorPyQtGraph(QWidget):
             apply_abf_timing(self.traces_manager.traces)
             for trace in self.traces_manager:
                 trace.set_prefactor(self.prefactor)
+                state = self._folder_files.get(trace.get_name())
+                if state is not None and not state.ready:
+                    trace.read_block_reason = state.reason
                 if trace.get_name() in cached_offsets:
                     trace.experiment_time_offset = cached_offsets[trace.get_name()]
             if self._timing_reference_increment is None:
                 tdms = next(
-                    (name for name in self.tdms_files if name not in self.abf_sources),
+                    (trace.get_name() for trace in self.traces_manager
+                     if trace.get_name() not in self.abf_sources
+                     and trace.read_block_reason is None),
                     None,
                 )
                 if tdms is not None:
@@ -2022,6 +2258,7 @@ class EventExtractorPyQtGraph(QWidget):
         trace.set_time_increment(increment)
         return trace
 
+    @_file_list_operation
     def show_trace(self, index):
         """Switch to `index`, releasing every other trace, and plot it."""
         if self.traces_manager is None or not len(self.tdms_files):
@@ -2038,6 +2275,11 @@ class EventExtractorPyQtGraph(QWidget):
 
         self.file_list.setCurrentRow(index)
         self.update_file_inclusion()
+        if self.traces_manager[index].read_block_reason is not None:
+            self._reset_trace_plot()
+            self.event_plot.clear()
+            self.set_status(self.traces_manager[index].read_block_reason)
+            return
         if self.current_event() is None:
             self.current_event_idx = next(
                 (
@@ -2075,6 +2317,8 @@ class EventExtractorPyQtGraph(QWidget):
             )
         self._plots_with_data.add(plot)
 
+    @pyqtSlot()
+    @_file_list_operation
     def refresh_trace_plot(self):
         """Redraw the trace plot. The only way the plot is ever drawn.
 
@@ -2092,6 +2336,9 @@ class EventExtractorPyQtGraph(QWidget):
         self.update_trace_event_count()
         self._reset_trace_plot()
         if trace is None:
+            return
+        if trace.read_block_reason is not None:
+            self.set_status(trace.read_block_reason)
             return
         if needs_baseline:
             trace = self.ensure_prepared(trace)
@@ -2165,6 +2412,7 @@ class EventExtractorPyQtGraph(QWidget):
     # -------------------------------
     # Baseline estimation
     # -------------------------------
+    @_file_list_operation
     def prepare_current_trace(self):
         """Preprocess the current trace, then estimate and remove its baseline.
 
@@ -2174,6 +2422,10 @@ class EventExtractorPyQtGraph(QWidget):
         """
         trace = self.current_trace()
         if trace is None:
+            return None
+
+        if trace.read_block_reason is not None:
+            self.set_status(trace.read_block_reason)
             return None
 
         try:
@@ -2323,7 +2575,10 @@ class EventExtractorPyQtGraph(QWidget):
         """
         if not self.join_traces_check.isChecked() or self.traces_manager is None:
             return 0
-        self.events, joins = join_open_events(self.events, self.traces_manager)
+        stale = [event for event in self.events if getattr(event, "source_stale", False)]
+        current = [event for event in self.events if not getattr(event, "source_stale", False)]
+        self.events, joins = join_open_events(current, self.traces_manager)
+        self.events.extend(stale)
         return joins
 
     def _file_order(self):
@@ -2446,6 +2701,8 @@ class EventExtractorPyQtGraph(QWidget):
             return span
         trace = self.current_trace()
         if trace is None or trace.get_name() != event.file:
+            return span
+        if trace.read_block_reason is not None:
             return span
         limit = (len(trace.get_data()) - 1) * event.time_increment_raw
         return span[0], min(span[1], limit)
@@ -2601,6 +2858,7 @@ class EventExtractorPyQtGraph(QWidget):
         selected = self.current_event_idx + 1 if self.current_event() is not None else 0
         return f"{selected} / {len(self.events)}"
 
+    @_file_list_operation
     def plot_current_event(self):
         """Draw the selected event in the chosen representation."""
         previous_view = self._capture_plot_view(self.event_plot)
@@ -2608,6 +2866,9 @@ class EventExtractorPyQtGraph(QWidget):
         self.update_current_event_highlight()
         self.event_plot.setBackground("w")
         event = self.current_event()
+        if event is not None and getattr(event, "source_stale", False):
+            self.event_plot.setTitle("Stale event: recording changed; re-detect this file")
+            return
         if event is None:
             self.event_plot.setTitle(
                 f"Extracted event - {self.event_position()}", color="#000000"
@@ -2712,6 +2973,8 @@ class EventExtractorPyQtGraph(QWidget):
             and self.input_format_combo.currentText() == TDMS_FOLDER_TS
         )
 
+    @pyqtSlot()
+    @_file_list_operation
     def on_select_input_clicked(self):
         if self._plotting_run is not None:
             return
@@ -2752,6 +3015,7 @@ class EventExtractorPyQtGraph(QWidget):
         elif source == ABF_FILES and abf_available():
             self.on_select_abf_clicked()
 
+    @_file_list_operation
     def on_select_abf_clicked(self):
         """Select a current channel and turn each ABF into one or more traces.
 
@@ -2804,6 +3068,7 @@ class EventExtractorPyQtGraph(QWidget):
             )
             self.rebuild_traces_manager()
 
+    @_file_list_operation
     def on_select_files_clicked(self):
         """Add individually chosen TDMS files to the input list."""
         filenames, _ = QFileDialog.getOpenFileNames(
@@ -2817,12 +3082,18 @@ class EventExtractorPyQtGraph(QWidget):
         self._refresh_file_list(os.path.dirname(os.path.abspath(filenames[0])))
         self.rebuild_traces_manager()
 
+    @_file_list_operation
     def on_select_folder_clicked(self, jbtimestamp=False):
         """Add every TDMS file in a chosen folder to the input list."""
         self.has_tick_files = jbtimestamp
         folder = QFileDialog.getExistingDirectory(self, "Select TDMS folder")
         if not folder:
             return
+        if not jbtimestamp:
+            self._selected_tdms_folder = os.path.abspath(folder)
+            if self.update_folder_check.isChecked():
+                self.on_folder_monitor_changed()
+                return
         found = [
             os.path.join(folder, name)
             for name in sorted(os.listdir(folder))
@@ -2845,6 +3116,11 @@ class EventExtractorPyQtGraph(QWidget):
         """Drop the current input selection and any extraction results."""
         if self._plotting_run is not None:
             return
+        self._folder_timer.stop()
+        self._selected_tdms_folder = None
+        self._folder_files.clear()
+        self._folder_warnings.clear()
+        self._folder_refresh_deferred = False
         self.tdms_files = []
         self._measurement_source = None
         self.abf_sources.clear()
@@ -2885,6 +3161,8 @@ class EventExtractorPyQtGraph(QWidget):
         self._set_event_controls_enabled(False)
         self.set_detection_status("All detected events cleared.", with_total=False)
 
+    @pyqtSlot()
+    @_file_list_operation
     def on_get_increment_clicked(self):
         """Read the acquisition time increment from the current input file."""
         if not self.tdms_files:
@@ -2892,6 +3170,9 @@ class EventExtractorPyQtGraph(QWidget):
             return
 
         path = self.tdms_files[self.current_trace_idx]
+        if self.traces_manager is not None and self.traces_manager[self.current_trace_idx].read_block_reason:
+            self.set_status(self.traces_manager[self.current_trace_idx].read_block_reason)
+            return
         if path in self.abf_sources:
             self._show_time_increment(self.abf_sources[path].increment)
             self.set_status(f"Time increment read from {os.path.basename(path)}.")
@@ -2947,6 +3228,7 @@ class EventExtractorPyQtGraph(QWidget):
         ):
             self.navigate_to_trace(self.current_trace_idx)
 
+    @_file_list_operation
     def navigate_to_trace(
         self, index, land_on_last=False, direction=None, skip_empty=False
     ):
@@ -2995,6 +3277,7 @@ class EventExtractorPyQtGraph(QWidget):
             self.current_trace_idx, replace_existing=True, analysis_mode="manual"
         )
 
+    @_file_list_operation
     def detect_trace(
         self,
         trace_index,
@@ -3078,11 +3361,13 @@ class EventExtractorPyQtGraph(QWidget):
         )
         return True
 
+    @pyqtSlot()
+    @_file_list_operation
     def on_detect_all_traces_clicked(self):
         """Run automatic detection from the first or next file, with optional limits."""
         if self._plotting_run is not None:
             return
-        if self.traces_manager is None or not self.tdms_files:
+        if self.traces_manager is None or (not self.tdms_files and not self._folder_monitor_active()):
             self.warning("Select at least one input file first.")
             return
         try:
@@ -3103,7 +3388,9 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(f"Invalid event filter: {exc}")
             return
         append = self.automatic_append_check.isChecked()
-        start = self.current_trace_idx + 1 if append else 0
+        live = (self.automatic_plotting_check.isChecked() and file_limit is None
+                and self._folder_monitor_active())
+        start = self.current_trace_idx + 1 if append and self.tdms_files else 0
         targets = [
             index
             for index in range(start, len(self.tdms_files))
@@ -3111,7 +3398,7 @@ class EventExtractorPyQtGraph(QWidget):
         ]
         if file_limit is not None:
             targets = targets[: file_limit + 1]
-        if not targets:
+        if not targets and not live:
             self.set_detection_status("No included files to detect.")
             return
         extractor = self.build_extractor()
@@ -3120,7 +3407,7 @@ class EventExtractorPyQtGraph(QWidget):
         increment = self.read_time_increment()
         if increment is None:
             return
-        end = targets[-1] + 1
+        end = len(self.tdms_files) if live else targets[-1] + 1
         if self.events and not append:
             message = (
                 "Continuing will delete/override the existing analysis, including "
@@ -3138,7 +3425,7 @@ class EventExtractorPyQtGraph(QWidget):
 
         if self.automatic_plotting_check.isChecked():
             self._start_plotting_run(
-                extractor, increment, limits, start, end, not append
+                extractor, increment, limits, start, end, not append, live=live
             )
             return
 
@@ -3274,7 +3561,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.set_detection_status(summary + ".")
 
     def _plotting_is_running(self):
-        return self._plotting_run is not None and self._plotting_run.state == "running"
+        return self._plotting_run is not None and self._plotting_run.state in ("running", "waiting")
 
     def _update_plotting_control_locks(self):
         if self._plotting_run is None:
@@ -3286,7 +3573,7 @@ class EventExtractorPyQtGraph(QWidget):
                 widget.setEnabled(False)
 
     def _start_plotting_run(
-        self, extractor, increment, limits, start, end, replace_all
+        self, extractor, increment, limits, start, end, replace_all, *, live=False
     ):
         extractor.reset_report()
         self._plotting_run = PlottingRun(
@@ -3298,6 +3585,8 @@ class EventExtractorPyQtGraph(QWidget):
             start,
             end,
             replace_all,
+            live=live,
+            live_sources=set(self.tdms_files[start:end]) if live else set(),
         )
         session_widgets = [
             self.input_format_combo,
@@ -3356,16 +3645,17 @@ class EventExtractorPyQtGraph(QWidget):
         self.plotting_progress_label.setText("Starting automatic detection…")
         self._plotting_timer.start(0)
 
+    @_file_list_operation
     def _advance_plotting_run(self):
         """Process one file or display one event, then return to the Qt event loop."""
         run = self._plotting_run
-        if run is None or run.state != "running":
+        if run is None or run.state == "paused":
             return
         if run.stop_requested:
             self._finish_plotting_run("Stopped")
             return
         if run.pause_requested:
-            if run.next_index >= run.end:
+            if run.next_index >= run.end and not run.live:
                 self._finish_plotting_run("Detection complete")
             else:
                 self._pause_plotting_run()
@@ -3375,6 +3665,22 @@ class EventExtractorPyQtGraph(QWidget):
             self.show_event(self.events.index(event))
             self._plotting_timer.start(80)
             return
+        if run.live:
+            ready = [i for i, trace in enumerate(self.traces_manager)
+                     if trace.include and trace.get_name() in run.live_sources
+                     and trace.get_name() not in run.attempted_sources]
+            if not ready:
+                run.state = "waiting"
+                self.plotting_progress_label.setText(
+                    f"Waiting for ready TDMS files; {run.completed} file(s) processed. "
+                    "Monitoring continues until Stop."
+                )
+                self.plotting_progress_bar.setRange(0, 0)
+                self._folder_refresh_deferred = True
+                return
+            run.next_index = ready[0]
+            run.state = "running"
+            self.plotting_progress_bar.setRange(0, len(run.live_sources))
         if run.next_index >= run.end:
             self._finish_plotting_run("Detection complete")
             return
@@ -3385,12 +3691,16 @@ class EventExtractorPyQtGraph(QWidget):
             run.skip_processed and source_name in self.detected_trace_names
         ):
             run.next_index += 1
+            if run.live:
+                run.attempted_sources.add(source_name)
             self.plotting_progress_bar.setValue(run.next_index - run.start)
             self._plotting_timer.start(0)
             return
         self.plotting_progress_label.setText(
-            f"Detecting file {index - run.start} of {run.end - run.start - 1}: "
-            f"{os.path.basename(source_name)}"
+            (f"Detecting {os.path.basename(source_name)}; {run.completed} file(s) processed."
+             if run.live else
+             f"Detecting file {index - run.start} of {run.end - run.start - 1}: "
+             f"{os.path.basename(source_name)}")
         )
         self.plotting_progress_panel.repaint()
         try:
@@ -3431,8 +3741,12 @@ class EventExtractorPyQtGraph(QWidget):
             run.previews = added[1:]
         run.attempted += 1
         run.last_index = index
+        run.last_source = source_name
+        run.attempted_sources.add(source_name)
         run.next_index = index + 1
-        self.plotting_progress_bar.setValue(run.next_index - run.start)
+        self.plotting_progress_bar.setValue(
+            len(run.attempted_sources) if run.live else run.next_index - run.start
+        )
         self._plotting_timer.start(80)
 
     def on_pause_automatic_clicked(self):
@@ -3459,7 +3773,8 @@ class EventExtractorPyQtGraph(QWidget):
         name = (
             self.tdms_files[run.last_index]
             if run.last_index is not None
-            else self.tdms_files[run.next_index]
+            else self.tdms_files[run.next_index] if run.next_index < len(self.tdms_files)
+            else self._selected_tdms_folder or "folder"
         )
         self.plotting_progress_label.setText(
             f"Paused — {os.path.basename(name)}; {run.completed} file(s) processed. "
@@ -3563,6 +3878,9 @@ class EventExtractorPyQtGraph(QWidget):
             self.warning(
                 "Some traces could not be processed:\n" + "\n".join(run.failures)
             )
+        if self._folder_refresh_deferred:
+            self._folder_refresh_deferred = False
+            QTimer.singleShot(0, self.refresh_selected_folder)
 
     def trace_index_for(self, event):
         """Position in the traces manager of the trace `event` came from."""
@@ -3848,6 +4166,8 @@ class EventExtractorPyQtGraph(QWidget):
         except (OSError, TypeError, ValueError, OverflowError):
             return None
 
+    @pyqtSlot()
+    @_file_list_operation
     def on_send_to_tab1_clicked(self):
         """Hand the extracted events to Tab 1 as if it had loaded them itself.
 
