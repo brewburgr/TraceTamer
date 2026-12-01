@@ -550,13 +550,20 @@ class App(QMainWindow):
                 else staged_hdf_save(hf_path, source=hf_path)
             )
             with context as working_path, pd.HDFStore(working_path, mode="r+") as store:
-                hdf_peak_df = peaks.prepare_peak_df_for_hdf(df)
+                source = self.plot3 if self.current_tab == 3 else self.plot4
+                metadata = getattr(source, "metadata_df", None)
+                metadata_key = "/trace_metadata/trace_metadata_table"
+                if metadata is None and metadata_key in store:
+                    metadata = store[metadata_key]
+                hdf_peak_df = peaks.prepare_peak_df_for_hdf(
+                    peaks.normalize_peak_df(df, metadata)
+                )
                 if hdf_peak_df.empty:
                     store.put(table_path, hdf_peak_df, format="fixed")
                 else:
                     store.put(table_path, hdf_peak_df, format="table", data_columns=True)
-                source = self.plot3 if self.current_tab == 3 else self.plot4
                 table_attrs = store.get_storer(table_path).attrs
+                table_attrs.coordinate_system = peaks.PEAK_COORDINATE_SYSTEM
                 table_attrs.plot_slope = bool(getattr(source, "peak_plot_slope", False))
                 table_attrs.anchor_amplitude = bool(
                     getattr(source, "peak_anchor_amplitude", False)
@@ -576,6 +583,7 @@ class App(QMainWindow):
                 if fit_df is not None and not fit_df.empty:
                     hdf_fit_df = peaks.prepare_peak_fit_df_for_hdf(fit_df)
                     store.put(fit_key, hdf_fit_df, format="table", data_columns=True)
+                    store.get_storer(fit_key).attrs.coordinate_system = peaks.PEAK_COORDINATE_SYSTEM
                 elif fit_key in store:
                     store.remove(fit_key)
             # Store the name for future reference

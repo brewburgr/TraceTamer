@@ -24,6 +24,10 @@ The suite is split by subsystem:
 - `test_denoise.py` — filter availability, wavelet behavior, and persisted 2-D
   denoised arrays.
 - `test_peaks.py` — peak schemas, persistence, and bi-Gaussian fitting.
+- `test_absolute_peak_coordinates.py` — additive ordinary-coordinate migration,
+  absolute-only new tables, legacy-column retention, absolute-value precedence,
+  fractional bounds, full-event bi-Gaussian plots,
+  handles, refits, mixed analyses and HDF save/reload contracts.
 
 ## Test data policy
 

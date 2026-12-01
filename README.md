@@ -179,6 +179,25 @@ and save the updated tables.
 Units: durations in **microseconds**, currents in **nA**, charge deficits in
 **fC**. Signals must arrive in the expected units for these to mean anything.
 
+Peak coordinates are zero-based samples in the **full stored event**, rather
+than times or positions in the original recording. Ordinary peaks use
+`peak_position_abs`, `l_index_abs` and `r_index_abs`; legacy `peak_position`,
+`left_index` and `right_index` remain relative compatibility columns only in
+loaded legacy tables. New ordinary tables contain only the absolute coordinate
+columns, including after editing, recalculation and saving. Loading
+fills only missing ordinary absolute values from available relative values and
+the saved origin. Existing absolute values are never translated again. Ordinary
+detection keeps its existing analysis window.
+
+Bi-Gaussian `peak_position`, `fit_center` and companion `core_start`/`core_end`
+use full-event samples directly. The fitted baseline is `m*x+b`, with the
+intercept defined at full-event sample zero; centres and widths retain their
+fractional precision. New saved peak/fit tables carry a
+`coordinate_system="full_event_samples_v1"` attribute. Older bi-Gaussian
+analyses require reanalysis; ordinary legacy analyses remain readable without
+rewriting the source file on load. Older application versions may leave absolute
+columns stale if they edit only the relative columns.
+
 Reserved categories: **10** Deleted, **11** Filtered (excluded by the length
 criterion), **12** Pre-processing problems.
 

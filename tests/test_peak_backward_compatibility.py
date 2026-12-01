@@ -22,7 +22,7 @@ class RecordingAxes:
 def marker_view(frame, metadata, trace, trace_id):
     return SimpleNamespace(
         trace_idx=trace_id, trace_source="Raw traces",
-        metadata_df=metadata.copy(deep=True), peak_df=frame.copy(deep=True),
+        metadata_df=metadata.copy(deep=True), peak_df=peaks.normalize_peak_df(frame, metadata),
         peak_fit_df=pd.DataFrame(), default_colors=["green", "red", "blue", "yellow"],
         load_trace=lambda _: trace,
     )
@@ -65,11 +65,11 @@ def test_both_tabs_use_saved_cut_origin_without_changing_it(qapp, cut_start):
     trace = -np.ones(700)
     view = marker_view(frame, metadata, trace, 3)
     SingleEventViewer.load_data(view)
-    assert view.offset == offset
+    assert not hasattr(view, "offset")
     assert [point["pos"][0] for point in view.data_list[2:]] == [89 + offset, 145 + offset]
     assert len(SingleEventViewer._current_peak_rows(view)) == 1
     pd.testing.assert_frame_equal(view.metadata_df, metadata)
-    pd.testing.assert_frame_equal(view.peak_df, frame)
+    pd.testing.assert_frame_equal(view.peak_df, peaks.normalize_peak_df(frame, metadata))
     axes = RecordingAxes()
     ClassVisualizer.color_peaks(view, trace, 3, axes)
     np.testing.assert_array_equal(axes.fills[0][0], np.arange(89 + offset, 146 + offset))
@@ -99,7 +99,7 @@ def test_bulk_update_uses_cut_start_and_leaves_other_sources_untouched(qtbot):
     for _ in range(2):
         assert ClassVisualizer.recalculate(view, metadata=False, peak_values=True)
         assert view.peak_df.at[0, "peak_position"] == 12
-        assert view.peak_df.at[0, "peak_position_updated"] == 42
+        assert view.peak_df.at[0, "peak_position_abs"] == 42
         assert view.peak_df.at[0, "peak_heights"] == 5
         pd.testing.assert_series_equal(view.peak_df.loc[1, other.index], other)
 
@@ -134,6 +134,9 @@ def test_legacy_position_repair_requires_verified_error(tmp_path, status, positi
     with pd.HDFStore(path, "r") as store:
         normalized = peaks.normalize_saved_peak_df(store, store["/peak_data/legacy"])
     assert normalized.at[0, "peak_position"] == expected
+    assert normalized.at[0, "peak_position_abs"] == expected + 30
+    assert normalized.at[0, "l_index_abs"] == 40
+    assert normalized.at[0, "r_index_abs"] == 50
     assert normalized.at[0, "left_index"] == 10
     assert normalized.at[0, "right_index"] == 20
     assert normalized.at[0, "peak_heights"] == height
@@ -211,18 +214,20 @@ def test_peak_save_reload_keeps_legacy_coordinates_and_provenance(app, legacy_hd
     app.hdf_filepath = None
 
 
-def test_bigaussian_coordinate_conversion_adds_origin_once():
-    frame, fits, _ = peaks.fit_bigaussian_trace(
-        -np.exp(-0.5 * ((np.arange(150) - 80) / 8) ** 2),
-        3, "Raw traces", n_peaks=1, prominence=0.1, core_mode="Full trace",
+def test_bigaussian_fit_uses_full_event_coordinates_without_migration():
+    frame, fits, overlay = peaks.fit_bigaussian_trace(
+        -0.2 + 0.001 * np.arange(150) - np.exp(-0.5 * ((np.arange(150) - 80) / 8) ** 2),
+        3, "Raw traces", n_peaks=1, prominence=0.1, core_bounds=(20, 130),
+        baseline_override=(0.001, -0.2),
     )
-    relative, relative_fits = peaks.PeakAnalysisDialog.make_bigaussian_coordinates_relative(frame, fits, 30)
-    for column in ("peak_position", "fit_center"):
-        np.testing.assert_allclose(relative[column] + 30, frame[column])
-    x = np.arange(150)
-    full_baseline = fits.at[0, "baseline_slope"] * x + fits.at[0, "baseline_intercept"]
-    relative_baseline = relative_fits.at[0, "baseline_slope"] * (x - 30) + relative_fits.at[0, "baseline_intercept"]
-    np.testing.assert_allclose(relative_baseline, full_baseline)
+    metadata = pd.DataFrame({"cut_start": [30]}, index=[3])
+    normalized = peaks.normalize_peak_df(frame, metadata)
+    pd.testing.assert_frame_equal(normalized, frame)
+    assert not any(column.endswith("_abs") for column in normalized)
+    assert normalized.at[0, "peak_position"] == 80
+    assert fits.at[0, "core_start"] == 20
+    assert fits.at[0, "core_end"] == 130
+    np.testing.assert_allclose(overlay["baseline"], 0.001 * overlay["x"] - 0.2)
 
 
 def test_historical_float_peak_table_loads_with_integer_ids_and_positions(app, legacy_hdf_path):
@@ -245,11 +250,11 @@ def test_dragged_fit_apex_keeps_integer_position_and_fractional_centre():
     view = SimpleNamespace(
         bigaussian_drag={"kind": "peak_apex", "peak_index": 0, "handle_index": 0},
         custom_vb=SimpleNamespace(mapSceneToView=lambda _: SimpleNamespace(x=lambda: 80.75, y=lambda: -1.0)),
-        offset=30, bigaussian_working_fit=fits.iloc[0].copy(), bigaussian_working_peaks=frame,
+        bigaussian_working_fit=fits.iloc[0].copy(), bigaussian_working_peaks=frame,
         parent=SimpleNamespace(sample_rate_khz=1000), bigaussian_handle_spots=[{}],
         bigaussian_handle_item=SimpleNamespace(setData=lambda **kwargs: None),
     )
     SingleEventViewer.on_bigaussian_handle_moved(view, None)
     assert pd.api.types.is_integer_dtype(view.bigaussian_working_peaks["peak_position"])
-    assert view.bigaussian_working_peaks.at[0, "peak_position"] == 51
-    assert view.bigaussian_working_peaks.at[0, "fit_center"] == 50.75
+    assert view.bigaussian_working_peaks.at[0, "peak_position"] == 81
+    assert view.bigaussian_working_peaks.at[0, "fit_center"] == 80.75

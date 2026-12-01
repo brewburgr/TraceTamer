@@ -2056,10 +2056,16 @@ class EventExtractorPyQtGraph(QWidget):
             return plot.getViewBox().viewRange()
         return None
 
-    def _restore_plot_view(self, plot, previous):
+    def _restore_plot_view(self, plot, previous, x_range=None):
         if previous is None:
             plot.enableAutoRange()
-            plot.autoRange()
+            if x_range is None:
+                plot.autoRange()
+            else:
+                # Clipped curves can report only the previously visible span.
+                # Restore the full timebase before measuring the y bounds.
+                plot.setXRange(*x_range)
+                plot.getViewBox().updateAutoRange()
             if plot is self.trace_plot:
                 bottom, top = plot.getViewBox().viewRange()[1]
                 plot.setYRange(bottom, top + 0.05 * (top - bottom), padding=0)
@@ -2134,7 +2140,10 @@ class EventExtractorPyQtGraph(QWidget):
             self.draw_event_overlays(found)
 
         self.set_status(self._trace_description(trace))
-        self._restore_plot_view(self.trace_plot, previous_view)
+        self._restore_plot_view(
+            self.trace_plot, previous_view,
+            x_range=(timebase[0], timebase[-1]) if len(timebase) else None,
+        )
 
     def _reset_trace_plot(self):
         """Clear the trace plot and its legend entries together."""

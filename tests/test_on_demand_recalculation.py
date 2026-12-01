@@ -43,7 +43,7 @@ def calculation_view(app, qtbot, tmp_path):
         "peak_position": [0, 0, 0, 0], "peak_heights": [0., 0., 0., 0.],
         "Dataset": ["Raw traces", "filter_a", "Raw traces", "Raw traces"],
         "edit_status": ["scipy.find_peaks", "scipy.find_peaks", "bigaussian", "scipy.find_peaks"],
-    }))
+    }), view.metadata_df)
     view.peak_df_name = "recalculated"
     view.peak_fit_df = pd.DataFrame({"trace_id": [3], "Dataset": ["Raw traces"], "baseline_intercept": [-1.]})
     view.display_traces = lambda: None
@@ -85,7 +85,8 @@ def test_recalculation_loads_once_and_releases_waveforms(
     if peak_values:
         row = 0 if source == "Raw traces" else 1
         assert view.peak_df.at[row, "peak_position"] == 12
-        assert view.peak_df.at[row, "peak_position_updated"] == 42
+        assert view.peak_df.at[row, "peak_position_abs"] == 42
+        assert "peak_position_updated" not in view.peak_df
         assert view.peak_df.at[row, "peak_heights"] == 5. * scale
         assert view.peak_df.at[row, "integral (fC)"] == 8. * scale
         for unchanged in set(original_peaks.index) - {row}:
@@ -106,8 +107,23 @@ def test_recalculated_peaks_and_fit_table_save_from_tab3(calculation_view):
     assert app.save_hdf()
     with pd.HDFStore(app.hdf_filepath, "r") as store:
         assert store["/peak_data/recalculated"].at[0, "peak_position"] == 12
+        assert store["/peak_data/recalculated"].at[0, "peak_position_abs"] == 42
         assert store["/peak_data/recalculated_fits"].at[0, "baseline_intercept"] == -1.
         assert store["/trace_metadata/trace_metadata_table"].at[3, "Event charge deficit (fC)"] == 28.
+
+
+def test_recalculation_uses_existing_absolute_bounds_and_invalidates_all_positions(calculation_view):
+    view = calculation_view
+    view.peak_df["peak_position_updated"] = 99
+    view.peak_df.loc[0, ["l_index_abs", "r_index_abs"]] = [41., 44.]
+    # Relative values deliberately disagree; existing absolute bounds win.
+    view.peak_df.loc[0, ["left_index", "right_index"]] = [0., 2.]
+    assert ClassVisualizer.recalculate(view, metadata=False, peak_values=True)
+    assert view.peak_df.at[0, "peak_position_abs"] == 42
+    assert view.peak_df.at[0, "left_index"] == 11
+    view.peak_df.loc[0, ["l_index_abs", "r_index_abs"]] = [200., 210.]
+    assert ClassVisualizer.recalculate(view, metadata=False, peak_values=True)
+    assert view.peak_df.loc[0, ["peak_position", "peak_position_abs", "peak_position_updated"]].isna().all()
 
 
 def test_recalculation_cancel_keeps_both_tables(calculation_view, monkeypatch):

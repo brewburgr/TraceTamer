@@ -220,7 +220,7 @@ def test_checked_in_legacy_peak_table_normalizes_to_current_schema(testdata_dir)
 
     assert "modified_tab4" not in normalized.columns
     assert normalized.loc[0, "edit_status"] == "Dummy"
-    assert list(normalized.columns[: len(peaks.PEAK_COLUMNS)]) == peaks.PEAK_COLUMNS
+    assert list(normalized.columns[: len(peaks.LEGACY_PEAK_COLUMNS)]) == peaks.LEGACY_PEAK_COLUMNS
 
 
 def test_peak_and_fit_hdf_use_integer_ids_and_sample_positions(tmp_path):

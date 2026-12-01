@@ -248,6 +248,10 @@ def test_trace_and_event_ranges_follow_reset_choice(app, monkeypatch, qtbot, res
         actual = plot.getViewBox().viewRange()
         if reset:
             assert not np.allclose(actual, previous, atol=1e-12)
+            if plot is view.trace_plot:
+                _, timebase = view.trace_view_data(view.current_trace(), view.trace_view_combo.currentText())
+                assert actual[0][0] <= timebase[0]
+                assert actual[0][1] >= timebase[-1]
         else:
             np.testing.assert_allclose(actual, previous, rtol=0, atol=1e-12)
 

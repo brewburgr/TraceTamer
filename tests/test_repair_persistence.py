@@ -108,7 +108,8 @@ def test_tab4_noncontiguous_peak_ids_save_and_can_be_edited_twice(peak_view):
         with pd.HDFStore(view.parent.hdf_filepath, 'r') as store:
             saved = store['/peak_data/repair']
         assert len(saved) == 1
-        assert saved.iloc[0]['left_index'] == pos - view.offset
+        assert saved.iloc[0]['l_index_abs'] == pos
+        assert saved.iloc[0]['left_index'] == pos - peaks.trace_cut_start(view.metadata_df, view.trace_idx)
         assert saved.iloc[0]['edit_status'] == 'Shifted in Tab4'
 
 
@@ -132,7 +133,8 @@ def test_tab4_category_assignment_commits_peak_edits(peak_view):
     marker['data']['modified'] = True
     view.assign_current_event_category(10)
     assert view.metadata_df.at[0, 'category'] == 10
-    assert view.peak_df.iloc[0]['left_index'] == pos - view.offset
+    assert view.peak_df.iloc[0]['l_index_abs'] == pos
+    assert view.peak_df.iloc[0]['left_index'] == pos - peaks.trace_cut_start(view.metadata_df, view.trace_idx)
     assert view.parent.save_hdf()
     assert view.parent.load_metadata_df().at[0, 'category'] == 10
 

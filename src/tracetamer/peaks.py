@@ -25,7 +25,15 @@ from . import misc
 from matplotlib import cm
 
 PEAK_FIT_SUFFIX = "_fits"
-PEAK_INTEGER_COLUMNS = ("trace_id", "peak_id", "peak_position", "peak_position_updated")
+PEAK_INTEGER_COLUMNS = (
+    "trace_id", "peak_id", "peak_position", "peak_position_abs", "peak_position_updated",
+)
+ORDINARY_COORDINATE_COLUMNS = {
+    "peak_position": "peak_position_abs",
+    "left_index": "l_index_abs",
+    "right_index": "r_index_abs",
+}
+PEAK_COORDINATE_SYSTEM = "full_event_samples_v1"
 
 
 def normalize_integer_columns(df, columns):
@@ -186,6 +194,22 @@ def load_peak_attributes(store, name, raw_df=None):
                 attributes[key] = bool(
                     legacy_fit_df[key].fillna(False).astype(bool).any()
                 )
+    else:
+        legacy_fit_df = pd.DataFrame()
+    has_fits = not legacy_fit_df.empty or (
+        raw_df is not None and bigaussian_status_mask(normalize_peak_df(raw_df)).any()
+    )
+    if has_fits:
+        attrs = store.get_storer(f"/peak_data/{name}").attrs
+        if getattr(attrs, "coordinate_system", None) != PEAK_COORDINATE_SYSTEM:
+            raise ValueError(
+                "This bi-Gaussian analysis uses an unsupported coordinate convention. "
+                "Run a new bi-Gaussian analysis using full-event sample coordinates."
+            )
+        if not legacy_fit_df.empty:
+            fit_attrs = store.get_storer(legacy_fit_key).attrs
+            if getattr(fit_attrs, "coordinate_system", None) != PEAK_COORDINATE_SYSTEM:
+                raise ValueError("Peak and companion fit coordinate conventions disagree.")
     return attributes
 
 
@@ -273,7 +297,7 @@ except ImportError:
 # SciPy for peak detection algorithm
 from scipy.signal import find_peaks
 
-PEAK_COLUMNS = [
+LEGACY_PEAK_COLUMNS = [
     "trace_id",
     "peak_id",
     "peak_position",
@@ -285,13 +309,17 @@ PEAK_COLUMNS = [
     "Dataset",
     "edit_status",
 ]
+PEAK_COLUMNS = [ORDINARY_COORDINATE_COLUMNS.get(column, column) for column in LEGACY_PEAK_COLUMNS]
+BIGAUSSIAN_PEAK_COLUMNS = LEGACY_PEAK_COLUMNS + [
+    "fit_status", "fit_amplitude", "fit_center", "fit_sigma_left", "fit_sigma_right",
+]
 
 
 def peak_dataset_mask(frame, source):
     """Match saved peaks to a viewer source without rewriting their provenance.
 
-    Legacy cut+filtered peaks and manually added rows without a Dataset use
-    cut_start-relative coordinates and can be overlaid on the raw trace.
+    Legacy cut+filtered peaks and manually added rows without a Dataset can
+    be overlaid on the raw trace after ordinary coordinate normalization.
     Named denoised datasets must still match their own source exactly.
     """
     if "Dataset" not in frame:
@@ -315,11 +343,81 @@ def trace_cut_start(metadata, trace_id):
     return 0
 
 
-def normalize_peak_df(df):
+def _ordinary_peak_origins(df, metadata, mask):
+    """Resolve origins once per real event; dummy/missing IDs stay unavailable."""
+    origins = {}
+    for trace_id in df.loc[mask, "trace_id"].dropna().unique():
+        if trace_id >= 0 and trace_id in metadata.index:
+            origins[trace_id] = trace_cut_start(metadata, trace_id)
+    return pd.to_numeric(df["trace_id"].map(origins), errors="coerce")
+
+
+def add_missing_absolute_peak_coordinates(df, metadata):
+    """Translate only missing ordinary coordinates, retaining both representations.
+
+    Existing absolute cells are authoritative, including zero. Fitted rows use
+    their unsuffixed full-event coordinates and must never enter this migration.
+    """
+    df = df.copy()
+    ordinary = ~bigaussian_status_mask(df)
+    if not ordinary.any():
+        return df
+    for relative, absolute in ORDINARY_COORDINATE_COLUMNS.items():
+        if absolute not in df:
+            df[absolute] = pd.Series(np.nan, index=df.index, dtype=float)
+        if relative not in df:
+            continue
+        values = pd.to_numeric(df[relative], errors="raise")
+        missing = ordinary & df[absolute].isna() & values.notna()
+        if not missing.any():
+            continue
+        offsets = _ordinary_peak_origins(df, metadata, missing)
+        eligible = missing & offsets.notna() & np.isfinite(values.astype(float))
+        df.loc[eligible, absolute] = (values + offsets).loc[eligible]
+    return df
+
+
+def sync_relative_peak_coordinates(df, metadata, mask, legacy_df=None):
+    """Refresh existing legacy aliases without introducing them into new tables.
+
+    A row newly added to an old table inherits that table's compatibility fields.
+    Unsuffixed columns supplied only by fitted rows are not ordinary aliases.
+    """
+    df = df.copy()
+    mask = mask & ~bigaussian_status_mask(df)
+    reference = df if legacy_df is None else legacy_df
+    ordinary = reference.loc[~bigaussian_status_mask(reference)]
+    legacy_columns = [column for column in ORDINARY_COORDINATE_COLUMNS if column in reference]
+    if not any(ordinary[column].notna().any() for column in legacy_columns):
+        if not reference.empty or "fit_center" in reference:
+            legacy_columns = []
+    offsets = _ordinary_peak_origins(df, metadata, mask) if legacy_columns else None
+    for relative in legacy_columns:
+        absolute = ORDINARY_COORDINATE_COLUMNS[relative]
+        if absolute in df:
+            values = pd.to_numeric(df[absolute], errors="raise") - offsets
+            dtype = "Int64" if relative == "peak_position" else float
+            original = df.get(relative, pd.Series(np.nan, index=df.index))
+            df[relative] = pd.to_numeric(original, errors="raise").astype(dtype)
+            df.loc[mask, relative] = values.loc[mask].astype(dtype)
+    if "peak_position_updated" in df and "peak_position_abs" in df:
+        df["peak_position_updated"] = df["peak_position_updated"].astype("Int64")
+        df.loc[mask, "peak_position_updated"] = df.loc[mask, "peak_position_abs"].astype("Int64")
+    return normalize_peak_df(df)
+
+
+def peak_sample_positions(df):
+    """Return full-event positions for ordinary and fitted rows on one grid."""
+    positions = pd.to_numeric(df.get("peak_position_abs", pd.Series(np.nan, index=df.index)))
+    fitted = bigaussian_status_mask(df)
+    return positions.where(~fitted, df.get("peak_position", pd.Series(np.nan, index=df.index)))
+
+
+def normalize_peak_df(df, metadata=None):
     """Return a peak DataFrame using the current in-memory schema.
 
-    Older saved analyses used ``modified_tab4``.  Keep those files readable
-    without changing their coordinate system or peak numbering.
+    Metadata enables additive ordinary-coordinate migration. Without metadata,
+    local detector output and full-event fitted output retain their coordinates.
     """
     df = df.copy()
     df.drop(
@@ -338,15 +436,35 @@ def normalize_peak_df(df):
             "Shifted": "Shifted in Tab4",
         }
     )
-    for column in PEAK_COLUMNS:
+    legacy_schema = (
+        any(column in df for column in ORDINARY_COORDINATE_COLUMNS)
+        or bigaussian_status_mask(df).any()
+    )
+    columns = LEGACY_PEAK_COLUMNS if legacy_schema or "fit_center" in df else PEAK_COLUMNS
+    for column in columns:
         if column not in df.columns:
             df[column] = pd.NA
     df = normalize_integer_columns(df, PEAK_INTEGER_COLUMNS)
-    extra_columns = [column for column in df.columns if column not in PEAK_COLUMNS]
-    return df[PEAK_COLUMNS + extra_columns]
+    if metadata is not None:
+        df = add_missing_absolute_peak_coordinates(df, metadata)
+        df = normalize_integer_columns(df, PEAK_INTEGER_COLUMNS)
+    for column in ("l_index_abs", "r_index_abs"):
+        if column in df:
+            df[column] = pd.to_numeric(df[column], errors="raise").astype(float)
+    extra_columns = [column for column in df.columns if column not in columns]
+    return df[columns + extra_columns]
 
 
-def normalize_saved_peak_df(store, raw_df):
+def normalize_saved_peak_df(store, raw_df, metadata=None):
+    """Repair verified legacy positions, then fill missing ordinary absolutes once."""
+    df = _repair_saved_peak_positions(store, raw_df)
+    metadata_key = "/trace_metadata/trace_metadata_table"
+    if metadata is None:
+        metadata = store[metadata_key] if metadata_key in store else pd.DataFrame()
+    return normalize_peak_df(df, metadata)
+
+
+def _repair_saved_peak_positions(store, raw_df):
     """Normalize saved rows and recover a verified legacy editing error.
 
     Some legacy Added/Shifted rows stored local_argmin - cut_start, omitting
@@ -355,13 +473,16 @@ def normalize_saved_peak_df(store, raw_df):
     and the source HDF file are left untouched.
     """
     df = normalize_peak_df(raw_df)
-    if "modified_tab4" not in raw_df:
+    if "modified_tab4" not in raw_df or "peak_position" not in raw_df:
         return df
     candidates = (
         raw_df["modified_tab4"].isin(["Added", "Shifted"])
         & pd.to_numeric(df["peak_position"], errors="coerce").lt(0)
         & peak_dataset_mask(df, "Raw traces")
+        & ~bigaussian_status_mask(df)
     )
+    if "peak_position_abs" in df:
+        candidates &= df["peak_position_abs"].isna()
     metadata_key = "/trace_metadata/trace_metadata_table"
     if not candidates.any() or metadata_key not in store:
         return df
@@ -774,8 +895,6 @@ class PeakAnalysisDialog(QDialog):
             args = self.get_algorithm_arguments()
             threshold_text = ""
             is_bigaussian_preview = False
-            offset = trace_cut_start(self.parent.metadata_df, trace_id)
-            display_offset = offset
             if self.filetype_dropdown.currentText() == "Bi-Gaussian fit":
                 is_bigaussian_preview = True
                 analysis_trace = trace.copy()
@@ -787,7 +906,6 @@ class PeakAnalysisDialog(QDialog):
                     f", prominence threshold "
                     f"{_fit_df.iloc[0]['prominence_threshold']:.4g}"
                 )
-                display_offset = 0
                 overlay_x = overlay["x"]
                 plot_item.plot(
                     overlay_x,
@@ -802,10 +920,13 @@ class PeakAnalysisDialog(QDialog):
                     name="Bi-Gaussian reconstruction",
                 )
             else:
+                offset = trace_cut_start(self.parent.metadata_df, trace_id)
                 analysis_trace = trace[offset:].copy()
                 peak_df = self.run_findpeaks(analysis_trace, args, trace_id, source)
                 if self.run_peakwidth_checkbox.isChecked():
                     peak_df = self.apply_custom_peak_limits(peak_df, analysis_trace)
+                peak_df = normalize_peak_df(peak_df, self.parent.metadata_df)
+                peak_df = normalize_peak_df(peak_df.drop(columns=list(ORDINARY_COORDINATE_COLUMNS)))
 
             peak_count = len(peak_df)
             colors = peak_colors(peak_count)
@@ -815,10 +936,10 @@ class PeakAnalysisDialog(QDialog):
                         peak, _fit_df.iloc[-1]
                     )
                 else:
-                    left = max(0, int(peak["left_index"]) + display_offset)
+                    left = max(0, int(peak["l_index_abs"]))
                     right = min(
                         len(trace) - 1,
-                        int(peak["right_index"]) + display_offset,
+                        int(peak["r_index_abs"]),
                     )
                 if right <= left:
                     continue
@@ -1079,22 +1200,6 @@ class PeakAnalysisDialog(QDialog):
         args["event_end"] = self.parent.metadata_df.at[trace_id, "stop"]
         return args
 
-    @staticmethod
-    def make_bigaussian_coordinates_relative(peak_df, fit_df, offset):
-        """Convert full-trace fit coordinates to the cut_start-relative schema."""
-        peak_df = peak_df.copy()
-        fit_df = fit_df.copy()
-        for column in ("peak_position", "left_index", "right_index", "fit_center"):
-            if column in peak_df:
-                peak_df[column] = peak_df[column] - offset
-        if not fit_df.empty:
-            fit_df["core_start"] = fit_df["core_start"] - offset
-            fit_df["core_end"] = fit_df["core_end"] - offset
-            fit_df["baseline_intercept"] = (
-                fit_df["baseline_intercept"] + fit_df["baseline_slope"] * offset
-            )
-        return peak_df, fit_df
-
     def run_analysis(self):
         args = self.get_algorithm_arguments()
         self.parent.peak_plot_slope = self.algorithm != find_peaks
@@ -1168,28 +1273,26 @@ class PeakAnalysisDialog(QDialog):
                 print(f"Skipping missing trace {i} in {dataset}")
                 continue
             full_trace = np.asarray(traces[trace_name], dtype=float).copy()
-            offset = trace_cut_start(self.parent.metadata_df, i)
-            if offset >= len(full_trace):
-                print(f"Skipping trace {i}: cut_start {offset} is outside the trace")
-                continue
-            # all data is stored in format "trace_id", "peak_id", "peak_position", "peak_heights", "prominences", "left_index", "right_index"
             try:
                 if self.algorithm == find_peaks:
+                    offset = trace_cut_start(self.parent.metadata_df, i)
+                    if offset >= len(full_trace):
+                        print(f"Skipping trace {i}: cut_start {offset} is outside the trace")
+                        continue
                     trace = full_trace[offset:].copy()
                     trace_peak_df = self.run_findpeaks(trace, args, i, dataset)
                     if self.run_peakwidth_checkbox.isChecked():
                         trace_peak_df = self.apply_custom_peak_limits(
                             trace_peak_df, trace
                         )
+                    trace_peak_df = normalize_peak_df(trace_peak_df, self.parent.metadata_df)
+                    trace_peak_df = normalize_peak_df(
+                        trace_peak_df.drop(columns=list(ORDINARY_COORDINATE_COLUMNS))
+                    )
                 else:
                     fit_args = self.bigaussian_args_for_trace(args, i)
                     trace_peak_df, trace_fit_df, _overlay = fit_bigaussian_trace(
                         full_trace, i, dataset, **fit_args
-                    )
-                    trace_peak_df, trace_fit_df = (
-                        self.make_bigaussian_coordinates_relative(
-                            trace_peak_df, trace_fit_df, offset
-                        )
                     )
                     trace_peak_df = normalize_peak_df(trace_peak_df)
                     fit_frames.append(trace_fit_df)
@@ -1212,7 +1315,9 @@ class PeakAnalysisDialog(QDialog):
         df = (
             pd.concat(peak_frames, ignore_index=True)
             if peak_frames
-            else pd.DataFrame(columns=PEAK_COLUMNS)
+            else pd.DataFrame(columns=(
+                PEAK_COLUMNS if self.algorithm == find_peaks else BIGAUSSIAN_PEAK_COLUMNS
+            ))
         )
         df.attrs["fit_parameters"] = copy.deepcopy(
             self.parent.peak_fit_parameters
@@ -1272,7 +1377,7 @@ class PeakAnalysisDialog(QDialog):
 
     @staticmethod
     def build_peak_df(peaks, properties, trace_id, dataset, algorithm_name):
-        """Build an explicit, one-row-per-peak DataFrame for any detector.
+        """Build local detector results before publishing absolute coordinates.
 
         A future detector only needs to provide peak positions plus property
         arrays.  Missing optional properties are represented by NaN rather than
@@ -1306,7 +1411,7 @@ class PeakAnalysisDialog(QDialog):
                 "Dataset": np.full(size, dataset, dtype=object),
                 "edit_status": np.full(size, algorithm_name, dtype=object),
             },
-            columns=PEAK_COLUMNS,
+            columns=LEGACY_PEAK_COLUMNS,
         ))
 
     def select_peaks(self, peak_df):
@@ -1425,18 +1530,18 @@ class PeakAnalysisDialog(QDialog):
 
         if not peakwidth_tolerance.isdigit():
             peakwidth_tolerance = 2
-            self.warning("Peakwidth tolerance must be an integer. Defaulting to 2.")
+            self.parent.warning("Peakwidth tolerance must be an integer. Defaulting to 2.")
         else:
             peakwidth_tolerance = int(peakwidth_tolerance)
         if not peakwidth_smoothing.isdigit():
             peakwidth_smoothing = 5
-            self.warning("Peakwidth smoothing must be an integer. Defaulting to 5.")
+            self.parent.warning("Peakwidth smoothing must be an integer. Defaulting to 5.")
         else:
             peakwidth_smoothing = int(peakwidth_smoothing)
 
         if not peakwidth_maxsteps.isdigit():
             peakwidth_maxsteps = None
-            self.warning("Peakwidth maxsteps must be an integer. Defaulting to None.")
+            self.parent.warning("Peakwidth maxsteps must be an integer. Defaulting to None.")
         else:
             peakwidth_maxsteps = int(peakwidth_maxsteps) * maxstepsfactor
         # perform smoothing
@@ -1500,16 +1605,14 @@ class PeakAnalysisDialog(QDialog):
     def prompt_peak_df(self, new_df):
         # Create a message box
         # check if dataframes have the same columns
-        self.parent.peak_df = normalize_peak_df(self.parent.peak_df)
-        new_df = normalize_peak_df(new_df)
+        self.parent.peak_df = normalize_peak_df(self.parent.peak_df, self.parent.metadata_df)
+        new_df = normalize_peak_df(new_df, self.parent.metadata_df)
         msg_box = QMessageBox()
         msg_box.setWindowTitle("Found existing peak_dataframe")
-        # check that both dfs have peak_id, trace_id, left_index, right_index, peak_heights
+        # Coordinate fields differ between ordinary, fitted and legacy tables.
         columns = [
             "trace_id",
             "peak_id",
-            "left_index",
-            "right_index",
             "peak_heights",
             "integral (fC)",
         ]
@@ -1641,11 +1744,15 @@ class LoadPeaksDialog(QDialog):
         with pd.HDFStore(self.path, mode="r") as store:
             raw_df = store[f"/peak_data/{df_name}"]
             if not isinstance(raw_df, pd.DataFrame) or not {
-                "trace_id", "peak_id", "peak_position"
-            }.issubset(raw_df.columns):
+                "trace_id", "peak_id"
+            }.issubset(raw_df.columns) or not {
+                "peak_position", "peak_position_abs"
+            }.intersection(raw_df.columns):
                 raise ValueError("Not a peak DataFrame (missing peak identifiers).")
             attributes = load_peak_attributes(store, df_name, raw_df)
-            df = normalize_saved_peak_df(store, raw_df)
+            df = normalize_saved_peak_df(
+                store, raw_df, getattr(self.parent, "metadata_df", None)
+            )
             fit_df = load_peak_fit_df(store, df_name)
         return df, fit_df, attributes
 
@@ -1734,6 +1841,11 @@ class LoadPeaksDialog(QDialog):
         self.accept()
         return True
 
+    def check_for_and_add_new_columns(self):
+        """Use the shared, idempotent ordinary-coordinate migration."""
+        self.parent.peak_df = normalize_peak_df(
+            self.parent.peak_df, self.parent.metadata_df
+        )
 
 # ---------------------------------------------------------------------------
 # Bi-Gaussian peak detection and baseline fitting
@@ -2121,7 +2233,7 @@ def fit_bigaussian_trace(
         "reconstructed": reconstructed,
     }
     return (
-        normalize_peak_df(pd.DataFrame(peak_rows)),
+        normalize_peak_df(pd.DataFrame(peak_rows, columns=BIGAUSSIAN_PEAK_COLUMNS)),
         normalize_integer_columns(
             pd.DataFrame([fit_row], columns=BIGAUSSIAN_FIT_COLUMNS), ("trace_id",)
         ),

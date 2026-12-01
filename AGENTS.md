@@ -196,13 +196,28 @@ the single-event viewer.
 The **Recalculate peaks/metadata** dialog has two checkboxes and one run button.
 Both calculations share one temporary event load from the active raw/denoised
 source. Peak recalculation updates ordinary minima, heights and integrals while
-preserving fitted bi-Gaussian rows and the existing coordinate/unit conventions.
+preserving fitted bi-Gaussian rows and physical units. Ordinary peak coordinates
+use `peak_position_abs`, `l_index_abs` and `r_index_abs`, referenced to sample zero
+of the full stored event. New ordinary tables contain only those absolute
+coordinate columns. Loaded legacy tables retain their old relative columns as
+compatibility aliases; normalization and editing must not add them to new tables.
+Only missing absolute cells with available relative values are translated;
+existing absolute cells are never shifted or replaced during normalization.
 Tab 3 saves include the loaded peak analysis and its companion fit table.
 
 Peak analysis is implemented in `peaks.py`. It supports SciPy `find_peaks` and
 bi-Gaussian fitting, including stored fit parameters, baselines, fit status,
 analytic integrals, and a Gaussian fallback. Peak results and their companion
 event-fit table are stored separately under `/peak_data`.
+Bi-Gaussian `peak_position`, `fit_center`, `core_start` and `core_end` use full-event
+sample coordinates without an `_abs` suffix. Its baseline is
+`baseline_slope * x + baseline_intercept` with `x=0` at full-event sample zero.
+The fitter's internal core-local coordinates remain an implementation detail.
+Saved peak/fit tables carry `coordinate_system="full_event_samples_v1"` attributes;
+old unmarked bi-Gaussian analyses require reanalysis rather than conversion.
+Ordinary detection retains its historical crop; publish absolute values after
+local boundary refinement. Keep origin conversion and relative-alias updates in
+`peaks.py`; Tabs 3 and 4 do not add/subtract `cut_start` for plotting or editing.
 
 ### 4. Edit a single event
 
@@ -350,6 +365,8 @@ Paths below are relative to the Git root. Modules use package-relative imports.
 - `tests/test_hdf_compatibility.py` — immutable legacy-HDF compatibility tests.
 - `tests/test_loading.py` — real TDMS and preprocessing integration tests.
 - `tests/test_peaks.py` — peak and bi-Gaussian regression tests.
+- `tests/test_absolute_peak_coordinates.py` — one-time ordinary migration,
+  full-event fits, plotting/editing, mixed tables and saved coordinate contracts.
 - `tests/test_experiment_timing.py`, `tests/test_event_timestamps.py` — lazy timing, clocks and export.
 - `tests/test_file_inclusion.py`, `tests/test_trace_context.py` — exclusions and neighbour loading.
 - `tests/test_saving_failures.py`, `tests/test_repair_persistence.py` — save failure and recent repair contracts.

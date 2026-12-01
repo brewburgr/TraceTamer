@@ -284,7 +284,7 @@ class ClassVisualizer(QWidget):
                 attributes = peaks.load_peak_attributes(
                     store, self.peak_df_name, raw_df
                 )
-                self.peak_df = peaks.normalize_saved_peak_df(store, raw_df)
+                self.peak_df = peaks.normalize_saved_peak_df(store, raw_df, self.metadata_df)
                 self.peak_fit_df = peaks.load_peak_fit_df(
                     store, self.peak_df_name
                 )
@@ -1317,14 +1317,16 @@ class ClassVisualizer(QWidget):
         peak_indices = self.peak_df.index[trace_mask & ~bigaussian_mask]
         if len(bigaussian_indices):
             self.color_bigaussian_peaks(trace_idx, bigaussian_indices, ax)
-        offset = peaks.trace_cut_start(self.metadata_df, trace_idx)
         colors = peaks.peak_colors(len(peak_indices))
         for i, p in enumerate(peak_indices):
-            leftindex = int(self.peak_df.at[p, "left_index"] + offset)
-            rightindex = int(self.peak_df.at[p, "right_index"] + offset)
+            left = self.peak_df.at[p, "l_index_abs"]
+            right = self.peak_df.at[p, "r_index_abs"]
+            if pd.isna(left) or pd.isna(right) or not np.isfinite([left, right]).all():
+                continue
+            leftindex, rightindex = int(left), int(right)
             # Get the values at the left and right indices
             # check that values are within bounds
-            if leftindex < 0 or rightindex >= len(rawtrace):
+            if leftindex < 0 or rightindex >= len(rawtrace) or rightindex <= leftindex:
                 continue
             y_left = rawtrace[leftindex]
             y_right = rawtrace[rightindex]
@@ -1364,14 +1366,12 @@ class ClassVisualizer(QWidget):
         fit_row = fit_rows.iloc[-1]
         peak_rows = self.peak_df.loc[peak_indices]
         successful = peak_rows[peak_rows["fit_status"] == "success"]
-        offset = peaks.trace_cut_start(self.metadata_df, trace_idx)
-        local_x = np.arange(
+        display_x = np.arange(
             int(fit_row["core_start"]), int(fit_row["core_end"]) + 1,
             dtype=float,
         )
-        display_x = local_x + offset
         baseline = (
-            float(fit_row["baseline_slope"]) * local_x
+            float(fit_row["baseline_slope"]) * display_x
             + float(fit_row["baseline_intercept"])
         )
         reconstructed = baseline.copy()
@@ -1381,17 +1381,17 @@ class ClassVisualizer(QWidget):
         for (_, peak), color in zip(successful.iterrows(), colors):
             center = float(peak["fit_center"])
             sigma = np.where(
-                local_x < center,
+                display_x < center,
                 float(peak["fit_sigma_left"]),
                 float(peak["fit_sigma_right"]),
             )
             component = (
                 sign
                 * float(peak["fit_amplitude"])
-                * np.exp(-0.5 * ((local_x - center) / sigma) ** 2)
+                * np.exp(-0.5 * ((display_x - center) / sigma) ** 2)
             )
             left, right = peaks.bigaussian_display_bounds(peak, fit_row)
-            mask = (local_x >= left) & (local_x <= right)
+            mask = (display_x >= left) & (display_x <= right)
             reconstructed += component
             ax.fill_between(
                 display_x[mask], baseline[mask],
@@ -1600,7 +1600,8 @@ class ClassVisualizer(QWidget):
             self.warning("Load a peak analysis before recalculating peaks.")
             return False
         metadata_df = self.metadata_df.copy()
-        peak_df = self.peak_df.copy() if peak_values else None
+        peak_df = peaks.normalize_peak_df(self.peak_df, metadata_df) if peak_values else None
+        updated_peak_indices = []
         indices = metadata_df.index[~metadata_df["category"].isin([11, 12])].tolist()
         if peak_values:
             source_mask = (peaks.peak_dataset_mask(peak_df, self.trace_source)
@@ -1641,23 +1642,28 @@ class ClassVisualizer(QWidget):
                             mean_, end - start, self.parent.sample_rate_khz
                         )
                 if peak_values:
-                    offset = peaks.trace_cut_start(metadata_df, i)
                     peak_idx = peak_df.index[(peak_df["trace_id"] == i) & source_mask]
                     for pid in peak_idx:
-                        left = int(peak_df.at[pid, "left_index"])
-                        right = int(peak_df.at[pid, "right_index"])
+                        updated_peak_indices.append(pid)
+                        left = peak_df.at[pid, "l_index_abs"]
+                        right = peak_df.at[pid, "r_index_abs"]
+                        if pd.isna(left) or pd.isna(right) or not np.isfinite([left, right]).all():
+                            peak_df.loc[pid, ["peak_heights", "peak_position_abs", "integral (fC)"]] = np.nan
+                            continue
+                        left, right = int(left), int(right)
                         if right < left:
                             left, right = right, left
-                        li = max(0, min(left + offset, len(trace)))
-                        ri = max(0, min(right + offset, len(trace)))
+                        li = max(0, min(left, len(trace)))
+                        ri = max(0, min(right, len(trace)))
                         if ri <= li:
-                            peak_df.loc[pid, ["peak_heights", "peak_position", "integral (fC)"]] = np.nan
+                            peak_df.loc[pid, ["peak_heights", "peak_position_abs", "integral (fC)"]] = np.nan
                             continue
                         ycut = trace[li:ri]
                         local_min_idx = int(np.argmin(ycut))
                         peak_df.at[pid, "peak_heights"] = abs(-float(np.min(ycut)))
-                        peak_df.at[pid, "peak_position"] = local_min_idx + li - offset
-                        peak_df.loc[pid, "peak_position_updated"] = local_min_idx + li
+                        peak_df.at[pid, "peak_position_abs"] = local_min_idx + li
+                        if "peak_position_updated" in peak_df:
+                            peak_df.loc[pid, "peak_position_updated"] = local_min_idx + li
                         peak_df.at[pid, "integral (fC)"] = abs(misc.calc_integral(
                             ycut, misc.us_per_sample(self.parent.sample_rate_khz)
                         ))
@@ -1666,7 +1672,9 @@ class ClassVisualizer(QWidget):
             if progress.wasCanceled():
                 return False
             if peak_values:
-                self.peak_df = peaks.normalize_peak_df(peak_df)
+                self.peak_df = peaks.sync_relative_peak_coordinates(
+                    peak_df, metadata_df, peak_df.index.isin(updated_peak_indices)
+                )
             if metadata:
                 self.metadata_df = metadata_df
         except (OSError, ValueError, TypeError, KeyError, tb.NoSuchNodeError, tb.HDF5ExtError) as exc:
