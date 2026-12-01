@@ -71,7 +71,7 @@ from .extractor_utils.abf_reader import (
 from .denoise import TraceDenoiser, available_filter_methods
 from .extractor_utils.utils import select_tdms_channel
 
-from .flow_layout import FlowLayout
+from .flow_layout import FlowLayout, PlotControlsLayout
 
 # Seed the parameter fields from the extractor's own defaults so the GUI and
 # the extraction API cannot drift apart.
@@ -300,14 +300,14 @@ class EventExtractorPyQtGraph(QWidget):
         self.vertical_splitter.setStretchFactor(1, 1)
         main_layout.addWidget(self.vertical_splitter, stretch=1)
 
-        plot_area_layout.addWidget(
-            self._flow_row(
-                (self._build_run_group(), 2),
-                (self._build_trace_tools(), 0),
-            ),
-            0, 0,
+        self.plot_controls = QWidget()
+        plot_controls_layout = PlotControlsLayout(
+            self.plot_controls, plot_area_layout, spacing=_LAYOUT_GAP
         )
-        plot_area_layout.addWidget(self._build_exploration_panel(), 0, 1)
+        plot_controls_layout.add(self._build_run_group(), 2)
+        plot_controls_layout.add(self._build_trace_tools(), 0)
+        plot_controls_layout.add(self._build_exploration_panel(), 1)
+        plot_area_layout.addWidget(self.plot_controls, 0, 0, 1, 2)
         plot_area_layout.addWidget(self._build_plotting_progress_panel(), 1, 0, 1, 2)
 
         self.trace_plot = pg.PlotWidget(title="Trace and estimated baseline")

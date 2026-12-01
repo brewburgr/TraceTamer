@@ -169,8 +169,51 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
             panels = container.findChildren(QGroupBox)
             assert len({panel.geometry().top() for panel in panels}) == 1
         exploration = view.event_view_combo.parentWidget()
-        assert exploration.geometry().left() == view.event_plot.geometry().left()
-        assert exploration.geometry().right() == view.event_plot.geometry().right()
+        assert exploration.y() == view.trace_tools_group.y()
+        assert view.btn_prev_trace.parentWidget().geometry().bottom() < exploration.y()
+    finally:
+        qapp.setFont(original)
+
+
+@pytest.mark.parametrize("point_size", [9, 13])
+def test_plot_controls_and_bottom_pairs_reflow_together(qtbot, qapp, project_root, point_size):
+    original = QFont(qapp.font())
+    font = QFont(original)
+    font.setPointSize(point_size)
+    qapp.setFont(font)
+    try:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        view = tab0.EventExtractorPyQtGraph()
+        layout.addWidget(view)
+        qtbot.addWidget(host)
+        trace = view.btn_prev_trace.parentWidget()
+        tools = view.trace_tools_group
+        exploration = view.event_view_combo.parentWidget()
+        header_width = view.plot_controls.sizeHint().width()
+        bottom_width = view.output_controls.sizeHint().width()
+        narrow_width = min(header_width, bottom_width) - 60
+        host.show()
+        # Shrinking and growing must both reflow; minimum heights must not stick.
+        for wide in (True, False, True, False):
+            host.resize(header_width + 400 if wide else narrow_width, 1100)
+            qtbot.wait(30)
+            if wide:
+                assert trace.y() == tools.y() == exploration.y()
+                assert abs(exploration.x() - view.event_plot.x()) <= 1
+                assert abs(exploration.geometry().right() - view.event_plot.geometry().right()) <= 1
+                assert view.manual_controls.y() == view.automatic_controls.y()
+            else:
+                assert trace.geometry().bottom() < tools.y() == exploration.y()
+                assert tools.geometry().right() < exploration.x()
+                assert view.manual_controls.geometry().bottom() < view.automatic_controls.y()
+                for container in (view.manual_controls, view.automatic_controls):
+                    assert len({panel.y() for panel in container.findChildren(QGroupBox)}) == 1
+            for panel in (trace, tools, exploration):
+                assert panel.width() >= panel.minimumSizeHint().width()
+                assert panel.geometry().right() < view.plot_controls.width()
+            save_preview(view, project_root, f"tab0_wrap_{point_size}_{'wide' if wide else 'narrow'}.png")
     finally:
         qapp.setFont(original)
 

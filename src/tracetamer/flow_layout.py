@@ -280,3 +280,58 @@ class FlowLayout(QLayout):
             item = row[0][0]
             widths[0] = max(item.minimumSize().width(), widths[0] + slack)
         return widths
+
+
+class PlotControlsLayout(FlowLayout):
+    """Trace, key controls and event controls above a two-column plot grid.
+
+    Wide: align event controls with the right plot. Narrow: put the trace on
+    its own row, keeping key and event controls together on the following row.
+    """
+
+    def __init__(self, parent, plot_layout, spacing):
+        super().__init__(parent, spacing=spacing)
+        self._plot_layout = plot_layout
+
+    def minimumSize(self):
+        sizes = [self._wanted(item) for item in self._items]
+        if len(sizes) != 3:
+            return super().minimumSize()
+        return self._with_margins(QSize(
+            max(sizes[0].width(), sizes[1].width() + self.spacing() + sizes[2].width()),
+            max(size.height() for size in sizes),
+        ))
+
+    def _rows(self, available):
+        if len(self._items) != 3:
+            return super()._rows(available)
+        items = list(zip(self._items, self._stretches))
+        widths = [self._wanted(item).width() for item in self._items]
+        total = sum(widths) + 2 * self.spacing()
+        if total <= available:
+            return [(items, total)]
+        return [(items[:1], widths[0]),
+                (items[1:], widths[1] + self.spacing() + widths[2])]
+
+    def _column_widths(self, available):
+        trace, tools, events = [self._wanted(item).width() for item in self._items]
+        right = min(max(events, (available - self.spacing()) // 3),
+                    available - trace - tools - 2 * self.spacing())
+        return available - self.spacing() - right, right
+
+    def setGeometry(self, rect):
+        if len(self._items) == 3:
+            # Stretch factors preserve alignment without imposing a combined
+            # minimum width that would prevent the window from reaching a wrap.
+            columns = self._column_widths(rect.width()) if len(self._rows(rect.width())) == 1 else (2, 1)
+            for index, stretch in enumerate(columns):
+                if self._plot_layout.columnStretch(index) != stretch:
+                    self._plot_layout.setColumnStretch(index, stretch)
+        super().setGeometry(rect)
+
+    def _row_widths(self, row, used, available):
+        if len(row) == 3:
+            left, right = self._column_widths(available)
+            tools = self._wanted(row[1][0]).width()
+            return [left - self.spacing() - tools, tools, right]
+        return super()._row_widths(row, used, available)

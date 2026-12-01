@@ -117,7 +117,9 @@ The compact downsampling, rolling-window, threshold and padding entries stay
 linked to one **Extended settings** dialog, grouped into trace preprocessing,
 baseline estimation, detection and other (padding/joining). **Flip all traces**
 is in extended trace preprocessing settings. Key controls sit between trace
-navigation and event exploration, which aligns with its plot below. The file
+navigation and event exploration. Wide windows align Event exploration with
+its plot below; narrow windows place Trace on its own row and keep Key controls
+and Event exploration together on the following row. The file
 limit sits beside **Append from next file**. The bottom panels wrap between
 manual filtering and automatic detection before wrapping within either pair. Flipping
 sets a loading prefactor of -1 (default +1), updates loaded recording samples and
