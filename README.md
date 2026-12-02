@@ -53,7 +53,6 @@ scripts directory is not on `PATH`.
 
 | Extra | Adds |
 | --- | --- |
-| `tracetamer[phate]` | Optional PHATE dimensionality reduction |
 | `tracetamer[dev]` | pytest, pytest-qt, pytest-timeout |
 
 
