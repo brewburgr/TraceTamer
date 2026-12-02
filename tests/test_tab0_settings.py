@@ -1,11 +1,148 @@
 """Linked compact controls and polarity changes without eager recording loads."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from nptdms import ChannelObject, TdmsWriter
 
 from tracetamer import tab0_pyqtgraph as tab0
 from tracetamer.extractor_utils.traces import Trace, TracesManager
+from support import make_event, navigation_setup
+
+
+@pytest.mark.parametrize("field_name,value", [
+    ("quick_threshold_input", "0.3"),
+    ("quick_padding_input", "80"),
+    ("quick_downsample_input", "4"),
+    ("rolling_window_input", "800"),
+    ("dip_tolerance_input", "7"),
+    ("edge_sigma_input", "2"),
+    ("rank_percentile_input", "40"),
+    ("morph_smoothing_input", "20"),
+    ("mean_kernel_input", "800"),
+    ("denoising_cutoff_input", "20"),
+    ("denoising_order_input", "3"),
+    ("denoising_level_input", "3"),
+    ("time_increment_input", "2e-6"),
+])
+def test_continuous_parameter_edits_redetect_current_trace_once(app, monkeypatch, field_name, value):
+    view = app.plot0
+    navigation_setup(view, [make_event("old", "trace_1.tdms")], detected=(1,))
+    view.continuous_detection_check.setChecked(True)
+    calls = []
+    monkeypatch.setattr(view, "detect_trace", lambda index, **kw: calls.append((index, kw)))
+    field = getattr(view, field_name)
+    field.editingFinished.emit()  # Focusing an unchanged field must preserve reviews.
+    assert not calls
+    field.setText(value)
+    assert not calls  # Wait until a complete value is committed.
+    field.editingFinished.emit()
+    field.editingFinished.emit()  # Enter followed by focus loss.
+    assert calls == [(1, {"replace_existing": True, "analysis_mode": "manual"})]
+
+
+@pytest.mark.parametrize("control,value", [
+    ("estimator_combo", tab0.MEAN),
+    ("denoising_combo", "Butterworth"),
+    ("denoising_threshold_combo", "Soft"),
+    ("rank_full_trace_check", True),
+    ("join_traces_check", False),
+    ("flip_traces_check", True),
+    ("filter_after_downsampling_check", True),
+    ("slice_points_check", True),
+    ("filter_new_events_check", True),
+])
+def test_continuous_option_changes_redetect_current_trace(app, monkeypatch, control, value):
+    view = app.plot0
+    navigation_setup(view, [make_event("old", "trace_1.tdms")], detected=(1,))
+    view.continuous_detection_check.setChecked(True)
+    calls = []
+    monkeypatch.setattr(view, "detect_trace", lambda index, **kw: calls.append(index))
+    widget = getattr(view, control)
+    if isinstance(value, bool):
+        widget.setChecked(value)
+    else:
+        widget.setCurrentText(value)
+    assert calls == [1]
+
+
+def test_continuous_edits_replace_only_current_trace_and_apply_new_filters(app, monkeypatch):
+    view = app.plot0
+    retained = make_event("reviewed", "trace_1.tdms")
+    retained.reject = True
+    navigation_setup(view, [retained, make_event("old", "trace_0.tdms")], detected=(0, 1))
+    view.show_trace(0)
+    raw = np.ones(4000)
+    raw[800:1000] = 0.5
+    raw[2000:2200] = 0.2
+    view.traces_manager[0].data = raw
+    view.downsample_input.setText("1")
+    view.rank_full_trace_check.setChecked(True)
+    view.dip_tolerance_input.setText("3")
+    view.event_padding_input.setText("50")
+    view.filter_new_events_check.setChecked(True)
+    monkeypatch.setattr(view, "warning", lambda message: pytest.fail(message))
+    view.on_detect_this_trace_clicked()
+    assert len(view.events) == 3
+    other_settings = view.trace_detection_settings[retained.file].copy()
+    view.continuous_detection_check.setChecked(True)
+
+    view.quick_threshold_input.setText("0.6")
+    view.quick_threshold_input.editingFinished.emit()
+    assert view.current_trace_idx == 0 and len(view.events) == 2
+    current = view.current_event()
+    assert current.file == "trace_0.tdms" and not current.reject
+    assert view.trace_detection_settings[current.file]["threshold"] == -0.6
+
+    check, lower, _ = view.filter_fields["duration"]
+    lower.setText("500")
+    check.setChecked(True)
+    assert view.current_trace_idx == 0 and len(view.events) == 2
+    assert view.current_event() is not current and view.current_event().reject
+    lower.setText("100")
+    lower.editingFinished.emit()
+    assert not view.current_event().reject
+    assert retained in view.events and retained.reject
+    assert view.trace_detection_settings[retained.file] == other_settings
+
+
+@pytest.mark.parametrize("blocked", ["off", "running", "paused", "busy", "excluded", "pending", "no_files"])
+def test_parameter_edits_do_not_start_detection_when_unavailable(app, monkeypatch, blocked):
+    view = app.plot0
+    navigation_setup(view, [make_event("old", "trace_0.tdms")])
+    view.continuous_detection_check.setChecked(blocked != "off")
+    if blocked in ("running", "paused"):
+        view._plotting_run = SimpleNamespace(state=blocked)
+    elif blocked == "busy":
+        view._file_operations = 1
+    elif blocked == "excluded":
+        view.traces_manager[0].include = False
+    elif blocked == "pending":
+        view.traces_manager[0].read_block_reason = "Writer still open"
+    elif blocked == "no_files":
+        view.traces_manager = None
+        view.tdms_files = []
+    monkeypatch.setattr(view, "detect_trace", lambda *a, **kw: pytest.fail("Unexpected detection"))
+    view.quick_threshold_input.setText("0.4")
+    view.quick_threshold_input.editingFinished.emit()
+    view._plotting_run = None
+    view._file_operations = 0
+
+
+@pytest.mark.parametrize("field_name", ["quick_threshold_input", "quick_downsample_input"])
+def test_invalid_continuous_edit_preserves_previous_detection(app, monkeypatch, field_name):
+    view = app.plot0
+    previous = make_event("reviewed", "trace_0.tdms")
+    navigation_setup(view, [previous])
+    view.continuous_detection_check.setChecked(True)
+    warnings = []
+    monkeypatch.setattr(view, "warning", warnings.append)
+    field = getattr(view, field_name)
+    field.setText("invalid")
+    field.editingFinished.emit()
+    assert len(warnings) == 1 and "Invalid parameter" in warnings[0]
+    assert view.events == [previous] and view.current_trace_idx == 0
 
 
 @pytest.mark.parametrize("compact,extended,value,key", [

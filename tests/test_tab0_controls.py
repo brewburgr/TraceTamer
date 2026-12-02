@@ -77,7 +77,7 @@ def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_siz
             for panel in container.findChildren(QGroupBox):
                 if panel.parentWidget() is container:
                     assert panel.height() >= panel.minimumSizeHint().height()
-        rows_of_text = (tab0._FILE_LIST_ROWS
+        rows_of_text = (tab0._FILE_LIST_MIN_ROWS
                         * QFontMetrics(view.file_list.font()).height())
         assert view.file_list.height() >= rows_of_text
 

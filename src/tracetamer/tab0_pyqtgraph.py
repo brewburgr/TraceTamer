@@ -113,9 +113,9 @@ _WIDE_FIELD_CHARS = 14
 # Room for the entry's frame and text margins on top of the digits themselves.
 _FIELD_PADDING = 12
 
-# How many file names the input list shows without scrolling. In rows rather
-# than pixels for the same reason as the field widths above.
-_FILE_LIST_ROWS = 5
+# Let the file list shrink to two rows on small screens. Neighbouring panels
+# and the splitter can give it more height; this is only its minimum.
+_FILE_LIST_MIN_ROWS = 2
 
 # Characters a combo box asks for. Without this a combo demands the width of
 # its longest entry, which is how one verbose option sets a minimum width the
@@ -371,7 +371,7 @@ class EventExtractorPyQtGraph(QWidget):
 
         self.file_list = QListWidget()
         self.file_list.setMinimumHeight(
-            self._rows_height(self.file_list, _FILE_LIST_ROWS)
+            self._rows_height(self.file_list, _FILE_LIST_MIN_ROWS)
         )
         self.file_list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
@@ -907,6 +907,7 @@ class EventExtractorPyQtGraph(QWidget):
         self.continuous_detection_check.setToolTip(
             "Detect in the first loaded trace and each trace visited. Event navigation continues past empty traces. "
             "Detect newly visited traces while browsing and retain previous events and decisions. "
+            "Changing detection or filter settings re-detects only the current trace. "
             "With this off, navigation never detects events."
         )
         detect_row.addWidget(self.continuous_detection_check)
@@ -1464,6 +1465,52 @@ class EventExtractorPyQtGraph(QWidget):
             self.on_toggle_file_inclusion_clicked
         )
 
+        # Use the settings-dialog controls as the sources: compact entries
+        # already forward their edits there, so they must not trigger twice.
+        fields = [self.time_increment_input, self.rolling_window_input]
+        combos = []
+        checks = [self.filter_new_events_check]
+        for group in (
+            self.preprocessing_group, self.baseline_group,
+            self.extended_detection_group, self.other_settings_group,
+            self.event_filter_group,
+        ):
+            fields.extend(group.findChildren(QLineEdit))
+            combos.extend(group.findChildren(QComboBox))
+            checks.extend(group.findChildren(QCheckBox))
+        self._detection_parameter_readers = (
+            [field.text for field in fields if field is not self.rolling_window_input]
+            + [combo.currentIndex for combo in combos]
+            + [check.isChecked for check in checks]
+        )
+        self._detection_parameter_values = tuple(
+            read() for read in self._detection_parameter_readers
+        )
+        for widgets, signal in (
+            (fields, "editingFinished"), (combos, "currentIndexChanged"),
+            (checks, "toggled"),
+        ):
+            for widget in widgets:
+                getattr(widget, signal).connect(self.on_detection_parameters_changed)
+
+    def on_detection_parameters_changed(self, *_):
+        """Re-detect a committed edit; return whether detection handled the refresh."""
+        values = tuple(read() for read in self._detection_parameter_readers)
+        if values == self._detection_parameter_values:
+            return False  # Enter followed by focus loss is still just one edit.
+        self._detection_parameter_values = values
+        if (
+            not self.continuous_detection_check.isChecked()
+            or self._plotting_run is not None
+            or self._file_operations
+            or self.traces_manager is None
+            or not self.tdms_files
+            or not self.traces_manager[self.current_trace_idx].include
+        ):
+            return False
+        self.on_detect_this_trace_clicked()
+        return True
+
     # -------------------------------
     # Parameter helpers
     # -------------------------------
@@ -1715,7 +1762,8 @@ class EventExtractorPyQtGraph(QWidget):
         for trace in self.traces_manager:
             trace.baseline = None
             trace.baseline_removed = None
-        self.on_trace_view_changed()
+        if not self.on_detection_parameters_changed():
+            self.on_trace_view_changed()
 
     def on_denoising_changed(self, *_, reset_views=False):
         method = self.denoising_combo.currentText()
@@ -2059,7 +2107,8 @@ class EventExtractorPyQtGraph(QWidget):
             for trace in self.traces_manager:
                 trace.set_prefactor(self.prefactor)
             self.traces_manager.clear_context_cache()
-            self.refresh_trace_plot()
+            if not self.on_detection_parameters_changed():
+                self.refresh_trace_plot()
 
     def _show_time_increment(self, increment):
         blocked = self.time_increment_input.blockSignals(True)
@@ -3219,6 +3268,9 @@ class EventExtractorPyQtGraph(QWidget):
         self.navigate_to_trace(self.current_trace_idx + 1)
 
     def on_continuous_detection_toggled(self, enabled):
+        self._detection_parameter_values = tuple(
+            read() for read in self._detection_parameter_readers
+        )
         self._set_event_controls_enabled(bool(self.events))
         if (
             enabled
@@ -3358,6 +3410,9 @@ class EventExtractorPyQtGraph(QWidget):
         self._set_event_controls_enabled(bool(self.events))
         self.set_detection_status(
             "Detection complete." if added else "No events found in this trace."
+        )
+        self._detection_parameter_values = tuple(
+            read() for read in self._detection_parameter_readers
         )
         return True
 
