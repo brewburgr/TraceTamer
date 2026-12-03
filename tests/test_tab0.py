@@ -506,17 +506,20 @@ def test_abf_voltage_channels_are_rejected_without_changing_selection(app, monke
 
 
 @pytest.mark.parametrize("tab_index", [0, 1])
-def test_load_hdf_is_allowed_in_extraction_and_histogram(app, monkeypatch, legacy_hdf_path, tab_index):
+def test_load_hdf_is_allowed_in_extraction_and_histogram(app, monkeypatch, legacy_hdf_path, tmp_path, tab_index):
+    source = tmp_path / "analysis.h5"
+    source.write_bytes(legacy_hdf_path.read_bytes())
     view = app.plot0
     navigation_setup(view, [make_event("Event 1", "trace_0.tdms")])
     assert view.btn_send_to_tab1.isEnabled()
     app.current_tab = tab_index
     warnings = []
     monkeypatch.setattr(app, "warning", warnings.append)
-    monkeypatch.setattr(main.QFileDialog, "getOpenFileName", lambda *args: (str(legacy_hdf_path), ""))
+    monkeypatch.setattr(main.QFileDialog, "getOpenFileName", lambda *args: (str(source), ""))
     app.load_hdf_file()
     assert not warnings
-    assert app.hdf_filepath == str(legacy_hdf_path)
+    assert app.hdf_session.destination == source
+    assert app.hdf_filepath == app.hdf_session.path
     assert app.plot1.data_loaded and app.plot1.numfiles == 10
     assert app.current_tab == tab_index
     assert app.tab_widget.isTabEnabled(0) and view.isEnabled()
@@ -527,7 +530,8 @@ def test_load_hdf_is_allowed_in_extraction_and_histogram(app, monkeypatch, legac
     monkeypatch.setattr(view, "_confirm_replace_tab1_data", lambda _: pytest.fail("Must not replace HDF data"))
     view.on_send_to_tab1_clicked()
     assert len(warnings) == 1 and "cannot send events" in warnings[0]
-    assert app.hdf_filepath == str(legacy_hdf_path)
+    assert app.hdf_session.destination == source
+    assert app.hdf_filepath == app.hdf_session.path
     assert app.plot1.raw_traces_mem is loaded_traces
     view.show_trace(1)
     assert view.current_trace_idx == 1

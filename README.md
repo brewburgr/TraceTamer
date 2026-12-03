@@ -499,12 +499,12 @@ For the Windows zipped distribution, the same setting can be changed in its
 launch `.bat` file, which will persist even over updates.
 
 ### *Tab switching is slow.*
-The HDF5 file is saved at every tab change. For a large number of events (> 5,000), this can take a few seconds. If you want to avoid this, it is recommended to enforce harsher filtering in Tab 0, to reduce the number of total events. Alternatively, you can split the analysis into multiple HDF5 files, each containing a smaller number of events. 
+Opening an HDF5 analysis or completing preprocessing creates one working copy beside the analysis file. Tab changes update tables in that working copy without repeatedly copying the whole file. *Save HDF5* updates the original analysis while you continue working; its progress bar closes when saving finishes. Choose Save when closing to publish the changes, or No to discard changes since the last explicit save. *Save HDF as* publishes a snapshot while you continue working. If replacement is unsafe or fails, TraceTamer offers a separate output file and retains the working file if you cancel. Table writing, loading and plotting can still take time for large analyses.
 
 ### *The interface is not responding.*
 Check that the program is not waiting for a file dialog or other modal window to be closed. If it is, close the window and the interface should respond again.
 
-Sometimes the loading of some hard drives can be slow, especially if they are network drives. In this case, it is advised to be patient, usually this will resolve itself after some seconds. Similarly, some computational operations can be quite expensive depending on the the parameters used. While the program is busy, it is recommended to not start any other operations, as this can lead to a crash. If the program is unresponsive for a long time, it can be closed and restarted. The HDF5 file saves at every Tab change (which usually happen frequently enough), so the analysis can easily be resumed from the last saved state.
+Sometimes the loading of some hard drives can be slow, especially if they are network drives. In this case, it is advised to be patient, usually this will resolve itself after some seconds. Similarly, some computational operations can be quite expensive depending on the the parameters used. While the program is busy, it is recommended to not start any other operations, as this can lead to a crash. After an abnormal exit, the published analysis remains at its last explicit save. A remaining `.working.h5` file may contain newer session data; retain it and open a copy for inspection, then use *Save HDF as* to save recovered work separately.
 
 ### *Known issue: export in pre-processing/peaks/denoising dialogs fails*
 There is a bug (known in PyQt6 community) that fails the export for some cases. If users would like to export a single trace via PyQt, it is recommended to do so via Tab 4. 

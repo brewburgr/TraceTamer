@@ -1499,7 +1499,7 @@ class LoadAndHistPyQtGraph(QWidget):
             return
 
         try:
-            context = nullcontext(hf_path) if raise_on_error else staged_hdf_save(hf_path, source=hf_path)
+            context = nullcontext(hf_path) if raise_on_error else self.parent.hdf_update()
             with context as working_path, tb.open_file(working_path, mode="a") as f:
                 if not hasattr(f.root, "program_attributes"):
                     prog_grp = f.create_group(
@@ -1862,6 +1862,8 @@ class LoadAndHistPyQtGraph(QWidget):
             self.warning(f"Failed to write data to HDF: {e}")
             return False
         self.parent.hdf_filepath = hf_path
+        if not self.parent.start_hdf_session(hf_path):
+            return False
         self.parent.update_window_title()
         self.parent.unlock_tabs()
         self.parent.plot0.block_sending()
@@ -2012,7 +2014,7 @@ class LoadAndHistPyQtGraph(QWidget):
         if getattr(self, "_importing_hdf", False):
             return
         # save rawfilelengths as an attribute
-        with tb.open_file(self.parent.hdf_filepath, mode="a") as f:
+        with self.parent.hdf_update(protected=False), tb.open_file(self.parent.hdf_filepath, mode="a") as f:
             if not hasattr(f.root.program_attributes, "histogram_data"):
                 f.create_group(f.root.program_attributes, "histogram_data")
             hist_grp = f.root.program_attributes.histogram_data
@@ -2032,7 +2034,7 @@ class LoadAndHistPyQtGraph(QWidget):
         hf_path = self.parent.hdf_filepath
         # Write program attributes
         try:
-            context = nullcontext(hf_path) if raise_on_error else staged_hdf_save(hf_path, source=hf_path)
+            context = nullcontext(hf_path) if raise_on_error else self.parent.hdf_update()
             with context as working_path, tb.open_file(working_path, mode="a") as f:
                 if not hasattr(f.root, "program_attributes"):
                     raise ValueError("No program_attributes group found in HDF. Can't save histogram data.")

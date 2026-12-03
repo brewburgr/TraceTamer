@@ -69,7 +69,12 @@ def test_application_starts_with_current_controls(app):
     assert app.tab_widget.isTabEnabled(1)
     assert not any(app.tab_widget.isTabEnabled(i) for i in range(2, 5))
     assert app.load_button.text() == "Load HDF"
+    assert app.save_hdf_button.text() == "Save HDF5"
     assert app.save_button.text().startswith("Save HDF")
+    buttons = app.centralWidget().layout().itemAt(0).layout()
+    assert [buttons.itemAt(i).widget() for i in range(3)] == [
+        app.load_button, app.save_hdf_button, app.save_button,
+    ]
     assert app.plot0.btn_select_input.text() == "Load traces"
     assert app.plot1.btn_load_data.text() == "Load events"
     assert app.plot1.btn_process.text() == "Refine event limits and create HDF5"

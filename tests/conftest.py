@@ -50,4 +50,5 @@ def app(qtbot):
     window = App()
     window.closeEvent = lambda event: event.accept()
     qtbot.addWidget(window)
-    return window
+    yield window
+    window.discard_hdf_session()

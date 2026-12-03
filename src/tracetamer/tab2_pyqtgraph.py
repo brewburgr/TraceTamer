@@ -1174,7 +1174,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         """
         # Update the category active state in HDF
         hf_path = self.parent.hdf_filepath
-        with tb.open_file(hf_path, mode="r+") as f:
+        with self.parent.hdf_update(protected=False), tb.open_file(hf_path, mode="r+") as f:
             catgrp = f.root.program_attributes.active_categories
             cat_subgroup = catgrp._f_get_child(f"cat_{cat_id}")
             cat_subgroup._v_attrs.active = state == Qt.CheckState.Checked.value
@@ -2449,7 +2449,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             labels, pending["method"], pending["slots"], pending["count"]
         )
         # Use the existing category groups and attributes; no clustering schema is added.
-        with tb.open_file(pending["path"], mode="r+") as hdf:
+        with self.parent.hdf_update(protected=False), tb.open_file(pending["path"], mode="r+") as hdf:
             root = hdf.root.program_attributes.active_categories
             previous = {}
             try:

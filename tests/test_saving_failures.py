@@ -110,7 +110,8 @@ def test_preprocessing_failure_is_atomic_and_retryable(
     assert_no_working_files(tmp_path)
     monkeypatch.setattr(view, stage, original_writer)
     assert view.write_data_to_hdf()
-    assert app.hdf_filepath == str(target)
+    assert app.hdf_session.destination == target
+    assert app.hdf_filepath == app.hdf_session.path
     assert app.plot0.sending_blocked
     with tb.open_file(target) as hdf:
         assert hdf.root.program_attributes._v_attrs.processed

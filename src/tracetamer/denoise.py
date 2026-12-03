@@ -620,7 +620,7 @@ class DenoisingDialog(QDialog):
                     return
 
         # Step 1: denoised traces
-        with tb.open_file(hdf_path, mode="a") as f:
+        with self.parent.parent.hdf_update(protected=False), tb.open_file(hdf_path, mode="a") as f:
             if not hasattr(f.root, "trace_data"):
                 f.create_group("/", "trace_data", "Trace Data")
             trace_data_grp = f.root.trace_data
@@ -652,6 +652,8 @@ class DenoisingDialog(QDialog):
                     ds_ = f.create_carray(denoised_subgrp, ds_name, atom_, shape_)
                     ds_[:] = arr
                 except Exception as e:
+                    if self.parent.parent.hdf_session:
+                        self.parent.parent.hdf_session.uncertain = True
                     self.warning(
                         f"Error occurred while creating carray for trace {i}: {e}. \n Continuing with next trace."
                     )

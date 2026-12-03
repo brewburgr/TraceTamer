@@ -4313,6 +4313,8 @@ class EventExtractorPyQtGraph(QWidget):
 
         if not self._confirm_replace_tab1_data(plot1):
             return
+        if self.parent.hdf_session and not self.parent.publish_hdf_session(finish=True):
+            return
 
         sources = []
         for event in accepted:

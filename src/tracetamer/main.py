@@ -18,7 +18,7 @@
 
 import sys
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import numpy as np
 
 # Set logging rules before importing PyQt6.
@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QMessageBox,
     QInputDialog,
+    QProgressDialog,
 )
 from PyQt6 import QtCore
 import pandas as pd
@@ -56,7 +57,7 @@ from . import tab3_pyqtgraph
 from . import tab4_singletrace
 from . import peaks
 from . import misc
-from .hdf_saving import staged_hdf_save
+from .hdf_saving import WorkingHdf, staged_hdf_save
 
 
 class App(QMainWindow):
@@ -73,6 +74,7 @@ class App(QMainWindow):
         self.base_title = "TraceTamer"
 
         self.hdf_filepath = None  # Track the currently open/created HDF5 file
+        self.hdf_session = None
 
         # Keep track of which tabs are active
         self._active_tab = 0
@@ -162,6 +164,10 @@ class App(QMainWindow):
         self.load_button = QPushButton("Load HDF")
         self.load_button.clicked.connect(self.load_hdf_file)
         button_layout.addWidget(self.load_button)
+
+        self.save_hdf_button = QPushButton("Save HDF5")
+        self.save_hdf_button.clicked.connect(self.save_original_hdf)
+        button_layout.addWidget(self.save_hdf_button)
 
         self.save_button = QPushButton("Save HDF as _ ")
         self.save_button.clicked.connect(lambda: self.save_hdf(saveas=True))
@@ -547,7 +553,7 @@ class App(QMainWindow):
             context = (
                 nullcontext(hf_path)
                 if _staged
-                else staged_hdf_save(hf_path, source=hf_path)
+                else self.hdf_update()
             )
             with context as working_path, pd.HDFStore(working_path, mode="r+") as store:
                 source = self.plot3 if self.current_tab == 3 else self.plot4
@@ -670,7 +676,7 @@ class App(QMainWindow):
 
         # write to HDF as active category
         hf_path = self.hdf_filepath
-        with tb.open_file(hf_path, mode="r+") as f:
+        with self.hdf_update(protected=False), tb.open_file(hf_path, mode="r+") as f:
             catgrp = f.root.program_attributes.active_categories
             # check if the category already exists, raise warning
             if f"cat_{n}" not in catgrp:
@@ -702,7 +708,7 @@ class App(QMainWindow):
                     {key: node._v_attrs[key] for key in node._v_attrs._f_list("user")},
                 )
         key = "/trace_metadata/trace_metadata_table"
-        with pd.HDFStore(self.hdf_filepath, mode="a") as store:
+        with self.hdf_update(protected=False), pd.HDFStore(self.hdf_filepath, mode="a") as store:
             original = store[key]
             try:
                 store.put(
@@ -715,7 +721,7 @@ class App(QMainWindow):
                 store.put(key, original, format="table", data_columns=True)
                 raise
         try:
-            with tb.open_file(self.hdf_filepath, mode="r+") as hdf:
+            with self.hdf_update(protected=False), tb.open_file(self.hdf_filepath, mode="r+") as hdf:
                 root = hdf.root.program_attributes.active_categories
                 for number in category_ids:
                     hdf.remove_node(root, f"cat_{number}")
@@ -780,6 +786,77 @@ class App(QMainWindow):
     # -------------------------------
     # HDF5 Loading using PyTables
     # -------------------------------
+    def start_hdf_session(self, filename):
+        """Route all tabs to one working copy, preserving the published file."""
+        if self.hdf_session is not None:
+            if os.path.normcase(os.path.abspath(filename)) in {
+                os.path.normcase(self.hdf_session.path),
+                os.path.normcase(str(self.hdf_session.destination)),
+            }:
+                return True
+            self.warning("Finish the current analysis before opening another file.")
+            return False
+        try:
+            self.hdf_session = WorkingHdf(filename)
+        except (OSError, ValueError) as exc:
+            self.warning(f"Could not create a working copy: {exc}")
+            return False
+        self.hdf_filepath = self.hdf_session.path
+        self.update_window_title()
+        return True
+
+    @contextmanager
+    def hdf_update(self, protected=True):
+        """Routine session writes need no copy; legacy/bulk writes retain staging."""
+        session = self.hdf_session
+        working = session is not None and self.hdf_filepath == session.path
+        context = (nullcontext(self.hdf_filepath) if working or not protected else
+                   staged_hdf_save(self.hdf_filepath, source=self.hdf_filepath))
+        try:
+            with context as path:
+                yield path
+        except Exception:
+            if working:
+                session.uncertain = True
+            raise
+
+    def publish_hdf_session(self, destination=None, finish=False):
+        """Preserve the session and offer a separate file if replacement is unsafe."""
+        session = self.hdf_session
+        if session is None:
+            return True
+        try:
+            session.publish(destination, finish=finish)
+        except (OSError, ValueError) as exc:
+            self.warning(f"Could not save over the analysis: {exc}\n"
+                         "Your working file is retained. Choose a separate file, or cancel to keep working.")
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Save analysis to a separate file",
+                str(session.destination.with_stem(session.destination.stem + "_recovered")),
+                "HDF5 files (*.h5 *.hdf5)",
+            )
+            if not filename or os.path.normcase(os.path.abspath(filename)) in {
+                os.path.normcase(str(session.destination)),
+                os.path.normcase(os.path.abspath(session.path)),
+            }:
+                return False
+            try:
+                session.publish(filename, finish=finish)
+            except (OSError, ValueError) as retry_exc:
+                self.warning(f"Save failed: {retry_exc}\nWorking file retained at {session.path}")
+                return False
+        if finish:
+            self.hdf_filepath = str(session.destination)
+            self.hdf_session = None
+        self.update_window_title()
+        return True
+
+    def discard_hdf_session(self):
+        if self.hdf_session is not None:
+            self.hdf_session.discard()
+            self.hdf_filepath = str(self.hdf_session.destination)
+            self.hdf_session = None
+
     def load_hdf_file(self):
         """Loads an existing HDF5 file."""
         if self.current_tab not in (0, 1):
@@ -801,8 +878,8 @@ class App(QMainWindow):
                     creation_date = getattr(grp4._v_attrs, "CreationDate", "Unknown")
                     print(f"program_attributes -> CreationDate: {creation_date}")
 
-            self.hdf_filepath = filename
-            self.update_window_title()
+            if not self.start_hdf_session(filename):
+                return
 
         except Exception as e:
             self.warning(f"Failed to load file:\n{e}")
@@ -825,7 +902,8 @@ class App(QMainWindow):
                     return
 
                 attrs = f.root.program_attributes._v_attrs
-                attr_text = f"File Path: {self.hdf_filepath}\n"
+                path = self.hdf_session.destination if self.hdf_session else self.hdf_filepath
+                attr_text = f"File Path: {path}\n"
                 attr_text += "\n--- HDF5 Attributes ---\n"
                 for name in attrs._v_attrnamesuser:
                     val = getattr(attrs, name)
@@ -866,7 +944,9 @@ class App(QMainWindow):
         if folder and (self.current_tab == 0 or not self.hdf_filepath):
             self.setWindowTitle(f"{self.base_title} - {folder}")
         elif self.hdf_filepath:
-            hdf_filename = os.path.basename(self.hdf_filepath)
+            hdf_filename = os.path.basename(
+                self.hdf_session.destination if self.hdf_session else self.hdf_filepath
+            )
             self.setWindowTitle(f"{self.base_title} - {hdf_filename}")
         else:
             self.setWindowTitle(self.base_title)
@@ -874,8 +954,26 @@ class App(QMainWindow):
     # -------------------------------
     # HDF5 Saving using PyTables
     # -------------------------------
+    def save_original_hdf(self):
+        """Publish current edits while retaining the working session."""
+        if not self.hdf_filepath:
+            self.warning("Load an HDF5 file or complete preprocessing before saving.")
+            return False
+        progress = QProgressDialog("Saving HDF5...", "", 0, 0, self)
+        progress.setWindowTitle("Save HDF5")
+        progress.setCancelButton(None)
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        try:
+            return self.save_hdf() and self.publish_hdf_session()
+        finally:
+            progress.close()
+            progress.deleteLater()
+
     def save_hdf(self, saveas=False, include_peaks=None):
-        """Commit settings and metadata together, preserving the file on failure."""
+        """Write pending settings, peaks and metadata, preserving the published file."""
         original_path = self.hdf_filepath
         filename = original_path
         if saveas:
@@ -897,7 +995,9 @@ class App(QMainWindow):
             for number in (3, 4)
         }
         try:
-            with staged_hdf_save(filename, source=original_path) as working_path:
+            context = (self.hdf_update() if self.hdf_session or not saveas else
+                       staged_hdf_save(filename, source=original_path))
+            with context as working_path:
                 try:
                     if original_path is None:
                         self.create_hdf(custom_path=working_path)
@@ -936,12 +1036,18 @@ class App(QMainWindow):
                         plot.peak_df_name = name
             self.warning(f"Failed to save updated DF: {e}")
             return False
+        if self.hdf_session:
+            return self.publish_hdf_session(filename) if saveas else True
         self.hdf_filepath = filename
         self.update_window_title()
         return True
 
     def reset_program(self):
         """Save the analysis, or confirm discarding extraction progress, then restart."""
+        plot2 = getattr(self, "plot2", None)
+        if plot2 and (plot2.clustering_is_running() or plot2.embedding_is_running()):
+            self.warning("Wait for the background analysis to finish before restarting.")
+            return
         if not self.hdf_filepath:
             reply = QMessageBox.question(
                 self,
@@ -957,6 +1063,9 @@ class App(QMainWindow):
         elif not self.save_hdf():
             self.warning("Save failed. Reset cancelled.")
             return
+        if not self.publish_hdf_session(finish=True):
+            return
+        self._restart_saved = True
         QtCore.QProcess.startDetached(sys.executable, sys.orig_argv[1:])
         self.close()
 
@@ -965,6 +1074,13 @@ class App(QMainWindow):
         Override the closeEvent to save the peak DataFrame before exiting.
         """
         plot2 = getattr(self, "plot2", None)
+        if plot2 is not None and plot2.embedding_is_running():
+            event.ignore()
+            plot2.cancel_embedding()
+            if not getattr(self, "_closing_after_embedding", False):
+                self._closing_after_embedding = True
+                plot2.embedding_thread.finished.connect(self._close_after_embedding)
+            return
         if plot2 is not None and plot2.clustering_is_running():
             # Estimators cannot be interrupted inside fit_predict. Discard the
             # result and finish closing once their worker has stopped safely.
@@ -978,6 +1094,9 @@ class App(QMainWindow):
                 plot2.clustering_progress.setCancelButton(None)
                 plot2.clustering_progress.show()
                 plot2.clustering_thread.finished.connect(self._close_after_clustering)
+            return
+        if getattr(self, "_restart_saved", False):
+            event.accept()
             return
         if self.hdf_filepath:
             reply = QMessageBox.question(
@@ -1000,7 +1119,7 @@ class App(QMainWindow):
                 else:
                     success = self.save_hdf()
                 # Call your custom save function
-                if success:
+                if success and self.publish_hdf_session(finish=True):
                     print("Data saved successfully.")
                     event.accept()
 
@@ -1008,6 +1127,12 @@ class App(QMainWindow):
                     print("Data was not saved. Try saving manually")
                     event.ignore()
             elif reply == QMessageBox.StandardButton.No:
+                try:
+                    self.discard_hdf_session()
+                except OSError as exc:
+                    self.warning(f"Could not remove the working file: {exc}")
+                    event.ignore()
+                    return
                 event.accept()  # Close without saving
             else:
                 event.ignore()  # Cancel the close event
@@ -1016,6 +1141,10 @@ class App(QMainWindow):
 
     def _close_after_clustering(self):
         self._closing_after_clustering = False
+        self.close()
+
+    def _close_after_embedding(self):
+        self._closing_after_embedding = False
         self.close()
 
     # -------------------------------

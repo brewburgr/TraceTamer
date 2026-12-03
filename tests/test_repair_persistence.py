@@ -76,8 +76,8 @@ def test_sparse_subplot_cells_are_created_when_returning_to_a_full_page():
     assert len(fig.axes) == 5
 
 
-@pytest.fixture
-def peak_view(app, legacy_hdf_path, tmp_path, monkeypatch):
+@pytest.fixture(params=[False, True], ids=['protected', 'session'])
+def peak_view(app, legacy_hdf_path, tmp_path, monkeypatch, request):
     path = tmp_path / 'edited.h5'
     path.write_bytes(legacy_hdf_path.read_bytes())
     app.hdf_filepath = str(path)
@@ -88,6 +88,8 @@ def peak_view(app, legacy_hdf_path, tmp_path, monkeypatch):
     }))
     with pd.HDFStore(path, 'a') as store:
         store.put('/peak_data/repair', peaks.prepare_peak_df_for_hdf(frame), format='table')
+    if request.param:
+        assert app.start_hdf_session(path)
     app.plot3 = SimpleNamespace(peak_df_name='repair', current_category=0)
     app.current_tab = 4
     app.init_tab4()

@@ -65,7 +65,8 @@ def test_checked_in_tdms_data_preprocesses_and_writes_current_schema(
     monkeypatch.setattr(app.plot0, "warning", warnings.append)
     app.plot0.on_send_to_tab1_clicked()
     assert len(warnings) == 1 and "Pre-processing has already completed" in warnings[0]
-    assert app.hdf_filepath == str(output)
+    assert app.hdf_session.destination == output
+    assert app.hdf_filepath == app.hdf_session.path
 
     with tb.open_file(output, mode="r") as hdf_file:
         assert len(hdf_file.root.trace_data.raw_traces._v_children) == 10

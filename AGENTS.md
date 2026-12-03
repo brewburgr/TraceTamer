@@ -27,6 +27,14 @@ The application is stateful and HDF5-centred. Once preprocessing has created an
 analysis file, the HDF5 file is the shared source of truth between tabs and
 between sessions.
 
+Opening an analysis or completing initial preprocessing starts one `WorkingHdf`
+session. `App.hdf_filepath` points at its working copy; the session's destination
+is the published analysis. Routine saves use `App.hdf_update()` without copying
+the entire file. **Save HDF5** publishes a snapshot while keeping the session open.
+Closing with Save publishes the session; Discard preserves the published file.
+Uncertain writes or external changes require a separate output.
+Keep bulk preprocessing staged and retain the working file after failed publication.
+
 ## Setup and commands
 
 The Git root contains `pyproject.toml`, `src/tracetamer/` and `tests/`.
@@ -304,9 +312,10 @@ Use PyTables for groups, arrays, and attributes. Use `pandas.HDFStore` for
 DataFrames. Close one handle before opening the same file through the other API,
 especially on Windows. Preserve current table paths and column compatibility;
 existing analysis files are part of the supported data surface.
-Use `hdf_saving.staged_hdf_save` for existing staged-save paths. A failed write
-or replacement must preserve the destination and leave pending state available
-for retry; do not report success or proceed with navigation after failure.
+Use `hdf_saving.staged_hdf_save` for bulk writes and protected exports. Routine
+session writes preserve the published destination, but may partially update the
+working copy on failure; `hdf_update()` marks these sessions uncertain. Preserve
+pending state for retry and do not proceed with navigation after failed writes.
 
 ## Recording timing and lazy loading
 

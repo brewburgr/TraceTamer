@@ -78,6 +78,58 @@ def global_detection_settings(settings):
     return settings
 
 
+class WorkingHdf:
+    """One session copy; the published analysis changes only on explicit save."""
+
+    def __init__(self, destination):
+        self.destination = Path(destination).resolve()
+        self.signature = self._signature()
+        self.uncertain = False
+        fd, self.path = tempfile.mkstemp(
+            prefix=f".{self.destination.name}.", suffix=".working.h5",
+            dir=self.destination.parent,
+        )
+        os.close(fd)
+        try:
+            shutil.copyfile(self.destination, self.path)
+            if self._signature() != self.signature:
+                raise OSError("The analysis changed while its working copy was created.")
+        except Exception:
+            self.discard()
+            raise
+
+    def _signature(self):
+        try:
+            stat = self.destination.stat()
+            return stat.st_mtime_ns, stat.st_size, stat.st_ino
+        except FileNotFoundError:
+            return None
+
+    def publish(self, destination=None, finish=False):
+        target = Path(destination or self.destination).resolve()
+        if target == Path(self.path).resolve():
+            raise ValueError("Choose an analysis filename, not the working file.")
+        if target == self.destination and (
+            self.uncertain or self._signature() != self.signature
+        ):
+            raise OSError("The original changed or an earlier write failed. Save to a separate file.")
+        if finish and target.parent == Path(self.path).parent:
+            with open(self.path, "rb+") as stream:
+                os.fsync(stream.fileno())
+            os.replace(self.path, target)
+        else:
+            with staged_hdf_save(target, source=self.path):
+                pass
+            if finish:
+                self.discard()
+        self.destination = target
+        self.signature = self._signature()
+        self.uncertain = False
+
+    def discard(self):
+        Path(self.path).unlink(missing_ok=True)
+
+
 @contextmanager
 def staged_hdf_save(destination, source=None):
     """Yield a sibling working file, then replace the destination on success.

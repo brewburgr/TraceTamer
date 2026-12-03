@@ -906,7 +906,7 @@ class ClassVisualizer(QWidget):
         # Update the HDF file
         hf_path = self.parent.hdf_filepath
         try:
-            with tb.open_file(hf_path, mode="r+") as f:
+            with self.parent.hdf_update(protected=False), tb.open_file(hf_path, mode="r+") as f:
                 catgrp = f.root.program_attributes.active_categories
                 cat_subgroup = catgrp._f_get_child(f"cat_{cat_id}")
                 cat_subgroup._v_attrs.display_name = full_label
