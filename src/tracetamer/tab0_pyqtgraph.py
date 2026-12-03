@@ -141,6 +141,7 @@ _SHORTCUTS = [
     ("r", "Reject / next event"),
     ("a", "Accept / next event"),
     ("f", "Reject trace / next trace"),
+    ("v", "Fit plot to trace (trace and event plots)"),
 ]
 
 # Help for the controls that are neither event rules nor estimator settings, and
@@ -856,10 +857,10 @@ class EventExtractorPyQtGraph(QWidget):
             "Show detected event regions and the current-event marker on the trace."
         )
         layout.addWidget(self.show_events_check)
-        self.reset_view_check = QCheckBox("Reset view")
+        self.reset_view_check = QCheckBox("Fit plot to trace")
         self.reset_view_check.setChecked(True)
         self.reset_view_check.setToolTip(
-            "Reset trace and event zoom/pan when the display changes. "
+            "Fit trace and event plots to their data when the display changes. "
             "Untick to keep both axes, including during automatic plotting."
         )
         layout.addWidget(self.reset_view_check)
@@ -2346,6 +2347,18 @@ class EventExtractorPyQtGraph(QWidget):
         if not self.reset_view_check.isChecked() and plot in self._plots_with_data:
             return plot.getViewBox().viewRange()
         return None
+
+    def fit_plots_to_trace(self):
+        """Fit both displayed plots without changing the automatic-fit preference."""
+        curves = self.trace_plot.listDataItems()
+        if curves:
+            # Clip-to-view can hide the rest of the recording from autoRange.
+            # The first curve retains the full timebase of the displayed trace.
+            timebase = curves[0].xData
+            x_range = (timebase[0], timebase[-1]) if len(timebase) else None
+            self._restore_plot_view(self.trace_plot, None, x_range=x_range)
+        if self.event_plot.listDataItems():
+            self._restore_plot_view(self.event_plot, None)
 
     def _restore_plot_view(self, plot, previous, x_range=None):
         if previous is None:
@@ -4426,6 +4439,8 @@ class EventExtractorPyQtGraph(QWidget):
             self.on_accept_event_clicked()
         elif key == Qt.Key.Key_F:
             self.on_reject_trace_clicked()
+        elif key == Qt.Key.Key_V:
+            self.fit_plots_to_trace()
         else:
             super().keyPressEvent(event)
             return

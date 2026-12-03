@@ -347,39 +347,137 @@ Fitted centres and widths can be fractional. New peak/fit tables carry the
 attribute `coordinate_system="full_event_samples_v1"`; older, unmarked
 bi-Gaussian fits need to be reanalysed.
 
-## Plot controls and keyboard shortcuts
+## Keyboard shortcuts, plot controls, and PyQt functionality
 
-Most plots support mouse-wheel zoom, dragging to pan, and a right-click menu
-for plot settings and export. Hover over an axis while scrolling to zoom that
-axis. Tab 3 uses a Matplotlib grid with its own figure-export control.
 
-Shortcuts apply when the plot has focus. Text fields keep normal typing
-behaviour.
+### Keyboard shortcuts
 
-| Tab | Key | Action |
+Shared controls are grouped by function; remaining controls are grouped by tab. A slash separates a pair of actions or keys; *or* indicates alternative keys. All listed shortcuts are implemented in the current source.
+
+#### Shared controls and event extraction
+
+| Group | Function | Shortcut |
 | --- | --- | --- |
-| 0 | `q` / `e` | Previous / next recording |
-| 0 | `←` / `→` | Previous / next event |
-| 0 | `a` / `r` | Accept / reject the current event, then advance |
-| 0 | `f` | Reject the current recording's events and advance |
-| 2 | `F` | Cycle navigation, multi-event selection and single-event selection |
-| 2 | `Esc` | Clear the selection outlines |
-| 2–4 | `0`–`9` | Assign selected/current events to a category |
-| 2–4 | `Delete` | Move selected/current events to Deleted |
-| 3 | `Ctrl` + click | Select multiple events |
-| 3 | `A` | Select all events on the page |
-| 3 | `q` / `e` | Previous / next page |
-| 4 | `q` / `e` or `←` / `→` | Previous / next event |
-| 4 | `A` / `D` | Add / delete a peak |
+| Navigation (Tabs 3 and 4; preview dialogs) | Previous event / page | `Q` or ← |
+| Navigation (Tabs 3 and 4; preview dialogs) | Next event / page | `E` or → |
+| Selection (Tabs 2 and 3) | Clear event selection and visual indicators | `R` |
+| View fitting (Tabs 0, 2, 4 and preview dialogs) | Fit plot to trace | `V` |
+| Category assignment (Tabs 2, 3, 4) | Assign category | `0-9` |
+| Category assignment (Tabs 2, 3, 4) | Assign event(s) to category 10 (Deleted) | `Delete` |
+| Diagnostics (Tabs 2 and 3; console output) | Print selected event indices | `I` |
+| Diagnostics (Tabs 2 and 3; console output) | Print the number of selected events | `N` |
 
-Tab 0's *Key controls* and Tab 2's *Show key controls* provide reminders.
+
+**Scope of shared controls.** Preview navigation applies in the Tab 1 preprocessing and denoising dialogs and the Tab 3 peak-analysis dialog. Tab 0 keeps separate controls for recording traces (`Q/E`) and extracted events (arrows). Category keys act on the selected events in Tabs 2/3 and the current event in Tab 4. `Delete` assigns category 10; stored waveforms are retained.
+
+**Selection and view controls.** `R` clears the event selection in Tabs 2/3; in Tab 2 it also removes selection regions, highlights and labels, clears the selected-trace preview, and cancels any unfinished lasso. `V` fits both recording and event plots in Tab 0, the population plot in Tab 2, the event plot in Tab 4, and the preprocessing, denoising and peak-analysis previews. Fitting preserves the event selection. Tab 4 retains `R` for moving the event-stop marker; Tab 0 retains `R` for rejecting the current event and advancing. In Tab 2, `Esc` remains a visual-only action: it removes selection indicators but leaves events selected. Use `R` to clear the selection.
+
+
+
+#### Controls specific to Tabs 0, 2, 3, and 4
+
+| Group | Function | Shortcut |
+| --- | --- | --- |
+| Tab 0: Event extraction / Navigation and event review | Previous / next recording trace | `Q / E` |
+| Tab 0: Event extraction / Navigation and event review | Previous / next extracted event | ← / → |
+| Tab 0: Event extraction / Navigation and event review | Reject event and advance | `R` |
+| Tab 0: Event extraction / Navigation and event review | Accept event and advance | `A` |
+| Tab 0: Event extraction / Navigation and event review | Reject whole trace and move to the next trace | `F` |
+| Tab 2: 2D representation / Selection | Cycle navigation / multi-event selection / single-event selection | `F` or `T` |
+| Tab 2: 2D representation / Selection | Toggle a point while preserving other selections | `Ctrl` + click |
+| Tab 2: 2D representation / Selection | Add enclosed events to the selection | `Ctrl` + lasso |
+| Tab 2: 2D representation / Selection | Toggle selection of enclosed events | `Shift` + lasso |
+| Tab 2: 2D representation / Selection | Clear visual indicators only; retain selected events | `Esc` |
+| Tab 2: 2D representation / Zoom and pan | Zoom in / out on both axes | `+ / -` |
+| Tab 2: 2D representation / Zoom and pan | Zoom in / out on the vertical axis | `W / S` |
+| Tab 2: 2D representation / Zoom and pan | Zoom in / out on the horizontal axis | `D / A` |
+| Tab 2: 2D representation / Zoom and pan | Pan left / right | ← / → |
+| Tab 2: 2D representation / Zoom and pan | Pan up / down | ↑ / ↓ |
+| Tab 3: Class overview and peak analysis / Selection | Toggle an event while preserving other selections | `Ctrl` + click |
+| Tab 3: Class overview and peak analysis / Selection | Select all events on the current page | `A` |
+| Tab 3: Class overview and peak analysis / Selection | Open an event in Tab 4 | Double-click its trace |
+| Tab 3: Class overview and peak analysis / Peak analysis | Open the peak-analysis dialog | `P` |
+| Tab 3: Class overview and peak analysis / Peak analysis | Load peak results | `L` |
+| Tab 3: Class overview and peak analysis / Peak analysis | Trial analysis on the current event (peak-analysis dialog) | `Space` |
+| Tab 4: Single event viewer / Event and peak editing | Begin adding a peak | `A` |
+| Tab 4: Single event viewer / Event and peak editing | Enter peak deletion mode | `D` |
+| Tab 4: Single event viewer / Event and peak editing | Begin moving the event-start marker | `W` |
+| Tab 4: Single event viewer / Event and peak editing | Begin moving the event-stop marker | `R` |
+| Tab 4: Single event viewer / Event and peak editing | Reset unsaved marker and peak edits | `P` |
+| Tab 4: Single event viewer / Event and peak editing | Cancel peak deletion or Bi-Gaussian peak addition mode | `Esc` |
+
+Use the mouse to place markers and choose peaks after activating an editing mode. In Tab 2, click and lasso modifiers apply in their respective selection modes; an unmodified lasso replaces the selection. Activate the relevant tab, plot, or dialog before pressing a shortcut; a focused text field, spin box, or other child widget may consume the key instead. Tab 0 shortcuts are disabled during a plotting detection run. In Tab 4, `Esc` cancels only peak deletion or Bi-Gaussian peak addition; it does not cancel ordinary marker placement.
+
+*Reference version:* Current TraceTamer Gitversion source, checked on 3 December 2026.
+
+### PyQtGraph mouse interaction
+
+These controls apply to the plots in Tabs 0, 1, 2, and 4, and to the denoising and peak-analysis previews. The Tab 3 event grid uses Matplotlib and has different mouse controls. In Tab 2, choose *Navigation* mode before panning, zooming, or opening the plot menu. In Tab 4, finish active marker or peak edits before navigating the view. Movable items can take priority over background mouse gestures.
+
+#### Mouse gestures and view controls in PyQtGraph plots
+
+| Group | Action or menu option | Effect |
+| --- | --- | --- |
+| Mouse gestures | Scroll over the plot | Zoom in or out around the cursor. |
+| Mouse gestures | Scroll over the bottom or top axis | Zoom the horizontal axis only. |
+| Mouse gestures | Scroll over the left or right axis | Zoom the vertical axis only. |
+| Mouse gestures | Left-drag on the plot background | Pan in the default *3 button* mouse mode. |
+| Mouse gestures | Middle-drag (press the wheel) | Pan in *3 button* mode, including when other items intercept left-dragging. |
+| Mouse gestures | Right-drag on the plot | Scale the horizontal and vertical ranges by moving horizontally and vertically. |
+| Mouse gestures | Drag over an axis | Pan with left/middle drag, or scale with right drag, along that axis only. |
+| Mouse gestures | Left- or middle-drag in *1 button* mode | Draw a rectangle and release to zoom into that region. |
+| Mouse gestures | Right-click on the background | Open the view menu, *Plot Options*, and *Export…*. |
+| Mouse gestures | Click the small *A* button | Restore automatic scaling; the button appears when hovering over a plot with automatic scaling disabled. |
+| Right-click: view and axis options | *View All* | Fit all plotted items in the view once. |
+| Right-click: view and axis options | *X axis / Y axis: Manual* | Enter explicit minimum and maximum values for that axis. |
+| Right-click: view and axis options | *X axis / Y axis: Auto* | Keep rescaling that axis as plotted data change. The percentage sets the fraction of data used where supported. |
+| Right-click: view and axis options | *Mouse Enabled* | Enable or disable mouse zoom and pan for that axis. Disable one axis to keep its range fixed while adjusting the other. |
+| Right-click: view and axis options | *Invert Axis* | Reverse the direction in which that axis increases. |
+| Right-click: view and axis options | *Visible Data Only* | During automatic scaling, use data within the other axis's visible range, where supported by the plotted item. |
+| Right-click: view and axis options | *Auto Pan Only* | During automatic scaling, move the view while retaining its span. |
+| Right-click: view and axis options | *Link Axis* | Synchronise the range with another named plot if one is available in the list. |
+| Right-click: view and axis options | *Mouse Mode: 3 button / 1 button* | Choose left-drag panning or rectangular zoom. Tab 4 also provides Pan and Zoom toolbar controls. |
+
+Axis scrolling zooms. Manual zoom/pan usually disables automatic scaling; restore it with *Auto* or *A*. Menus depend on the clicked item and mode; *Link Axis* may be empty.
+
+### PyQtGraph plot options and export
+
+Right-click on empty plot background and open *Plot Options* for the following controls. These options act on supported plotted curves; some have no effect on standalone scatter points, histogram bars, or annotation items.
+
+#### Plot Options submenus and export controls
+
+| Group | Menu option | Effect |
+| --- | --- | --- |
+| Plot Options: transforms | *Log X / Log Y* | Display the selected coordinate on a base-10 logarithmic scale; non-positive values cannot be shown on that scale. |
+| Plot Options: transforms | *Subtract Mean* | Subtract each curve's mean from its displayed values. |
+| Plot Options: transforms | *Power Spectrum (FFT)* | Switch the plotted curve to a frequency-domain spectrum. |
+| Plot Options: transforms | *dy/dx* | Display the derivative of the curve. |
+| Plot Options: transforms | *Y vs. Y'* | Display the derivative against the signal value (a phase plot). |
+| Plot Options: rendering and multiple curves | *Downsample* | Reduce the samples drawn using a fixed factor or *Auto*. Choose *Subsample*, *Mean*, or *Peak*; Peak preserves a min/max envelope. |
+| Plot Options: rendering and multiple curves | *Downsample: Clip to View* | Draw only the curve data needed for the visible horizontal range. |
+| Plot Options: rendering and multiple curves | *Downsample: Max Traces* | Limit the number of displayed curves. *Forget hidden traces* removes older curves from the plot instead of retaining them hidden. |
+| Plot Options: rendering and multiple curves | *Average* | Add average curves for compatible displayed curves. Grouping parameters appear if the curves supply them. |
+| Plot Options: rendering and multiple curves | *Alpha* | Adjust curve opacity. An *Auto* option is also present; the manual slider gives explicit control. |
+| Plot Options: rendering and multiple curves | *Grid* | Show horizontal/vertical grid lines using *Show X Grid / Show Y Grid*, and adjust their opacity. |
+| Plot Options: rendering and multiple curves | *Points* | Enable or disable point symbols on curves. *Auto* retains each curve's own symbol setting. |
+| Right-click: Export… | Select the export item | Choose an individual plot or the whole scene, then choose a format and adjust its options. |
+| Right-click: Export… | *Image File* | Save a raster image (for example PNG); set image dimensions, background, and antialiasing. Supported formats depend on Qt. |
+| Right-click: Export… | *Scalable Vector Graphics (SVG)* | Save a vector graphic; adjust dimensions, background, and stroke scaling. |
+| Right-click: Export… | *CSV of original plot data* | Export curve coordinates from the selected plot as CSV or TSV; choose separator, precision, and column layout. |
+| Right-click: Export… | *HDF5 Export: plot (x,y)* | Export plotted curve coordinates to a separate plot-data file. This is distinct from a TraceTamer analysis file. |
+| Right-click: Export… | *Matplotlib Window* | Replot supported curves in a separate Matplotlib window; not all graphical features are reproduced. |
+
+Plot-menu transforms, downsampling, and averaging are display tools; they do not rerun TraceTamer event detection, denoising, or peak analysis. Keep the original time/current coordinates when selecting or editing event and peak positions. Plot-data export contains the plotted curves rather than the full analysis session; use a separate output file for HDF5 plot export.
+
+Sources: PyQtGraph 0.14.0 documentation on [mouse interaction](https://pyqtgraph.readthedocs.io/en/pyqtgraph-0.14.0/user_guide/mouse_interaction.html), [view controls](https://pyqtgraph.readthedocs.io/en/pyqtgraph-0.14.0/api_reference/graphicsItems/viewbox.html), [plot options](https://pyqtgraph.readthedocs.io/en/pyqtgraph-0.14.0/api_reference/graphicsItems/plotitem.html), and [exporting](https://pyqtgraph.readthedocs.io/en/pyqtgraph-0.14.0/user_guide/exporting.html).
+
 
 ## Troubleshooting
 
-*The interface is too large or too small.* The controls follow the system
-font and display scaling, and wrap as the window narrows. Drag the divider
-above the plots to adjust the space used by the file list. If needed, set a Qt
-scale factor before starting the program:
+### *The interface is too large or too small.*
+Normally, the program scales to the system's DPI settings and should appear roughly like this in Tab 0:
+![Normal size preview of Tab 0](https://github.com/user-attachments/assets/afcf7c4b-7a01-4a1f-9f4f-4bceaace1119)
+In some cases, i.e. when the Windows App scaling is set too high or on low resolution screens, the buttons and text may appear too large and the plots as a result too small. If this can not be resolved via the dragging sliders in between the panels, you can adjust the scale factor. To alleviate this issue, you can set a Qt scale factor before starting the program, as described below for different operating systems (the default factor is 1.0):
 
 ```bash
 # macOS or Linux
@@ -398,16 +496,25 @@ tracetamer
 ```
 
 For the Windows zipped distribution, the same setting can be changed in its
-launch `.bat` file.
+launch `.bat` file, which will persist even over updates.
+
+### *Tab switching is slow.*
+The HDF5 file is saved at every tab change. For a large number of events (> 5,000), this can take a few seconds. If you want to avoid this, it is recommended to enforce harsher filtering in Tab 0, to reduce the number of total events. Alternatively, you can split the analysis into multiple HDF5 files, each containing a smaller number of events. 
+
+### *The interface is not responding.*
+Check that the program is not waiting for a file dialog or other modal window to be closed. If it is, close the window and the interface should respond again.
+
+Sometimes the loading of some hard drives can be slow, especially if they are network drives. In this case, it is advised to be patient, usually this will resolve itself after some seconds. Similarly, some computational operations can be quite expensive depending on the the parameters used. While the program is busy, it is recommended to not start any other operations, as this can lead to a crash. If the program is unresponsive for a long time, it can be closed and restarted. The HDF5 file saves at every Tab change (which usually happen frequently enough), so the analysis can easily be resumed from the last saved state.
+
+### *Known issue: export in pre-processing/peaks/denoising dialogs fails*
+There is a bug (known in PyQt6 community) that fails the export for some cases. If users would like to export a single trace via PyQt, it is recommended to do so via Tab 4. 
 
 *Imported event durations or currents look wrong.* Check the sampling rate
 in kHz and the input current units in nA. A NumPy import does not read a time
 column or infer these units.
 
-*An event is missing from a dimensionality-reduction result.* Check its
-category and preprocessing result. Events without usable processed traces are
-omitted from embeddings and automatic clustering; their raw traces remain
-available for review.
+*An event is missing from a dimensionality-reduction result.* Check if the event is in category 11 and 12. Events without usable processed traces are omitted from embeddings and automatic clustering. However, their raw traces remain
+available for review in Tab 3 and Tab 4.
 
 ## Development
 

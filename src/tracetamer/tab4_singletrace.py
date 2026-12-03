@@ -314,8 +314,8 @@ class SingleEventViewer(QWidget):
         self.btn_recalc.clicked.connect(self.recalc)
         bottom_row.addWidget(self.btn_recalc)
 
-        # Reset view button
-        self.btn_reset_view = QPushButton("Reset view (V)")
+        # Fit plot to trace button
+        self.btn_reset_view = QPushButton("Fit plot to trace (V)")
         self.btn_reset_view.clicked.connect(self.do_autorange)
         bottom_row.addWidget(self.btn_reset_view)
 
@@ -1527,8 +1527,8 @@ class SingleEventViewer(QWidget):
         self.action_zoom.triggered.connect(self.set_zoom_mode)
         toolbar.addAction(self.action_zoom)
 
-        # Auto-Range action
-        self.action_autorange = QAction("Auto-Range", self)
+        # Fit plot to trace action
+        self.action_autorange = QAction("Fit plot to trace (V)", self)
         self.action_autorange.triggered.connect(self.do_autorange)
         toolbar.addAction(self.action_autorange)
 

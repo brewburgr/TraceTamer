@@ -46,6 +46,7 @@ from PyQt6.QtWidgets import (
     QProgressDialog,
     QSpinBox,
     QSizePolicy,
+    QScrollArea,
 )
 from PyQt6.QtGui import QFont, QColor, QPen, QBrush
 from PyQt6.QtCore import (
@@ -63,6 +64,7 @@ import time
 import pyqtgraph as pg
 
 from . import misc
+from .flow_layout import FlowLayout
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import Point
 
@@ -553,17 +555,28 @@ class TraceVisualizerPyQtGraph(QWidget):
         # =========================================================================
         self.right_widget = QWidget()
         self.right_layout = QVBoxLayout(self.right_widget)
+        self.right_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.right_splitter.setChildrenCollapsible(False)
+        self.right_layout.addWidget(self.right_splitter)
 
         # -------------------------------------------------------------------------
         # TOP ROW: Controls, Categories, Dimensionality Reduction
         # -------------------------------------------------------------------------
-        self.top_right_layout = QHBoxLayout()
-        self.top_right_layout.setSpacing(8)
-        self.top_right_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        # Share the available width and row height, wrapping whole panels when
+        # they no longer fit. The scroll area keeps wrapped controls accessible
+        # when the user gives more of the vertical splitter to the trace plot.
+        self.controls_widget = QWidget()
+        self.top_right_layout = FlowLayout(self.controls_widget, spacing=8)
+        self.controls_scroll = QScrollArea()
+        self.controls_scroll.setWidgetResizable(True)
+        self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.controls_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.controls_scroll.setMinimumSize(0, 0)
+        self.right_splitter.addWidget(self.controls_scroll)
 
         # ~~~~~~ Categories Group ~~~~~~
         self.categories_group = QGroupBox("Categories")
-        self.categories_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.categories_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.categories_layout = QVBoxLayout(self.categories_group)
 
         self.categories_scroll = QWidget()
@@ -573,14 +586,10 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         # Category checkboxes get added dynamically to categories_scroll_layout
         self.categories_layout.addWidget(self.categories_scroll)
-        # Add Categories group to the top row
-        self.categories_group.setMinimumWidth(250)
-        self.categories_group.setMaximumWidth(320)
 
         # ~~~~~~ Controls Group ~~~~~~
         self.controls_group = QGroupBox("Controls")
-        self.controls_group.setMaximumWidth(260)
-        self.controls_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.controls_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         controls_layout = QVBoxLayout(self.controls_group)
         controls_layout.setSpacing(6)
         controls_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -640,22 +649,24 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         self.btn_show_additional_controls = QPushButton("Show key controls")
         self.btn_show_additional_controls.clicked.connect(self.show_additional_controls)
-        self.btn_reset_view = QPushButton("Reset view (r)")
+        self.btn_reset_view = QPushButton("Fit plot to trace (V)")
         self.btn_reset_view.clicked.connect(self.set_axes)
         view_buttons_layout = QHBoxLayout()
         view_buttons_layout.setSpacing(4)
         view_buttons_layout.addWidget(self.btn_reset_view)
         view_buttons_layout.addWidget(self.btn_show_additional_controls)
-        self.top_right_layout.addWidget(self.controls_group, 0, Qt.AlignmentFlag.AlignTop)
-        self.top_right_layout.addWidget(self.categories_group, 0, Qt.AlignmentFlag.AlignTop)
+        self.top_right_layout.add(self.controls_group, stretch=1)
+        self.top_right_layout.add(self.categories_group, stretch=1)
 
         # ~~~~~~ Dimensionality reduction + clustering dialog button ~~~~~~
-        self.col_3_layout = QVBoxLayout()
+        self.embedding_controls_widget = QWidget()
+        self.col_3_layout = QVBoxLayout(self.embedding_controls_widget)
+        self.col_3_layout.setContentsMargins(0, 0, 0, 0)
 
         self.tsne_group = QGroupBox("Dimensionality Reduction")
-        self.tsne_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.tsne_group.setMaximumWidth(300)
+        self.tsne_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         tsne_layout = QVBoxLayout(self.tsne_group)
+        tsne_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.embedding_method_combo = QComboBox()
         self.embedding_method_combo.addItems(available_embedding_methods())
@@ -746,7 +757,7 @@ class TraceVisualizerPyQtGraph(QWidget):
         )
 
         self.tsne_group.setLayout(tsne_layout)
-        self.col_3_layout.addWidget(self.tsne_group)
+        self.col_3_layout.addWidget(self.tsne_group, 1)
 
         # Marker size controls
         marker_size_layout = QHBoxLayout()
@@ -765,20 +776,19 @@ class TraceVisualizerPyQtGraph(QWidget):
         controls_layout.addLayout(view_buttons_layout)
         controls_layout.addWidget(self.zoom_group)
 
-        self.top_right_layout.addLayout(self.col_3_layout)
+        self.top_right_layout.add(self.embedding_controls_widget, stretch=1)
         self.setup_clustering_controls()
         self.btn_open_clustering = QPushButton("Clustering")
         self.btn_open_clustering.clicked.connect(self.open_clustering_dialog)
         self.col_3_layout.addWidget(self.btn_open_clustering)
-        self.col_3_layout.addStretch()
-        self.top_right_layout.addStretch(1)
-        # Add the top controls to the right panel.
-        self.right_layout.addLayout(self.top_right_layout)
+        self.controls_scroll.setWidget(self.controls_widget)
 
         # -------------------------------------------------------------------------
         # BOTTOM AREA: (1) Max-Traces row, (2) PlotWidget, (3) Reset View button
         # -------------------------------------------------------------------------
-        bottom_layout = QVBoxLayout()
+        self.trace_panel = QWidget()
+        bottom_layout = QVBoxLayout(self.trace_panel)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
 
         # (1) Horizontal layout for max-traces label/field
         max_traces_layout = QGridLayout()
@@ -839,7 +849,10 @@ class TraceVisualizerPyQtGraph(QWidget):
 
         bottom_layout.addWidget(self.trace_view_widget, 1)
 
-        self.right_layout.addLayout(bottom_layout, 1)
+        self.right_splitter.addWidget(self.trace_panel)
+        self.right_splitter.setStretchFactor(0, 0)
+        self.right_splitter.setStretchFactor(1, 1)
+        self.right_splitter.setSizes([500, 350])
 
         # Put the right widget in the splitter
         self.splitter.addWidget(self.right_widget)
@@ -1894,8 +1907,8 @@ class TraceVisualizerPyQtGraph(QWidget):
         # Handle navigation keys
         key = event.key()
 
-        # Clear all selection polygons with Escape key
-        if key == Qt.Key.Key_Escape:
+        # R clears the selection; Escape retains its visual-only clearing action.
+        if key in (Qt.Key.Key_R, Qt.Key.Key_Escape):
             # Clear all selection regions
             for region in self.selection_regions:
                 self.scatter_plot_item.removeItem(region)
@@ -1910,6 +1923,16 @@ class TraceVisualizerPyQtGraph(QWidget):
                     self.scatter_plot_item.removeItem(label)
                 self.point_labels = []
 
+            if key == Qt.Key.Key_R:
+                self.parent.selected.clear()
+                # Cancel an unfinished lasso so releasing it cannot reselect events.
+                self.lasso.is_selecting = False
+                self.lasso.points = []
+                if self.lasso.region_item is not None:
+                    self.scatter_plot_item.removeItem(self.lasso.region_item)
+                    self.lasso.region_item = None
+                self.update_trace()
+
         # Cycle through navigation/multi-event/single-event modes with F.
         elif key == Qt.Key.Key_F:
             self.toggle_interaction_mode()
@@ -1919,7 +1942,7 @@ class TraceVisualizerPyQtGraph(QWidget):
             self.toggle_interaction_mode()
 
         # Zoom and pan controls
-        elif key == Qt.Key.Key_R:
+        elif key == Qt.Key.Key_V:
             self.set_axes()
         elif key == Qt.Key.Key_Plus:
             self.zoom_in_both()
@@ -3123,7 +3146,15 @@ class TraceVisualizerPyQtGraph(QWidget):
         return True
 
     def show_additional_controls(self, event=None):
-        text = "Key controls: \n i: print selected indices. \n n: print number of selected events. \n Esc: clear highlighted areas \n w: zoom in y \n s: zoom out y \n d: zoom in x \n a: zoom out x"
+        text = (
+            "Key controls:\n"
+            "I: print selected indices\n"
+            "N: print number of selected events\n"
+            "R: clear event selection and visual indicators\n"
+            "V: Fit plot to trace\n"
+            "Esc: clear visual indicators only (events remain selected)\n"
+            "W: zoom in y\nS: zoom out y\nD: zoom in x\nA: zoom out x"
+        )
 
         self.warning(text)
 

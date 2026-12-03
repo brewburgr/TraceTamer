@@ -781,6 +781,8 @@ class PeakAnalysisDialog(QDialog):
             self.next_preview_trace()
         elif event.key() == Qt.Key.Key_Space:
             self.trial_on_current_trace()
+        elif event.key() == Qt.Key.Key_V:
+            self.preview_plot.autoRange()
         else:
             super().keyPressEvent(event)
 

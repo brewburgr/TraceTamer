@@ -705,6 +705,8 @@ class PreprocessingDialog(QDialog):
             self.prev_trace()
         elif event.key() in (Qt.Key.Key_E, Qt.Key.Key_Right):
             self.next_trace()
+        elif event.key() == Qt.Key.Key_V:
+            self.trace_plot.autoRange()
         else:
             super().keyPressEvent(event)
 
