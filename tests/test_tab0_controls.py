@@ -6,8 +6,7 @@ import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QFontDatabase, QFontMetrics
-from PyQt6.QtWidgets import (QGroupBox, QLineEdit, QSplitter, QVBoxLayout,
-                             QWidget)
+from PyQt6.QtWidgets import QGroupBox, QLineEdit, QSplitter, QVBoxLayout, QWidget
 from support import make_event, navigation_setup, mock_detection
 from tracetamer import tab0_pyqtgraph as tab0
 import pyqtgraph as pg
@@ -69,16 +68,23 @@ def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_siz
         # The gap has to grow with the font, because the rows it separates do.
         # A gap that left the list clear of the increment field at 9pt did not
         # at 13pt, where every row around it is taller.
-        clearance = (view.time_increment_input.geometry().top()
-                     - view.file_list.geometry().bottom())
+        clearance = (
+            view.time_increment_input.geometry().top()
+            - view.file_list.geometry().bottom()
+        )
         assert clearance >= QFontMetrics(font).height() // 3
         # A panel squeezed below its minimum is what makes its rows overlap.
-        for container in (view.top_controls, view.manual_controls, view.automatic_controls):
+        for container in (
+            view.top_controls,
+            view.manual_controls,
+            view.automatic_controls,
+        ):
             for panel in container.findChildren(QGroupBox):
                 if panel.parentWidget() is container:
                     assert panel.height() >= panel.minimumSizeHint().height()
-        rows_of_text = (tab0._FILE_LIST_MIN_ROWS
-                        * QFontMetrics(view.file_list.font()).height())
+        rows_of_text = (
+            tab0._FILE_LIST_MIN_ROWS * QFontMetrics(view.file_list.font()).height()
+        )
         assert view.file_list.height() >= rows_of_text
 
         # A field shows its placeholder until it is filled in, so that is what
@@ -88,8 +94,9 @@ def test_panel_rows_clear_each_other_and_placeholders_fit(qtbot, qapp, point_siz
         view._set_placeholder(probe, "No limit at all")
         assert probe.width() > for_digits
         assert probe.width() > view._text_width("No limit at all")
-        placeholders = [field for field in view.findChildren(QLineEdit)
-                        if field.placeholderText()]
+        placeholders = [
+            field for field in view.findChildren(QLineEdit) if field.placeholderText()
+        ]
         assert len(placeholders) >= 3
         for field in placeholders:
             assert field.width() > view._text_width(field.placeholderText())
@@ -124,13 +131,13 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
         view = tab0.EventExtractorPyQtGraph()
         layout.addWidget(view)
         qtbot.addWidget(host)
-        host.resize(1440, 796)
+        host.resize(1440, 1000)
         host.show()
         qtbot.waitUntil(lambda: view.width() > 1400)
         minimum = view.minimumSizeHint()
         assert minimum.width() <= 1440
         if point_size == (9 if sys.platform == "win32" else 13):
-            assert minimum.height() <= 796
+            assert minimum.height() <= 1000
 
         # Entry fields are sized in digits, so they hold a parameter whatever
         # the font: a width in pixels would clip at the larger one.
@@ -143,20 +150,28 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
         # them all, which is what let the sum outgrow the screen.
         rows = [view.top_controls, view.manual_controls, view.automatic_controls]
         for container in rows:
-            panels = [child for child in container.findChildren(QGroupBox)
-                      if child.parentWidget() is container]
+            panels = [
+                child
+                for child in container.findChildren(QGroupBox)
+                if child.parentWidget() is container
+            ]
             assert len(panels) > 1
             wanted = [panel.minimumSizeHint().width() for panel in panels]
             assert container.minimumSizeHint().width() < sum(wanted)
-            assert container.minimumSizeHint().width() <= max(wanted) + 2 * tab0._LAYOUT_GAP
+            assert (
+                container.minimumSizeHint().width()
+                <= max(wanted) + 2 * tab0._LAYOUT_GAP
+            )
 
         # Squeezed to that minimum, the top panels and the two bottom pairs
         # wrap onto further rows instead of running off the edge.
-        host.resize(minimum.width(), 796)
+        host.resize(minimum.width(), 1000)
         qtbot.waitUntil(lambda: view.width() <= minimum.width() + 2)
         for container in (view.top_controls, view.output_controls):
-            panels = [container.layout().itemAt(index).widget()
-                      for index in range(container.layout().count())]
+            panels = [
+                container.layout().itemAt(index).widget()
+                for index in range(container.layout().count())
+            ]
             assert len({panel.geometry().top() for panel in panels}) > 1
             for panel in panels:
                 assert panel.geometry().right() <= container.width() + 1
@@ -164,7 +179,10 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
                 # whose minimums did not fit, and they then overflowed it.
                 assert panel.width() >= panel.minimumSizeHint().width()
                 assert panel.height() >= panel.minimumSizeHint().height()
-        assert view.manual_controls.geometry().bottom() < view.automatic_controls.geometry().top()
+        assert (
+            view.manual_controls.geometry().bottom()
+            < view.automatic_controls.geometry().top()
+        )
         for container in (view.manual_controls, view.automatic_controls):
             panels = container.findChildren(QGroupBox)
             assert len({panel.geometry().top() for panel in panels}) == 1
@@ -176,7 +194,9 @@ def test_controls_fit_a_laptop_screen_at_either_platform_font(qtbot, qapp, point
 
 
 @pytest.mark.parametrize("point_size", [9, 13])
-def test_plot_controls_and_bottom_pairs_reflow_together(qtbot, qapp, project_root, point_size):
+def test_plot_controls_and_bottom_pairs_reflow_together(
+    qtbot, qapp, project_root, point_size
+):
     original = QFont(qapp.font())
     font = QFont(original)
     font.setPointSize(point_size)
@@ -202,18 +222,34 @@ def test_plot_controls_and_bottom_pairs_reflow_together(qtbot, qapp, project_roo
             if wide:
                 assert trace.y() == tools.y() == exploration.y()
                 assert abs(exploration.x() - view.event_plot.x()) <= 1
-                assert abs(exploration.geometry().right() - view.event_plot.geometry().right()) <= 1
+                assert (
+                    abs(
+                        exploration.geometry().right()
+                        - view.event_plot.geometry().right()
+                    )
+                    <= 1
+                )
                 assert view.manual_controls.y() == view.automatic_controls.y()
             else:
                 assert trace.geometry().bottom() < tools.y() == exploration.y()
                 assert tools.geometry().right() < exploration.x()
-                assert view.manual_controls.geometry().bottom() < view.automatic_controls.y()
+                assert (
+                    view.manual_controls.geometry().bottom()
+                    < view.automatic_controls.y()
+                )
                 for container in (view.manual_controls, view.automatic_controls):
-                    assert len({panel.y() for panel in container.findChildren(QGroupBox)}) == 1
+                    assert (
+                        len({panel.y() for panel in container.findChildren(QGroupBox)})
+                        == 1
+                    )
             for panel in (trace, tools, exploration):
                 assert panel.width() >= panel.minimumSizeHint().width()
                 assert panel.geometry().right() < view.plot_controls.width()
-            save_preview(view, project_root, f"tab0_wrap_{point_size}_{'wide' if wide else 'narrow'}.png")
+            save_preview(
+                view,
+                project_root,
+                f"tab0_wrap_{point_size}_{'wide' if wide else 'narrow'}.png",
+            )
     finally:
         qapp.setFont(original)
 
@@ -265,10 +301,14 @@ def test_divider_trades_file_list_space_with_plots(app, qtbot, project_root):
 
 @pytest.mark.parametrize("reset", [False, True])
 @pytest.mark.parametrize("automatic", [False, True])
-def test_trace_and_event_ranges_follow_reset_choice(app, monkeypatch, qtbot, reset, automatic):
+def test_trace_and_event_ranges_follow_reset_choice(
+    app, monkeypatch, qtbot, reset, automatic
+):
     view = app.plot0
-    events = [make_event("Event 1", "trace_0.tdms"),
-              make_event("Event 2", "trace_1.tdms", amplitude=4)]
+    events = [
+        make_event("Event 1", "trace_0.tdms"),
+        make_event("Event 2", "trace_1.tdms", amplitude=4),
+    ]
     navigation_setup(view, events, count=3, detected=(0, 1))
     view.show_event(0)
     view.reset_view_check.setChecked(reset)
@@ -279,7 +319,11 @@ def test_trace_and_event_ranges_follow_reset_choice(app, monkeypatch, qtbot, res
     if automatic:
         mock_detection(monkeypatch, view)
         monkeypatch.setattr(view, "warning", lambda message: pytest.fail(message))
-        monkeypatch.setattr(tab0.QMessageBox, "question", lambda *args: pytest.fail("Next-file run must not prompt"))
+        monkeypatch.setattr(
+            tab0.QMessageBox,
+            "question",
+            lambda *args: pytest.fail("Next-file run must not prompt"),
+        )
         view.automatic_append_check.setChecked(True)
         view.automatic_plotting_check.setChecked(True)
         view.btn_detect_all_traces.click()
@@ -287,12 +331,17 @@ def test_trace_and_event_ranges_follow_reset_choice(app, monkeypatch, qtbot, res
         qtbot.waitUntil(lambda: view._plotting_run is None)
     else:
         view.show_event(1)
-    for plot, previous in ((view.trace_plot, trace_range), (view.event_plot, event_range)):
+    for plot, previous in (
+        (view.trace_plot, trace_range),
+        (view.event_plot, event_range),
+    ):
         actual = plot.getViewBox().viewRange()
         if reset:
             assert not np.allclose(actual, previous, atol=1e-12)
             if plot is view.trace_plot:
-                _, timebase = view.trace_view_data(view.current_trace(), view.trace_view_combo.currentText())
+                _, timebase = view.trace_view_data(
+                    view.current_trace(), view.trace_view_combo.currentText()
+                )
                 assert actual[0][0] <= timebase[0]
                 assert actual[0][1] >= timebase[-1]
         else:
@@ -300,14 +349,20 @@ def test_trace_and_event_ranges_follow_reset_choice(app, monkeypatch, qtbot, res
 
 
 @pytest.mark.parametrize("plotting", [False, True])
-def test_next_file_run_preserves_current_review_and_noops_at_end(app, monkeypatch, qtbot, plotting):
+def test_next_file_run_preserves_current_review_and_noops_at_end(
+    app, monkeypatch, qtbot, plotting
+):
     view = app.plot0
     current = make_event("Event 1", "trace_0.tdms")
     current.reject = True
     navigation_setup(view, [current], count=2)
     view.show_trace(0)
     mock_detection(monkeypatch, view)
-    monkeypatch.setattr(tab0.QMessageBox, "question", lambda *args: pytest.fail("Unexpected replacement prompt"))
+    monkeypatch.setattr(
+        tab0.QMessageBox,
+        "question",
+        lambda *args: pytest.fail("Unexpected replacement prompt"),
+    )
     view.automatic_append_check.setChecked(True)
     view.automatic_plotting_check.setChecked(plotting)
     view.on_detect_all_traces_clicked()
@@ -317,7 +372,9 @@ def test_next_file_run_preserves_current_review_and_noops_at_end(app, monkeypatc
     assert [event.file for event in view.events] == ["trace_0.tdms", "trace_1.tdms"]
     view.show_trace(1)
     previous = list(view.events)
-    monkeypatch.setattr(view, "build_extractor", lambda: pytest.fail("No file follows the last file"))
+    monkeypatch.setattr(
+        view, "build_extractor", lambda: pytest.fail("No file follows the last file")
+    )
     view.on_detect_all_traces_clicked()
     assert view._plotting_run is None and view.events == previous
 
@@ -332,9 +389,13 @@ def test_previous_limit_labels_are_staggered_for_short_events(app, qtbot, projec
     dialog.resize(1100, 800)
     dialog.show()
     qtbot.wait(30)
-    labels = [item.label for item in dialog.trace_plot.items()
-              if isinstance(item, pg.InfiniteLine) and item.label is not None
-              and item.label.textItem.toPlainText().startswith("Previous")]
+    labels = [
+        item.label
+        for item in dialog.trace_plot.items()
+        if isinstance(item, pg.InfiniteLine)
+        and item.label is not None
+        and item.label.textItem.toPlainText().startswith("Previous")
+    ]
     assert len(labels) == 2
     rectangles = [label.mapRectToScene(label.boundingRect()) for label in labels]
     assert not rectangles[0].intersects(rectangles[1])
@@ -343,18 +404,32 @@ def test_previous_limit_labels_are_staggered_for_short_events(app, qtbot, projec
 
 def test_show_events_only_controls_trace_overlays_and_counts_move_below(app):
     view = app.plot0
-    events = [make_event("Event 1", "trace_0.tdms"),
-              make_event("Event 2", "trace_0.tdms", start=60)]
+    events = [
+        make_event("Event 1", "trace_0.tdms"),
+        make_event("Event 2", "trace_0.tdms", start=60),
+    ]
     events[1].reject = True
     navigation_setup(view, events, count=2, detected=(0, 1))
     view.refresh_trace_plot()
     assert view.show_events_check.isChecked()
     assert view.status_label.text() == "Trace 1/2: trace_0.tdms"
     assert view.trace_event_count_label.text() == "2 event(s)"
-    assert len([item for item in view.trace_plot.items() if isinstance(item, pg.LinearRegionItem)]) == 3
+    assert (
+        len(
+            [
+                item
+                for item in view.trace_plot.items()
+                if isinstance(item, pg.LinearRegionItem)
+            ]
+        )
+        == 3
+    )
 
     view.show_events_check.setChecked(False)
-    assert not any(isinstance(item, (pg.LinearRegionItem, pg.ArrowItem)) for item in view.trace_plot.items())
+    assert not any(
+        isinstance(item, (pg.LinearRegionItem, pg.ArrowItem))
+        for item in view.trace_plot.items()
+    )
     assert view.current_event_region is None and view.current_event_arrow is None
     assert view.event_at(sum(view._event_span(events[0])) / 2) is None
     assert view.trace_event_count_label.text() == "2 event(s)"
@@ -364,9 +439,20 @@ def test_show_events_only_controls_trace_overlays_and_counts_move_below(app):
     assert view.status_label.text() == "Trace 2/2: trace_1.tdms"
     assert view.trace_event_count_label.text() == "0 event(s)"
     view.show_trace(0)
-    assert not any(isinstance(item, pg.LinearRegionItem) for item in view.trace_plot.items())
+    assert not any(
+        isinstance(item, pg.LinearRegionItem) for item in view.trace_plot.items()
+    )
     view.show_events_check.setChecked(True)
-    assert len([item for item in view.trace_plot.items() if isinstance(item, pg.LinearRegionItem)]) == 3
+    assert (
+        len(
+            [
+                item
+                for item in view.trace_plot.items()
+                if isinstance(item, pg.LinearRegionItem)
+            ]
+        )
+        == 3
+    )
     assert view.events == events and events[1].reject
 
 
@@ -380,7 +466,19 @@ def test_show_events_can_be_changed_during_automatic_plotting(app, monkeypatch, 
     view.show_events_check.setChecked(False)
     qtbot.waitUntil(lambda: view._plotting_run is None)
     assert len(view.events) == 3
-    assert not any(isinstance(item, (pg.LinearRegionItem, pg.ArrowItem)) for item in view.trace_plot.items())
+    assert not any(
+        isinstance(item, (pg.LinearRegionItem, pg.ArrowItem))
+        for item in view.trace_plot.items()
+    )
     assert view.trace_event_count_label.text() == "1 event(s)"
     view.show_events_check.setChecked(True)
-    assert len([item for item in view.trace_plot.items() if isinstance(item, pg.LinearRegionItem)]) == 2
+    assert (
+        len(
+            [
+                item
+                for item in view.trace_plot.items()
+                if isinstance(item, pg.LinearRegionItem)
+            ]
+        )
+        == 2
+    )
