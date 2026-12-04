@@ -28,6 +28,6 @@ The interface is started with the ``tracetamer`` command, or with
 ``python -m tracetamer``.
 """
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = ["__version__"]
